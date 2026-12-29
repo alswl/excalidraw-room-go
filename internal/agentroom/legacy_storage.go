@@ -3,10 +3,10 @@ package agentroom
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"crypto/cipher"
 	"encoding/binary"
 	"encoding/json"
-	"image"
 	"io"
 	"net/http"
 	"strings"
@@ -15,11 +15,15 @@ import (
 )
 
 const (
-	legacyAssetPath     = "/api/v2/files/"
-	legacyAssetWireMax  = 4 << 20
-	legacyAssetURLMax   = 3 << 20
-	legacyAssetMetaMax  = 16 << 10
-	legacyAssetPlainMax = legacyAssetURLMax + legacyAssetMetaMax + 12
+	legacyAssetPath      = "/api/v2/files/"
+	legacyAssetWireMax   = 4 << 20
+	legacyAssetURLMax    = 3 << 20
+	legacyAssetMetaMax   = 16 << 10
+	legacyAssetPlainMax  = legacyAssetURLMax + legacyAssetMetaMax + 12
+	legacyAssetMaxSide   = 4096
+	legacyAssetMaxPixels = 8_000_000
+	// LegacyAssetInputMax keeps the base64 data URL within the browser upload limit.
+	LegacyAssetInputMax = (legacyAssetURLMax - len("data:image/jpeg;base64,")) / 4 * 3
 )
 
 // ReadLegacyAsset uses the same authenticated peer observation and local room
@@ -47,25 +51,46 @@ func ReadLegacyAsset(relay, inviteFile, origin, id string) ([]byte, string, erro
 	}
 	for _, element := range elements {
 		if liveElement(element) && field[string](element, "type") == "image" && field[string](element, "fileId") == id {
-			body, err := getLegacyAssetEnvelope(storage, id)
-			if err != nil {
-				return nil, "", err
-			}
-			return decodeLegacyAsset(body, aead, id)
+			return fetchLegacyAsset(context.Background(), storage, aead, id)
 		}
 	}
 	return nil, "", &Failure{"RESOURCE_UNAVAILABLE"}
 }
 
-func getLegacyAssetEnvelope(storage *Client, id string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, storage.endpoint+legacyAssetPath+id, nil)
+func fetchLegacyAsset(ctx context.Context, storage *Client, aead cipher.AEAD, id string) ([]byte, string, error) {
+	body, err := getLegacyAssetEnvelope(ctx, storage, id)
+	if err != nil {
+		return nil, "", err
+	}
+	return decodeLegacyAsset(body, aead, id)
+}
+
+func legacyAssetRequest(ctx context.Context, storage *Client, method, id string, body io.Reader) (*http.Response, error) {
+	if !legacyRoomPattern.MatchString(id) {
+		return nil, &Failure{"INVALID_INPUT"}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, storage.endpoint+legacyAssetPath+id, body)
 	if err != nil {
 		return nil, &Failure{"INVALID_INPUT"}
 	}
 	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Cache-Control", "no-cache")
+	if method == http.MethodPut {
+		req.Header.Set("Content-Type", "application/octet-stream")
+		// A body without GetBody cannot be rewound for a transport retry.
+		req.GetBody = nil
+	}
 	res, err := storage.http.Do(req)
 	if err != nil {
 		return nil, &Failure{"DISCONNECTED"}
+	}
+	return res, nil
+}
+
+func getLegacyAssetEnvelope(ctx context.Context, storage *Client, id string) ([]byte, error) {
+	res, err := legacyAssetRequest(ctx, storage, http.MethodGet, id, nil)
+	if err != nil {
+		return nil, err
 	}
 	defer res.Body.Close()
 	switch res.StatusCode {
@@ -150,18 +175,11 @@ func decodeLegacyAsset(body []byte, aead cipher.AEAD, id string) ([]byte, string
 	if err != nil {
 		return nil, "", err
 	}
-	config, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || "image/"+format != file.MIME {
-		return nil, "", &Failure{"INVALID_INPUT"}
+	mime, err := assetRasterMIME(data, file.MIME, legacyAssetMaxSide, legacyAssetMaxPixels)
+	if err != nil {
+		return nil, "", err
 	}
-	if config.Width <= 0 || config.Height <= 0 || config.Width > 4096 || config.Height > 4096 ||
-		config.Width*config.Height > 8_000_000 {
-		return nil, "", &Failure{"LIMIT_EXCEEDED"}
-	}
-	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
-		return nil, "", &Failure{"INVALID_INPUT"}
-	}
-	return data, file.MIME, nil
+	return data, mime, nil
 }
 
 func decodeLegacyAssetMetadata(data []byte) (Element, error) {

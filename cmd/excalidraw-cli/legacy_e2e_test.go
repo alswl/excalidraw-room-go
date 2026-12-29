@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"io"
@@ -61,7 +62,9 @@ func TestLegacyRoomCLI(t *testing.T) {
 	opts.SetReconnection(false)
 	opts.SetTransports(types.NewSet(transports.WebSocket))
 	peer := socket.NewManager(relay.URL, opts).Socket("/", opts)
-	const room = "1234567890abcdef1234"
+	roomBytes := make([]byte, 10)
+	_, _ = rand.Read(roomBytes)
+	room := hex.EncodeToString(roomBytes)
 	block, _ := aes.NewCipher(key)
 	aead, _ := cipher.NewGCM(block)
 	send := func(kind, elements string) {
@@ -116,6 +119,7 @@ func TestLegacyRoomCLI(t *testing.T) {
 		Request     string   `json:"request_id"`
 		Peer        string   `json:"roster_peer"`
 		Attempted   bool     `json:"attempted"`
+		Stored      string   `json:"storage_state"`
 		MIME        string   `json:"mime_type"`
 		Digest      string   `json:"sha256"`
 		Bytes       int      `json:"bytes"`
@@ -192,6 +196,7 @@ func TestLegacyRoomCLI(t *testing.T) {
 		establish := func() { send("SCENE_INIT", snapshot()) }
 		scenario.Store(&establish)
 		var incoming atomic.Int32
+		defer peer.RemoveAllListeners("client-broadcast")
 		var mode atomic.Value
 		mode.Store("apply")
 		_ = peer.On("client-broadcast", func(args ...any) {
@@ -415,6 +420,339 @@ func TestLegacyRoomCLI(t *testing.T) {
 		if incoming.Load() != sent {
 			t.Fatal("legacy apply sent an edit without a single observed peer")
 		}
+	})
+
+	t.Run("http_storage_asset_upload", func(t *testing.T) {
+		var raster bytes.Buffer
+		if err := jpeg.Encode(&raster, image.NewGray(image.Rect(0, 0, 2, 3)), nil); err != nil {
+			t.Fatal(err)
+		}
+		jpegData := raster.Bytes()
+		var otherRaster bytes.Buffer
+		if err := jpeg.Encode(&otherRaster, image.NewGray(image.Rect(0, 0, 1, 1)), nil); err != nil {
+			t.Fatal(err)
+		}
+		otherJPEGURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(otherRaster.Bytes())
+		var seed struct {
+			Files map[string]struct {
+				URL string `json:"dataURL"`
+			}
+		}
+		if err := json.Unmarshal(fileBytes(t, "testdata/core-render.excalidraw"), &seed); err != nil {
+			t.Fatal(err)
+		}
+		pngURL := seed.Files["owned-checker"].URL
+		pngData, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(pngURL, "data:image/png;base64,"))
+		if err != nil || len(pngData) == 0 {
+			t.Fatal("fixed PNG seed is invalid")
+		}
+		wrongKey := append([]byte(nil), key...)
+		wrongKey[0] ^= 1
+		wrongBlock, _ := aes.NewCipher(wrongKey)
+		wrongAEAD, _ := cipher.NewGCM(wrongBlock)
+		const originalID = "original-preserved"
+		metadata := func(id string) string {
+			return `{"id":"` + id + `","mimeType":"image/png","created":12345,"lastRetrieved":12346}`
+		}
+
+		var mode atomic.Value
+		mode.Store("store")
+		var puts, gets, escaped atomic.Int32
+		var storageMu sync.Mutex
+		originalFile := legacyHTTPFile(t, aead, metadata(originalID), pngURL)
+		files := map[string][]byte{originalID: originalFile}
+		outside := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			escaped.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer outside.Close()
+		storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			const prefix = "/api/v2/files/"
+			id, valid := strings.CutPrefix(r.URL.Path, prefix)
+			if !valid || id == "" || strings.Contains(id, "/") || r.URL.RawQuery != "" ||
+				r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" ||
+				strings.Contains(r.RequestURI, encodedKey) {
+				t.Error("unexpected upload request shape or leaked credential")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			behavior := mode.Load().(string)
+			if r.Method == http.MethodGet {
+				gets.Add(1)
+				switch behavior {
+				case "occupied":
+					_, _ = w.Write(originalFile)
+					return
+				case "redirect-get":
+					http.Redirect(w, r, outside.URL+"/redirected-get", http.StatusFound)
+					return
+				}
+				storageMu.Lock()
+				data := files[id]
+				storageMu.Unlock()
+				if data == nil {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write(data)
+				return
+			}
+			if r.Method != http.MethodPut || id == originalID || r.Header.Get("Content-Type") != "application/octet-stream" {
+				t.Error("upload attempted to overwrite the original or used unsupported HTTP framing")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			puts.Add(1)
+			if _, err := hex.DecodeString(id); err != nil || len(id) != 40 {
+				t.Error("upload did not use a fresh 20-byte identifier")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if behavior == "redirect-put" {
+				http.Redirect(w, r, outside.URL+"/redirected-put", http.StatusTemporaryRedirect)
+				return
+			}
+			wire, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+			if err != nil {
+				t.Error("unable to read the upload envelope")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			decoded, mime, err := fixtureUploadedImage(aead, id, wire)
+			if err != nil || (mime == "image/jpeg" && !bytes.Equal(decoded, jpegData)) ||
+				(mime == "image/png" && !bytes.Equal(decoded, pngData)) {
+				t.Errorf("upload did not match the pinned wire and fixture bytes: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			switch behavior {
+			case "mismatch":
+				wire = legacyHTTPFile(t, aead, metadata(id), pngURL)
+			case "byte-mismatch":
+				wire = legacyHTTPFile(t, aead, strings.Replace(metadata(id), "image/png", "image/jpeg", 1), otherJPEGURL)
+			case "wrong-key":
+				wire = legacyHTTPFile(t, wrongAEAD, metadata(id), pngURL)
+			case "missing-readback":
+				wire = nil
+			}
+			storageMu.Lock()
+			if files[id] != nil {
+				t.Error("upload reused an occupied file ID")
+			}
+			files[id] = wire
+			storageMu.Unlock()
+			if behavior == "disconnect" {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				} else {
+					t.Errorf("close simulated PUT reply: %v", err)
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+		}))
+		defer storage.Close()
+
+		var current atomic.Value
+		current.Store(`[{"id":"legacy-original","type":"image","fileId":"original-preserved","status":"saved","index":"a0",
+			"version":1,"versionNonce":42,"future":{"integer":9007199254740993}}]`)
+		establish := func() { send("SCENE_INIT", current.Load().(string)) }
+		scenario.Store(&establish)
+		inputJPEG := filepath.Join(dir, "upload.jpg")
+		inputPNG := filepath.Join(dir, "upload.png")
+		if err := os.WriteFile(inputJPEG, jpegData, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(inputPNG, pngData, 0600); err != nil {
+			t.Fatal(err)
+		}
+		attempts := filepath.Join(dir, "upload-attempts")
+		if err := os.Mkdir(attempts, 0700); err != nil {
+			t.Fatal(err)
+		}
+		upload := func(request, input, origin string, wantExit int, code string) legacyResult {
+			t.Helper()
+			got, exit := run("asset", "add", "--legacy", "--server", relay.URL, "--invite-file", invite,
+				"--storage-origin", origin, "--id", request, "--input", input,
+				"--confirm", "storage", "--attempt-dir", attempts)
+			if exit != wantExit || got.Code != code || got.Request != request {
+				t.Fatalf("legacy upload exit=%d code=%s request=%s, want %d %s %s", exit, got.Code, got.Request, wantExit, code, request)
+			}
+			return got
+		}
+
+		jpegUpload := upload("upload-file", inputJPEG, storage.URL, 0, "VERIFIED")
+		pngUpload := upload("upload-png", inputPNG, storage.URL, 0, "VERIFIED")
+		for i, asset := range []legacyResult{jpegUpload, pngUpload} {
+			expected := [][]byte{jpegData, pngData}[i]
+			expectedMIME := []string{"image/jpeg", "image/png"}[i]
+			sum := sha256.Sum256(expected)
+			if !asset.Attempted || asset.Stored != "verified" || len(asset.ID) != 40 || asset.MIME != expectedMIME ||
+				asset.Bytes != len(expected) || asset.Digest != hex.EncodeToString(sum[:]) || asset.Receipt.ID != "" {
+				t.Fatal("verified upload did not report the authenticated original bytes")
+			}
+		}
+		if jpegUpload.ID == pngUpload.ID || puts.Load() != 2 {
+			t.Fatal("uploads did not use distinct IDs and one PUT per attempt")
+		}
+		replayed := upload("upload-file", inputPNG, storage.URL, 6, "UNCONFIRMED")
+		if replayed.Attempted || replayed.ID != "" || puts.Load() != 2 {
+			t.Fatal("reusing an upload request allowed a new write")
+		}
+
+		for _, tc := range []struct {
+			mode, code string
+			exit       int
+			put        bool
+		}{
+			{"occupied", "CONFLICT", 5, false},
+			{"redirect-get", "UNSUPPORTED_PROFILE", 3, false},
+			{"redirect-put", "UNSUPPORTED_PROFILE", 3, true},
+			{"mismatch", "CONFLICT", 5, true},
+			{"byte-mismatch", "CONFLICT", 5, true},
+			{"wrong-key", "KEY_REJECTED", 4, true},
+			{"missing-readback", "UNCONFIRMED", 6, true},
+			{"disconnect", "UNCONFIRMED", 6, true},
+		} {
+			mode.Store(tc.mode)
+			before := puts.Load()
+			result := upload(tc.mode, inputJPEG, storage.URL, tc.exit, tc.code)
+			want := before
+			if tc.put {
+				want++
+			}
+			if result.Attempted != tc.put || result.ID != "" || result.Stored != "" || puts.Load() != want {
+				t.Fatalf("%s issued an extra PUT or made an unverified resource available", tc.mode)
+			}
+			if retry := upload(tc.mode, inputJPEG, storage.URL, 6, "UNCONFIRMED"); retry.Attempted || puts.Load() != want {
+				t.Fatalf("%s could be blindly replayed", tc.mode)
+			}
+		}
+		mode.Store("store")
+		beforeGets, beforePuts := gets.Load(), puts.Load()
+		upload("invalid-origin", inputJPEG, storage.URL+"/api/v2", 2, "INVALID_INPUT")
+		oversized := filepath.Join(dir, "oversized-upload.jpg")
+		if err := os.WriteFile(oversized, make([]byte, 3<<20), 0600); err != nil {
+			t.Fatal(err)
+		}
+		upload("oversized-input", oversized, storage.URL, 7, "LIMIT_EXCEEDED")
+		if gets.Load() != beforeGets || puts.Load() != beforePuts || escaped.Load() != 0 {
+			t.Fatal("an invalid target, oversized file or redirect issued an unexpected storage request")
+		}
+		claims, err := os.ReadDir(attempts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var savedClaim bool
+		for _, claim := range claims {
+			if strings.HasPrefix(claim.Name(), "legacy-upload-") {
+				data := fileBytes(t, filepath.Join(attempts, claim.Name()))
+				text := string(data)
+				if strings.Contains(text, encodedKey) {
+					t.Fatal("upload claim stored the room key")
+				}
+				if strings.Contains(text, jpegUpload.ID) && strings.Contains(text, jpegUpload.Digest) {
+					savedClaim = true
+				}
+			}
+		}
+		if !savedClaim {
+			t.Fatal("upload marker did not preserve the private resource and digest evidence")
+		}
+
+		var sceneFrames atomic.Int32
+		var ignoreImage atomic.Bool
+		defer peer.RemoveAllListeners("client-broadcast")
+		_ = peer.On("client-broadcast", func(args ...any) {
+			sceneFrames.Add(1)
+			if ignoreImage.Load() {
+				return
+			}
+			var patch struct {
+				Type    string
+				Payload struct{ Elements []agentroom.Element }
+			}
+			iv := args[1].(*types.BytesBuffer).Bytes()
+			sealed := args[0].(*types.BytesBuffer).Bytes()
+			plain, err := aead.Open(nil, iv, sealed, nil)
+			if err != nil || json.Unmarshal(plain, &patch) != nil || patch.Type != "SCENE_UPDATE" || len(patch.Payload.Elements) != 1 {
+				t.Error("invalid observed image scene update")
+				return
+			}
+			image := patch.Payload.Elements[0]
+			if elementString(image, "fileId") != jpegUpload.ID || elementString(image, "status") != "saved" ||
+				elementString(image, "type") != "image" {
+				t.Error("scene update did not contain the verified image reference")
+				return
+			}
+			var elements []agentroom.Element
+			if json.Unmarshal([]byte(current.Load().(string)), &elements) != nil {
+				t.Error("could not read simulated peer scene")
+				return
+			}
+			merged, _ := json.Marshal(append(elements, image))
+			current.Store(string(merged))
+			send("SCENE_UPDATE", string(merged))
+		})
+		beforeScene := check(0, "OK", observe(invite, "2s")...)
+		place := func(request, id string, expectExit int, code string) legacyResult {
+			t.Helper()
+			batch, err := json.Marshal(map[string]any{
+				"protocol": 1, "id": request,
+				"ops": []map[string]any{{"op": "image", "id": "picture", "x": 100, "y": 125, "width": 20, "height": 30, "fileId": id}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, request+".json")
+			if err := os.WriteFile(path, batch, 0600); err != nil {
+				t.Fatal(err)
+			}
+			timeout := "3s"
+			if code == "UNCONFIRMED" {
+				timeout = "650ms"
+			}
+			got, exit := run("scene", "apply", "--legacy", "--server", relay.URL, "--invite-file", invite, "--input", path,
+				"--storage-origin", storage.URL, "--confirm", "peer", "--attempt-dir", attempts, "--timeout", timeout)
+			if exit != expectExit || got.Code != code {
+				t.Fatalf("image placement exit=%d code=%s, want %d %s", exit, got.Code, expectExit, code)
+			}
+			return got
+		}
+		place("place-missing", "missing-file", 3, "RESOURCE_UNAVAILABLE")
+		if sceneFrames.Load() != 0 {
+			t.Fatal("an unverified image reference reached the room")
+		}
+		observed := place("place-jpeg", jpegUpload.ID, 0, "OBSERVED")
+		afterScene := check(0, "OK", observe(invite, "2s")...)
+		before, after := byID(t, beforeScene.Document), byID(t, afterScene.Document)
+		imageID := observed.Change.IDs["picture"]
+		if !observed.Attempted || observed.Receipt.ID != "" || observed.Scope != "peer_observation" ||
+			sceneFrames.Load() != 1 || imageID == "" || elementString(after[imageID], "fileId") != jpegUpload.ID ||
+			!reflect.DeepEqual(before["legacy-original"], after["legacy-original"]) {
+			t.Fatal("image placement failed observation or changed the original drawing")
+		}
+		for fileID, expected := range map[string][]byte{originalID: pngData, jpegUpload.ID: jpegData} {
+			output := filepath.Join(dir, fileID+".download")
+			check(0, "OK", "asset", "get", "--legacy", "--server", relay.URL, "--invite-file", invite,
+				"--storage-origin", storage.URL, "--id", fileID, "--output", output)
+			if !bytes.Equal(fileBytes(t, output), expected) {
+				t.Fatal("the original or newly placed image changed in storage")
+			}
+		}
+		ignoreImage.Store(true)
+		lost := place("place-unobserved", pngUpload.ID, 6, "UNCONFIRMED")
+		if !lost.Attempted || lost.Request != "place-unobserved" || sceneFrames.Load() != 2 {
+			t.Fatal("verified storage bytes were mistaken for observing a scene reference")
+		}
+		afterTimeout := check(0, "OK", observe(invite, "2s")...)
+		if !reflect.DeepEqual(afterTimeout.Document, afterScene.Document) {
+			t.Fatal("unobserved fixture edit unexpectedly changed the peer's canvas")
+		}
+
 	})
 
 	t.Run("http_storage_asset_readback", func(t *testing.T) {
@@ -723,4 +1061,75 @@ func legacyHTTPFile(t *testing.T, aead cipher.AEAD, metadata, dataURL string) []
 	_, _ = rand.Read(iv)
 	return pack([]byte(`{"version":2,"compression":"pako@1","encryption":"AES-GCM"}`), iv,
 		aead.Seal(nil, iv, compressed.Bytes(), nil))
+}
+
+// fixtureUploadedImage decodes the fixed public framing independently of the
+// production upload and download helpers.
+func fixtureUploadedImage(aead cipher.AEAD, id string, wire []byte) ([]byte, string, error) {
+	split := func(data []byte, n int) ([][]byte, error) {
+		source := bytes.NewReader(data)
+		var version uint32
+		if binary.Read(source, binary.BigEndian, &version) != nil || version != 1 {
+			return nil, fmt.Errorf("invalid frame version")
+		}
+		chunks := make([][]byte, n)
+		for i := range chunks {
+			var length uint32
+			if binary.Read(source, binary.BigEndian, &length) != nil || int64(length) > int64(source.Len()) {
+				return nil, fmt.Errorf("invalid frame length")
+			}
+			chunks[i] = make([]byte, length)
+			if _, err := io.ReadFull(source, chunks[i]); err != nil {
+				return nil, err
+			}
+		}
+		if source.Len() != 0 {
+			return nil, fmt.Errorf("extra frame content")
+		}
+		return chunks, nil
+	}
+	outer, err := split(wire, 3)
+	if err != nil {
+		return nil, "", err
+	}
+	if string(outer[0]) != `{"version":2,"compression":"pako@1","encryption":"AES-GCM"}` ||
+		len(outer[1]) != aead.NonceSize() {
+		return nil, "", fmt.Errorf("unexpected file encoding")
+	}
+	compressed, err := aead.Open(nil, outer[1], outer[2], nil)
+	if err != nil {
+		return nil, "", err
+	}
+	reader, err := zlib.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = reader.Close() }()
+	plain, err := io.ReadAll(io.LimitReader(reader, 4<<20))
+	if err != nil {
+		return nil, "", err
+	}
+	inner, err := split(plain, 2)
+	if err != nil {
+		return nil, "", err
+	}
+	var metadata struct {
+		ID            string `json:"id"`
+		MIME          string `json:"mimeType"`
+		Created       int64  `json:"created"`
+		LastRetrieved int64  `json:"lastRetrieved"`
+	}
+	if err := json.Unmarshal(inner[0], &metadata); err != nil {
+		return nil, "", err
+	}
+	if metadata.ID != id || (metadata.MIME != "image/jpeg" && metadata.MIME != "image/png") ||
+		metadata.Created <= 0 || metadata.LastRetrieved != metadata.Created {
+		return nil, "", fmt.Errorf("invalid browser file metadata")
+	}
+	encoded, ok := strings.CutPrefix(string(inner[1]), "data:"+metadata.MIME+";base64,")
+	if !ok {
+		return nil, "", fmt.Errorf("invalid browser data URL")
+	}
+	data, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	return data, metadata.MIME, err
 }

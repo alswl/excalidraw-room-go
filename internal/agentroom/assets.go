@@ -24,20 +24,11 @@ func AssetID(data []byte) string {
 }
 
 func (c *Client) AddAsset(invite Invite, request string, data []byte, preview bool) (Receipt, Change, bool, error) {
-	config, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || (format != "png" && format != "jpeg") {
-		return Receipt{}, Change{}, false, &Failure{"UNSUPPORTED_PROFILE"}
-	}
-	if config.Width <= 0 || config.Height <= 0 || config.Width > 2048 || config.Height > 2048 ||
-		config.Width*config.Height > 2_000_000 {
-		return Receipt{}, Change{}, false, &Failure{"LIMIT_EXCEEDED"}
-	}
-	// Check the actual raster before staging, without rewriting the original bytes.
-	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
-		return Receipt{}, Change{}, false, &Failure{"INVALID_INPUT"}
+	mime, err := assetRasterMIME(data, "", 2048, 2_000_000)
+	if err != nil {
+		return Receipt{}, Change{}, false, err
 	}
 	id := AssetID(data)
-	mime := "image/" + format
 	intent := struct {
 		Kind string
 		ID   string
@@ -101,4 +92,23 @@ func (file assetRecord) bytes() ([]byte, error) {
 		return nil, &Failure{"RESOURCE_UNAVAILABLE"}
 	}
 	return data, nil
+}
+
+func assetRasterMIME(data []byte, expected string, maxSide, maxPixels int) (string, error) {
+	config, format, err := image.DecodeConfig(bytes.NewReader(data))
+	mime := "image/" + format
+	if expected != "" && (err != nil || mime != expected) {
+		return "", &Failure{"INVALID_INPUT"}
+	}
+	if err != nil || (format != "png" && format != "jpeg") {
+		return "", &Failure{"UNSUPPORTED_PROFILE"}
+	}
+	if config.Width <= 0 || config.Height <= 0 || config.Width > maxSide || config.Height > maxSide ||
+		config.Width*config.Height > maxPixels {
+		return "", &Failure{"LIMIT_EXCEEDED"}
+	}
+	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
+		return "", &Failure{"INVALID_INPUT"}
+	}
+	return mime, nil
 }

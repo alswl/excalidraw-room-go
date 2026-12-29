@@ -2,9 +2,12 @@ package agentroom
 
 import (
 	"bytes"
+	"context"
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -23,7 +26,7 @@ type LegacyApplyResult struct {
 // ApplyLegacy plans from one authenticated, two-participant observation, then
 // optionally sends one update. A successful write result is an observation of
 // effects under the legacy shared-room key, without a commit receipt.
-func ApplyLegacy(endpoint, inviteFile string, batch Batch, timeout time.Duration, reserve func(string) error) (LegacyApplyResult, error) {
+func ApplyLegacy(endpoint, inviteFile, origin string, batch Batch, timeout time.Duration, reserve func(string) error) (LegacyApplyResult, error) {
 	var result LegacyApplyResult
 	if timeout < 100*time.Millisecond || timeout > 30*time.Second {
 		return result, &Failure{"INVALID_INPUT"}
@@ -34,6 +37,13 @@ func ApplyLegacy(endpoint, inviteFile string, batch Batch, timeout time.Duration
 	client, err := NewClient(endpoint)
 	if err != nil {
 		return result, err
+	}
+	var storage *Client
+	if origin != "" {
+		storage, err = NewClient(origin)
+		if err != nil {
+			return result, err
+		}
 	}
 	room, aead, err := readLegacyInvite(inviteFile)
 	if err != nil {
@@ -48,7 +58,7 @@ func ApplyLegacy(endpoint, inviteFile string, batch Batch, timeout time.Duration
 		return result, err
 	}
 	result.Peer = base.peer
-	patch, err := planLegacyPatch(room, base.scene.elements, batch)
+	patch, err := planLegacyPatch(conn.ctx, storage, aead, room, base.scene.elements, batch)
 	if err != nil {
 		return result, err
 	}
@@ -250,6 +260,11 @@ func validateLegacyOperations(batch Batch) error {
 		switch op.Op {
 		case "rectangle", "diamond", "ellipse":
 			allowed.Width, allowed.Height = op.Width, op.Height
+		case "image":
+			if !legacyRoomPattern.MatchString(op.FileID) {
+				return &Failure{"INVALID_INPUT"}
+			}
+			allowed.Width, allowed.Height, allowed.FileID = op.Width, op.Height, op.FileID
 		case "move":
 		default:
 			return &Failure{"UNSUPPORTED_PROFILE"}
@@ -261,10 +276,11 @@ func validateLegacyOperations(batch Batch) error {
 	return nil
 }
 
-func planLegacyPatch(room string, elements []Element, batch Batch) (legacyPatch, error) {
+func planLegacyPatch(ctx context.Context, storage *Client, aead cipher.AEAD, room string, elements []Element, batch Batch) (legacyPatch, error) {
 	var patch legacyPatch
 	indices := make(map[string]bool, len(elements))
 	var last string
+	fileIDs := make(map[string]bool)
 	for _, element := range elements {
 		index := field[string](element, "index")
 		if !validLegacyIndex(index) || indices[index] {
@@ -281,16 +297,20 @@ func planLegacyPatch(room string, elements []Element, batch Batch) (legacyPatch,
 		switch field[string](element, "type") {
 		case "rectangle", "diamond", "ellipse", "text", "arrow", "line", "freedraw", "frame", "magicframe":
 		case "image":
-			return patch, &Failure{"RESOURCE_UNAVAILABLE"}
+			id := field[string](element, "fileId")
+			if id == "" {
+				return patch, &Failure{"RESOURCE_UNAVAILABLE"}
+			}
+			fileIDs[id] = true
 		default:
 			return patch, &Failure{"UNSUPPORTED_PROFILE"}
 		}
 	}
-	if err := validateImportReferences(elements, nil); err != nil {
-		return patch, err
-	}
 	patch.base = indexElements(elements)
 	for _, op := range batch.Ops {
+		if op.Op == "image" {
+			fileIDs[op.FileID] = true
+		}
 		if op.Op == "move" {
 			target := patch.base[op.ID]
 			switch {
@@ -306,8 +326,18 @@ func planLegacyPatch(room string, elements []Element, batch Batch) (legacyPatch,
 			}
 		}
 	}
+	files, err := verifiedLegacyFiles(ctx, storage, aead, fileIDs)
+	if err != nil {
+		return patch, err
+	}
+	if err := validateImportReferences(elements, files); err != nil {
+		return patch, err
+	}
 	doc := EmptyDocument()
 	put(doc, "elements", elements)
+	if len(files) != 0 {
+		put(doc, "files", files)
+	}
 	change, err := doc.Apply(room, batch)
 	if err != nil {
 		return patch, err
@@ -340,6 +370,35 @@ func planLegacyPatch(room string, elements []Element, batch Batch) (legacyPatch,
 	}
 	patch.change = change
 	return patch, nil
+}
+
+func verifiedLegacyFiles(ctx context.Context, storage *Client, aead cipher.AEAD, ids map[string]bool) (mapFiles, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if storage == nil {
+		return nil, &Failure{"RESOURCE_UNAVAILABLE"}
+	}
+	if len(ids) > 8 {
+		return nil, &Failure{"LIMIT_EXCEEDED"}
+	}
+	files := make(mapFiles, len(ids))
+	total := 0
+	for _, id := range slices.Sorted(maps.Keys(ids)) {
+		data, mime, err := fetchLegacyAsset(ctx, storage, aead, id)
+		if err != nil {
+			return nil, err
+		}
+		total += len(data)
+		if total > 8<<20 {
+			return nil, &Failure{"LIMIT_EXCEEDED"}
+		}
+		files[id], err = json.Marshal(assetRecord{id, mime, "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return files, nil
 }
 
 func validLegacyIndex(index string) bool {
@@ -422,7 +481,7 @@ func (p legacyPatch) matches(elements []Element) (bool, error) {
 
 func matchesLegacyEffect(expected, actual Element) bool {
 	for _, key := range []string{"type", "version", "versionNonce", "index", "x", "y", "width", "height",
-		"angle", "points", "frameId", "containerId", "text"} {
+		"angle", "points", "frameId", "containerId", "text", "fileId", "status", "scale", "crop"} {
 		if !bytes.Equal(expected[key], actual[key]) &&
 			!reflect.DeepEqual(field[any](expected, key), field[any](actual, key)) {
 			return false

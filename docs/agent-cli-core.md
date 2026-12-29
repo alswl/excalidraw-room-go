@@ -31,7 +31,7 @@ The observation retains native element IDs, JSON fields and versions. Larger ver
 
 Responses identify `profile: legacy`, `observation_scope: peer_observation` and, when established, `source: scene_init`. An unreachable relay or a missing socket join returns `DISCONNECTED`. Timeout after the join event and before INIT returns `UNSYNCED` with exit 3. A validly shaped frame that fails authentication returns `KEY_REJECTED` with exit 4. With a silent peer, the CLI has no authenticated material to test the supplied key. A missing requested post-INIT observation returns `UNCONFIRMED` with exit 6. Size and frame budgets return `LIMIT_EXCEEDED` with exit 7. Limits include a 5 MiB WebSocket message, 16 MiB or 256 messages per observation, 32 pre-INIT update frames totaling at most 8 MiB, and at most 1,000 retained elements and 5 MiB of serialized elements.
 
-Legacy reads use no strict epoch, commit revision, local session journal or browser application receipt. Strict CLI commands keep their existing profile. The loopback test uses the product relay with an independent simulated browser peer. Pinned browser execution, deployed HTTP storage, legacy image upload, strict browser adaptation and migration require separate verification.
+Legacy reads use no strict epoch, commit revision, local session journal or browser application receipt. Strict CLI commands keep their existing profile. The loopback test uses the product relay with an independent simulated browser peer and a loopback HTTP store. Pinned browser execution, deployed HTTP storage, strict browser adaptation and migration require separate verification.
 
 ### Preview and observe a legacy edit
 
@@ -41,7 +41,7 @@ excalidraw-cli scene apply --legacy --server "$relay" --invite-file "$legacy_inv
   --confirm peer --attempt-dir "$private_attempt_dir"
 ```
 
-Use the `tokens` from the last `scene list --legacy` for existing targets and their binding dependencies. Each preview and send rechecks an authenticated INIT on a new connection. This slice supports up to 16 operations that create rectangles, diamonds or ellipses, or move existing ungrouped, unframed nodes of those types. It uses the Core's stable IDs, version checks, and geometry updates for existing bound arrows and text. It requires a valid reference graph and unique usable layer indices, refuses unknown live element kinds and scenes with unresolved image resources, and refuses an INIT preceded by scene updates. New nodes append valid layer indices within the supported length. Frame edits, deletes, and binding changes are outside this slice. Preview returns `PREVIEW` without sending or reserving the request.
+Use the `tokens` from the last `scene list --legacy` for existing targets and their binding dependencies. Each preview and send rechecks an authenticated INIT on a new connection. This slice supports up to 16 operations that create rectangles, diamonds or ellipses, move existing ungrouped and unframed nodes of those types, or place a verified image as described below. It uses the Core's stable IDs, version checks, and geometry updates for existing bound arrows and text. It requires a valid reference graph and unique usable layer indices, refuses unknown live element kinds and scenes with unresolved image resources, and refuses an INIT preceded by scene updates. New nodes append valid layer indices within the supported length. Frame edits, deletes, and binding changes are outside this slice. Preview returns `PREVIEW` without sending or reserving the request.
 
 A write requires `--confirm peer` and one existing owner-only attempt directory shared by the local actors using that room. Before attempting one reliable `SCENE_UPDATE`, the CLI stores an exclusive claim for the room and request ID in that directory. Keep the claim and use the same directory for retries. An existing claim returns `UNCONFIRMED` without sending. A local claim records an attempt boundary. It carries no scene data or room key. The default deadline is 25 seconds for apply and five seconds for preview. The send contains just the affected elements.
 
@@ -60,6 +60,28 @@ Supply a trusted storage origin such as `http://127.0.0.1:8081` for a loopback f
 The reader supports the pinned version-2 file envelope with version-1 big-endian chunk framing, a per-file IV, AES-GCM and pako-compatible zlib. It checks the authenticated metadata's file ID, validates PNG or JPEG against the declared data URL and MIME type, and writes the decoded original bytes to a new owner-only file. The response reports `id`, `mime_type`, `bytes` and `sha256`. The SHA-256 covers the stored raster bytes. It is separate from the opaque browser file ID. The storage request has a five-second limit, a 4 MiB HTTP body limit, and a 3 MiB data URL limit inside the bounded decompressed envelope. Image decoding is limited to 4,096 per side and 8,000,000 pixels. [File metadata and data URL](https://github.com/alswl/excalidraw/blob/704168cd6d1759b6393c827e2182dad71a2ac5ac/excalidraw-app/data/FileManager.ts#L191-L230) · [Envelope encoding](https://github.com/alswl/excalidraw/blob/704168cd6d1759b6393c827e2182dad71a2ac5ac/packages/excalidraw/data/encode.ts#L294-L376)
 
 A missing reference or storage object returns `RESOURCE_UNAVAILABLE`. Failed file authentication returns `KEY_REJECTED`. An authenticated metadata ID mismatch returns `CONFLICT`. Malformed framing, unsafe IDs, bad data URLs and MIME mismatches return `INVALID_INPUT`. Bounds failures return `LIMIT_EXCEEDED`, and unsupported envelopes, raster formats and redirects return `UNSUPPORTED_PROFILE`. The command requires explicit storage configuration. Regular legacy scene reads remain peer observations with image references and missing-byte indicators. Retrieving an asset is independent of browser rendering and neither path rewrites the room.
+
+### Upload and place an image in a legacy room
+
+```sh
+excalidraw-cli asset add --legacy --server "$relay" --invite-file "$legacy_invite" \
+  --storage-origin "$storage_origin" --id image-stage --input ./image.png \
+  --confirm storage --attempt-dir "$private_attempt_dir"
+```
+
+The command takes a local PNG or JPEG and authenticates a fresh peer INIT before accessing storage. It applies the reader's raster, data URL and envelope bounds. The CLI allocates a random 160-bit file ID and writes a durable private claim for the room and request before contacting storage. The claim contains the origin, proposed file ID, MIME type, byte count and SHA-256. Keep claims in the same owner-only directory across invocations. An existing upload claim blocks another attempt for that request. Upload and scene claims use separate namespaces.
+
+An exact HTTP 404 at `GET /api/v2/files/{id}` is required before one `PUT` of the encrypted envelope to that path. No redirects are followed. The pinned backend unconditionally sets the ID and provides no atomic create-only condition. The random ID and preflight avoid knowingly replacing an object. They leave a race with another writer to that path. The CLI reports `VERIFIED` only after a subsequent GET authenticates the envelope and matches the ID, MIME type and original bytes. An interrupted upload or missing readback returns `UNCONFIRMED` and retains the claim. Conflicting bytes and authentication failures also retain the claim. Unverified results expose no file ID for use in a scene. The CLI sends no retry or cleanup request. [Pinned file controller](https://github.com/alswl/excalidraw-storage-backend/blob/v2023.11.11/src/files/files.controller.ts) · [Pinned storage service](https://github.com/alswl/excalidraw-storage-backend/blob/v2023.11.11/src/storage/storage.service.ts)
+
+To place the image, include an operation like `{"op":"image","id":"picture","fileId":"<verified-id>","x":20,"y":30,"width":80,"height":60}` in a scene batch.
+
+```sh
+excalidraw-cli scene apply --legacy --server "$relay" --invite-file "$legacy_invite" \
+  --storage-origin "$storage_origin" --input "$batch" \
+  --confirm peer --attempt-dir "$private_attempt_dir"
+```
+
+Supply the same explicit storage origin for preview and apply. Each invocation independently authenticates all live image references from INIT and all file IDs the batch would place before planning or sending. A batch can read up to eight distinct files and 8 MiB of decoded bytes. The scene update carries element records with the verified file IDs and saved status. It preserves unrelated elements and sends no image bytes over the relay. `VERIFIED` describes storage. `OBSERVED` requires a separate authenticated peer frame containing the placed image reference and the expected element state. Browser rendering, a strict room commit, and continued storage availability require separate evidence.
 
 ## Run the CLI
 

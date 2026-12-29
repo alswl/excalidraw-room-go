@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"time"
@@ -63,7 +64,7 @@ func getLegacyAsset(endpoint, inviteFile, storage, id, output string) (response,
 	return result, nil
 }
 
-func applyLegacy(endpoint, inviteFile, input, attemptDir string, timeout time.Duration, dryRun bool) (response, error) {
+func applyLegacy(endpoint, inviteFile, storage, input, attemptDir string, timeout time.Duration, dryRun bool) (response, error) {
 	data, err := readInput(input)
 	if err != nil {
 		return nil, err
@@ -74,17 +75,13 @@ func applyLegacy(endpoint, inviteFile, input, attemptDir string, timeout time.Du
 	}
 	var reserve func(string) error
 	if !dryRun {
-		root, err := os.OpenRoot(attemptDir)
+		root, err := openLegacyAttemptDir(attemptDir)
 		if err != nil {
-			return nil, &agentroom.Failure{Code: "ACCESS_DENIED"}
+			return nil, err
 		}
 		defer func() { _ = root.Close() }()
-		info, err := root.Stat(".")
-		if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-			return nil, &agentroom.Failure{Code: "ACCESS_DENIED"}
-		}
 		reserve = func(room string) error {
-			return markLegacyAttempt(root, room, batch.ID)
+			return writeLegacyAttempt(root, "legacy-attempt-", room, batch.ID, nil)
 		}
 	}
 	if timeout == 0 {
@@ -94,7 +91,7 @@ func applyLegacy(endpoint, inviteFile, input, attemptDir string, timeout time.Du
 		}
 	}
 	result := response{"request_id": batch.ID, "profile": "legacy", "observation_scope": "peer_observation"}
-	applied, err := agentroom.ApplyLegacy(endpoint, inviteFile, batch, timeout, reserve)
+	applied, err := agentroom.ApplyLegacy(endpoint, inviteFile, storage, batch, timeout, reserve)
 	if applied.Room != "" {
 		result["room"] = applied.Room
 	}
@@ -116,9 +113,60 @@ func applyLegacy(endpoint, inviteFile, input, attemptDir string, timeout time.Du
 	return result, nil
 }
 
+func addLegacyAsset(endpoint, inviteFile, storage, request, input, attemptDir string) (response, error) {
+	result := response{"profile": "legacy", "request_id": request}
+	data, err := readInputLimit(input, agentroom.LegacyAssetInputMax)
+	if err != nil {
+		return result, err
+	}
+	root, err := openLegacyAttemptDir(attemptDir)
+	if err != nil {
+		return result, err
+	}
+	defer func() { _ = root.Close() }()
+	reserve := func(room string, asset agentroom.LegacyUploadAsset) error {
+		record, err := json.Marshal(struct {
+			Origin string `json:"storage_origin"`
+			agentroom.LegacyUploadAsset
+		}{storage, asset})
+		if err != nil {
+			return err
+		}
+		return writeLegacyAttempt(root, "legacy-upload-", room, request, record)
+	}
+	uploaded, err := agentroom.UploadLegacyAsset(endpoint, inviteFile, storage, request, data, reserve)
+	if uploaded.Room != "" {
+		result["room"] = uploaded.Room
+	}
+	result["attempted"] = uploaded.Attempted
+	if err != nil {
+		return result, err
+	}
+	result["code"] = "VERIFIED"
+	result["storage_state"] = "verified"
+	result["id"] = uploaded.Asset.ID
+	result["mime_type"] = uploaded.Asset.MIME
+	result["bytes"] = uploaded.Asset.Size
+	result["sha256"] = uploaded.Asset.Digest
+	return result, nil
+}
+
+func openLegacyAttemptDir(path string) (*os.Root, error) {
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, &agentroom.Failure{Code: "ACCESS_DENIED"}
+	}
+	info, err := root.Stat(".")
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		_ = root.Close()
+		return nil, &agentroom.Failure{Code: "ACCESS_DENIED"}
+	}
+	return root, nil
+}
+
 // A claim is intentionally retained after a lost or rejected observation.
-func markLegacyAttempt(root *os.Root, room, id string) error {
-	name := "legacy-attempt-" + agentroom.AssetID([]byte(room+"/"+id))
+func writeLegacyAttempt(root *os.Root, prefix, room, id string, payload []byte) error {
+	name := prefix + agentroom.AssetID([]byte(room+"/"+id))
 	marker, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if errors.Is(err, os.ErrExist) {
 		return &agentroom.Failure{Code: "UNCONFIRMED"}
@@ -126,7 +174,8 @@ func markLegacyAttempt(root *os.Root, room, id string) error {
 	if err != nil {
 		return err
 	}
-	if err := errors.Join(marker.Sync(), marker.Close()); err != nil {
+	_, writeErr := marker.Write(payload)
+	if err := errors.Join(writeErr, marker.Sync(), marker.Close()); err != nil {
 		return err
 	}
 	dir, err := root.Open(".")

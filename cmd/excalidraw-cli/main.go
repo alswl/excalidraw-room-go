@@ -80,11 +80,12 @@ excalidraw-cli scene list --legacy --server URL --invite-file PATH [--timeout DU
 excalidraw-cli scene get --server URL --invite-file PATH --id ID [--include-deleted]
 excalidraw-cli scene query --server URL --invite-file PATH --region X1,Y1,X2,Y2 [--include-deleted]
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--dry-run | --confirm room [--history PATH]]
-excalidraw-cli scene apply --legacy --server URL --invite-file PATH --input PATH [--dry-run | --confirm peer --attempt-dir DIR] [--timeout DURATION]
+excalidraw-cli scene apply --legacy --server URL --invite-file PATH --input PATH [--dry-run | --confirm peer --attempt-dir DIR] [--storage-origin URL] [--timeout DURATION]
 excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID --confirm room
 excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID [--replace] [--dry-run | --confirm TOKEN]
 excalidraw-cli scene export --server URL --invite-file PATH --output PATH [--format excalidraw|png|svg]
 excalidraw-cli asset add --server URL --invite-file PATH --id REQUEST --input PATH [--dry-run | --confirm room]
+excalidraw-cli asset add --legacy --server URL --invite-file PATH --storage-origin URL --id REQUEST --input PATH --confirm storage --attempt-dir DIR
 excalidraw-cli asset get --server URL --invite-file PATH --id FILE --output PATH
 excalidraw-cli asset get --legacy --server URL --invite-file PATH --storage-origin URL --id FILE --output PATH
 excalidraw-cli request status --server URL --invite-file PATH --id ID`
@@ -115,7 +116,7 @@ func run(args []string) (response, error) {
 	invitePath := options.String("invite-file", "", "")
 	var legacy bool
 	var timeout time.Duration
-	if command == "room join" || command == "scene list" || command == "scene apply" || command == "asset get" {
+	if command == "room join" || command == "scene list" || command == "scene apply" || command == "asset get" || command == "asset add" {
 		options.BoolVar(&legacy, "legacy", false, "")
 	}
 	if command == "room join" || command == "scene list" || command == "scene apply" {
@@ -139,8 +140,18 @@ func run(args []string) (response, error) {
 		input := options.String("input", "", "")
 		dryRun := options.Bool("dry-run", false, "")
 		confirm := options.String("confirm", "", "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *request == "" || *input == "" ||
-			(*dryRun && *confirm != "") || (!*dryRun && *confirm != "room") {
+		storage := options.String("storage-origin", "", "")
+		attemptDir := options.String("attempt-dir", "", "")
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *request == "" || *input == "" {
+			return invalid()
+		}
+		if legacy {
+			if *dryRun || *confirm != "storage" || *storage == "" || *attemptDir == "" {
+				return invalid()
+			}
+			return addLegacyAsset(*endpoint, *invitePath, *storage, *request, *input, *attemptDir)
+		}
+		if *storage != "" || *attemptDir != "" || (*dryRun && *confirm != "") || (!*dryRun && *confirm != "room") {
 			return invalid()
 		}
 		return addAsset(*endpoint, *invitePath, *request, *input, *dryRun)
@@ -228,6 +239,7 @@ func run(args []string) (response, error) {
 		confirm := options.String("confirm", "", "")
 		history := options.String("history", "", "")
 		attemptDir := options.String("attempt-dir", "", "")
+		storage := options.String("storage-origin", "", "")
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 {
 			return invalid()
 		}
@@ -240,9 +252,9 @@ func run(args []string) (response, error) {
 				(!*dryRun && (*confirm != "peer" || *attemptDir == "")) {
 				return invalid()
 			}
-			return applyLegacy(*endpoint, *invitePath, *input, *attemptDir, timeout, *dryRun)
+			return applyLegacy(*endpoint, *invitePath, *storage, *input, *attemptDir, timeout, *dryRun)
 		}
-		if *input == "" || timeout != 0 || *attemptDir != "" ||
+		if *input == "" || timeout != 0 || *attemptDir != "" || *storage != "" ||
 			(!*dryRun && *confirm != "room") || (*dryRun && *confirm != "") {
 			return invalid()
 		}
@@ -470,6 +482,10 @@ func mutationResult(id string, dryRun bool, receipt agentroom.Receipt, change ag
 }
 
 func readInput(path string) ([]byte, error) {
+	return readInputLimit(path, agentroom.MaxBody)
+}
+
+func readInputLimit(path string, limit int) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -479,8 +495,8 @@ func readInput(path string) ([]byte, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("invalid input file")
 	}
-	data, err := io.ReadAll(io.LimitReader(file, agentroom.MaxBody+1))
-	if len(data) > agentroom.MaxBody {
+	data, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
+	if len(data) > limit {
 		return nil, &agentroom.Failure{Code: "LIMIT_EXCEEDED"}
 	}
 	return data, err
