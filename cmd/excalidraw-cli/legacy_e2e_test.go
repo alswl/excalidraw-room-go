@@ -235,7 +235,10 @@ func TestLegacyRoomCLI(t *testing.T) {
 		previous := joins.Load()
 		malformed := writeInvite("malformed-key.invite", "#room="+room+",bad-key", 0600)
 		check(4, "KEY_REJECTED", observe(malformed, "1s")...)
-		broad := writeInvite("broad-permissions.invite", "#room="+room+","+encodedKey, 0644)
+		broad := writeInvite("broad-permissions.invite", "#room="+room+","+encodedKey, 0600)
+		if err := os.Chmod(broad, 0644); err != nil {
+			t.Fatal(err)
+		}
 		check(4, "ACCESS_DENIED", observe(broad, "1s")...)
 		check(3, "UNSUPPORTED_PROFILE", "scene", "apply", "--legacy", "--server", relay.URL,
 			"--invite-file", invite, "--confirm", "room")
