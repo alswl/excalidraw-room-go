@@ -37,6 +37,10 @@ func NewClient(endpoint string) (*Client, error) {
 }
 
 func (c *Client) call(method, path, token string, input, output any) error {
+	return c.callWith(method, path, token, input, output, nil)
+}
+
+func (c *Client) callWith(method, path, token string, input, output any, headers map[string]string) error {
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
@@ -54,6 +58,9 @@ func (c *Client) call(method, path, token string, input, output any) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
 	res, err := c.http.Do(req)
 	if err != nil {
 		return uncertain(method)
@@ -81,7 +88,7 @@ func (c *Client) call(method, path, token string, input, output any) error {
 		var failure Failure
 		if Decode(limited, &failure) == nil {
 			switch failure.Code {
-			case "CONFLICT", "HEAD_MOVED", "REQUEST_ID_REUSED", "UNSYNCED":
+			case "CONFLICT", "HEAD_MOVED", "REQUEST_ID_REUSED", "UNSYNCED", "SESSION_EXPIRED", "SESSION_LEFT":
 				return &failure
 			}
 		}
@@ -179,16 +186,31 @@ func (c *Client) mutate(invite Invite, id string, intent any, preview bool, plan
 	if !requestPattern.MatchString(id) {
 		return Receipt{}, Change{}, false, &Failure{"INVALID_INPUT"}
 	}
-	root, doc, err := c.Read(invite)
-	if err != nil {
-		return Receipt{}, Change{}, false, err
-	}
 	var digest string
 	if !preview {
+		var err error
 		digest, err = invite.intentDigest(intent)
 		if err != nil {
 			return Receipt{}, Change{}, false, err
 		}
+	}
+	for attempt := 0; ; attempt++ {
+		receipt, change, repeated, err := c.mutateHead(invite, id, digest, preview, plan)
+		var failure *Failure
+		if preview || attempt == 2 || !errors.As(err, &failure) || failure.Code != "HEAD_MOVED" {
+			return receipt, change, repeated, err
+		}
+		// An explicit CAS rejection proves the candidate did not land.
+		// Recheck the original intent on a fresh authenticated snapshot.
+	}
+}
+
+func (c *Client) mutateHead(invite Invite, id, digest string, preview bool, plan func(uint64, Document) (Change, error)) (Receipt, Change, bool, error) {
+	root, doc, err := c.Read(invite)
+	if err != nil {
+		return Receipt{}, Change{}, false, err
+	}
+	if !preview {
 		receipt, err := c.Status(invite, id)
 		if err == nil {
 			if receipt.Digest != digest {

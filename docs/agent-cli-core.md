@@ -42,6 +42,25 @@ An example input batch creates a node and binds text to it.
 }
 ```
 
+## Install and keep a session online
+
+Install into the Go install directory with `ASDF_GOLANG_VERSION=1.26.11 go install ./cmd/excalidraw-cli` or build a local executable with `ASDF_GOLANG_VERSION=1.26.11 go build -o ./excalidraw-cli ./cmd/excalidraw-cli`. These commands expect an available Go toolchain. Run the executable with `--help` for the command contract.
+
+Use a distinct private session file for each Agent. The invite remains a separate credential. Joining without a session path still verifies and reads the room without advertising presence.
+
+```sh
+excalidraw-cli room join --server "$relay" --invite-file "$invite_a" --session-out "$session_a"
+excalidraw-cli session serve --server "$relay" --invite-file "$invite_a" --session-file "$session_a"
+excalidraw-cli room members --server "$relay" --invite-file "$invite_b"
+excalidraw-cli room reconnect --server "$relay" --invite-file "$invite_a" --session-file "$session_a" --request-id node-request
+excalidraw-cli room leave --server "$relay" --invite-file "$invite_a" --session-file "$session_a"
+```
+
+`session serve` and `room watch` are the same foreground command. They renew a 15-second lease and emit JSON lines for the initial snapshot and batches of presence or committed revision events. `--count N` stops after N change batches. Stop with Ctrl-C, then leave explicitly or let the lease expire. Explicit leave ends that session ID. Create a fresh private session file to join again. An expired lease can reconnect with the original file within the live epoch. Member IDs represent leases rather than user identities. The room retains up to 256 session IDs and the latest 128 events. If a cursor falls outside retention or the subscription goes offline, the next snapshot carries a gap flag. Authenticated scene reads remain available in separate CLI invocations.
+
+On an explicit compare-and-swap rejection, the client can reread and recheck the original element preconditions up to twice. Different-object writes can both commit. A stale or same-object loser returns a conflict. A transport failure before or after submitting a write returns `UNCONFIRMED`; resolve it with the original request ID. An identical in-epoch replay receives the original receipt or submits the still-uncommitted intent against a fresh snapshot. Reconnect with a request ID returns `UNCONFIRMED` when the old room or its outcome cannot be established. A restarted in-memory coordinator cannot supply old results.
+
+
 ### Editing operations
 
 Use keys from the most recent `scene list` in `expect`. Tokens cover existing targets and the binding, group, frame, and order dependencies of a batch. Sending the entire token map is valid. Operations in the same batch can refer to earlier creation handles. The service compares the room head at commit. A newer head returns `HEAD_MOVED`, and a stale token returns `CONFLICT` with expected and current values. Read again before planning a new request.
@@ -86,4 +105,4 @@ Use a separate private history path per Agent and room. A tracked batch records 
 
 The coordinator stores only encrypted roots, capability hashes, and receipt metadata in server memory. One server instance holds up to 32 rooms and 256 committed requests per room, with a 1 MiB API request limit including JSON and encoding overhead, and up to 1,000 scene elements. A saturated coordinator rejects new work and keeps existing receipts. A server restart discards rooms and receipts, so old invites fail access rather than creating empty rooms. This slice uses one shared room capability and a room-wide request ID namespace. It provides room commit confirmation. Clients are trusted to construct semantically valid edits.
 
-A1–A4 remain the Core target. The CLI covers synchronous join/status and independent reads, the element kinds and edit operations above, tombstones with reference cleanup, preview and room receipts, and preservation of seeded assets and unknown content. Remaining work includes the session daemon, installation and presence/watch, keeping external bindings on copy, standalone binding and retargeting, broader compound geometry and layer behavior, simultaneous edit/delete and reconnect matrix, automatic disjoint rebase, durable recovery, browser-side image transfer, PNG/SVG, and both Skill environments. The original browser UI gate and the later mock review still apply. Browser adaptation, migration, browser receipts, dual runtime Skill evaluation, and independent verification are separate gates.
+A1–A4 remain the Core target. The CLI covers synchronous join/status and independent reads, the element kinds and edit operations above, tombstones with reference cleanup, preview and room receipts, and preservation of seeded assets and unknown content. The foreground session serves membership and subscription while scene commands continue to authenticate each request independently. Remaining work includes keeping external bindings on copy, standalone binding and retargeting, broader compound geometry and layer behavior, durable recovery across coordinator restarts, browser-side collaboration and image transfer, PNG/SVG, and both Skill environments. The original browser UI gate and the later mock review still apply. Browser adaptation, migration, browser receipts, dual runtime Skill evaluation, and independent verification are separate gates.

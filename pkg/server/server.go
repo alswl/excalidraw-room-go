@@ -28,6 +28,10 @@ func New(cfg config.Config) *Server {
 		router.Get(agentroom.Path+"/{room}", coordinator.Room)
 		router.Put(agentroom.Path+"/{room}", coordinator.Room)
 		router.Get(agentroom.Path+"/{room}/requests/{request}", coordinator.Room)
+		router.Get(agentroom.Path+"/{room}/members", coordinator.Presence)
+		router.Post(agentroom.Path+"/{room}/members/{member}", coordinator.Presence)
+		router.Delete(agentroom.Path+"/{room}/members/{member}", coordinator.Presence)
+		router.Get(agentroom.Path+"/{room}/members/{member}/events", coordinator.Presence)
 	}
 	setupHTTP(router, cfg.StaticDir)
 

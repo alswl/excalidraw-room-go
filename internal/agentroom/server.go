@@ -19,6 +19,7 @@ type room struct {
 	token    [32]byte
 	root     Root
 	receipts map[string]Receipt
+	presence presence
 }
 
 type Coordinator struct {
@@ -175,5 +176,6 @@ func (c *Coordinator) record(room *room, change Commit) (Receipt, int, string) {
 	result := Receipt{change.ID, change.Digest, change.Epoch, change.Revision}
 	room.root = change.Root
 	room.receipts[change.ID] = result
+	room.presence.emit("scene", "", change.Revision)
 	return result, http.StatusOK, ""
 }

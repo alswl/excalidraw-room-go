@@ -51,7 +51,7 @@ func exitCode(code string) int {
 	switch code {
 	case "INVALID_INPUT", "REQUEST_ID_REUSED", "CONFIRMATION_REQUIRED", "NO_UNDO":
 		return 2
-	case "UNSYNCED", "DISCONNECTED", "UNSUPPORTED_PROFILE", "RESOURCE_UNAVAILABLE":
+	case "UNSYNCED", "DISCONNECTED", "UNSUPPORTED_PROFILE", "RESOURCE_UNAVAILABLE", "SESSION_EXPIRED", "SESSION_LEFT":
 		return 3
 	case "KEY_REJECTED", "ACCESS_DENIED":
 		return 4
@@ -66,7 +66,12 @@ func exitCode(code string) int {
 
 const usage = `excalidraw-cli version
 excalidraw-cli room create --server URL --create-token-file PATH --invite-out PATH [--seed PATH]
-excalidraw-cli room join|status --server URL --invite-file PATH
+excalidraw-cli room join --server URL --invite-file PATH [--session-out PATH]
+excalidraw-cli room status|members --server URL --invite-file PATH
+excalidraw-cli room reconnect --server URL --invite-file PATH --session-file PATH [--request-id ID]
+excalidraw-cli room leave --server URL --invite-file PATH --session-file PATH
+excalidraw-cli room watch --server URL --invite-file PATH --session-file PATH [--count N]
+excalidraw-cli session serve --server URL --invite-file PATH --session-file PATH [--count N]
 excalidraw-cli scene list --server URL --invite-file PATH
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--dry-run | --confirm room [--history PATH]]
 excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID --confirm room
@@ -99,6 +104,33 @@ func run(args []string) (response, error) {
 	}
 	invitePath := options.String("invite-file", "", "")
 	switch command {
+	case "room join":
+		session := options.String("session-out", "", "")
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 {
+			return invalid()
+		}
+		if *session == "" {
+			return read(*endpoint, *invitePath, command, "")
+		}
+		return sessionCommand(*endpoint, *invitePath, *session, "join", "", 0)
+	case "room members":
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 {
+			return invalid()
+		}
+		return sessionCommand(*endpoint, *invitePath, "", "members", "", 0)
+	case "room reconnect", "room leave", "room watch", "session serve":
+		session := options.String("session-file", "", "")
+		request := options.String("request-id", "", "")
+		count := options.Int("count", 0, "")
+		action := command[len("room "):]
+		if command == "session serve" {
+			action = "watch"
+		}
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *session == "" || *count < 0 ||
+			(*request != "" && action != "reconnect") || (*count > 0 && action != "watch") {
+			return invalid()
+		}
+		return sessionCommand(*endpoint, *invitePath, *session, action, *request, *count)
 	case "scene undo":
 		id := options.String("id", "", "")
 		history := options.String("history", "", "")
@@ -136,7 +168,7 @@ func run(args []string) (response, error) {
 			return invalid()
 		}
 		return apply(*endpoint, *invitePath, *input, *history, *dryRun)
-	case "room join", "room status", "scene list", "request status":
+	case "room status", "scene list", "request status":
 		var id string
 		if command == "request status" {
 			options.StringVar(&id, "id", "", "")
@@ -228,13 +260,7 @@ func read(endpoint, invitePath, command, id string) (response, error) {
 	if err != nil {
 		return nil, err
 	}
-	state := "ready"
-	if !slices.ContainsFunc(elements, func(element agentroom.Element) bool {
-		return string(element["isDeleted"]) != "true"
-	}) {
-		state = "ready_empty"
-	}
-	result := response{"code": "OK", "state": state, "revision": root.Revision, "room": invite.Room}
+	result := response{"code": "OK", "state": sceneState(elements), "revision": root.Revision, "room": invite.Room}
 	switch command {
 	case "scene list":
 		result["document"] = doc
@@ -249,6 +275,15 @@ func read(endpoint, invitePath, command, id string) (response, error) {
 		result["receipt"] = receipt
 	}
 	return result, nil
+}
+
+func sceneState(elements []agentroom.Element) string {
+	if slices.ContainsFunc(elements, func(element agentroom.Element) bool {
+		return string(element["isDeleted"]) != "true"
+	}) {
+		return "ready"
+	}
+	return "ready_empty"
 }
 
 func apply(endpoint, invitePath, input, history string, dryRun bool) (response, error) {

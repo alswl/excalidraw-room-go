@@ -35,6 +35,8 @@ type testResult struct {
 	Change   agentroom.Change   `json:"change"`
 	Tokens   map[string]string  `json:"tokens"`
 	Document agentroom.Document `json:"document"`
+	Member   string             `json:"member"`
+	Presence agentroom.Presence `json:"presence"`
 }
 
 func TestAgentRoomCLI(t *testing.T) {
@@ -57,17 +59,31 @@ func TestAgentRoomCLI(t *testing.T) {
 	app := server.New(config.Config{AgentRoomCreateToken: createToken, StaticDir: dir})
 	defer func() { _ = app.Close() }()
 	var dropReceipt atomic.Bool
+	var dropBefore atomic.Bool
+	var dropWatch atomic.Bool
+	var gate atomic.Pointer[casGate]
+	var replacement atomic.Pointer[server.Server]
 	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if next := replacement.Load(); next != nil {
+			next.Handler.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/events") && dropWatch.Swap(false) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if r.Method == http.MethodPut && dropBefore.Swap(false) {
+			cutConnection(t, w)
+			return
+		}
+		if current := gate.Load(); r.Method == http.MethodPut && current != nil {
+			current.wait()
+		}
 		if r.Method == http.MethodPut && dropReceipt.Swap(false) {
 			recorder := httptest.NewRecorder()
 			app.Handler.ServeHTTP(recorder, r)
 			// Deliberately end the connection after the real coordinator handles the write.
-			conn, _, err := w.(http.Hijacker).Hijack()
-			if err != nil {
-				t.Errorf("drop receipt: %v", err)
-				return
-			}
-			_ = conn.Close()
+			cutConnection(t, w)
 			return
 		}
 		app.Handler.ServeHTTP(w, r)
@@ -254,6 +270,11 @@ func TestAgentRoomCLI(t *testing.T) {
 	verifyMovedArrow(t, aBeforeMove.Document, bFinal.Document, source, target)
 	exerciseEditing(t, run, batch, read, a, b, bFinal, source, target)
 	exerciseAssets(t, run, write, batch, read, a, b, dir)
+	exerciseSessions(t, ctx, run, batch, read, bin, svc.URL, a, b, dir, &dropBefore, &dropReceipt, &dropWatch, &gate)
+	fresh := server.New(config.Config{AgentRoomCreateToken: createToken, StaticDir: dir})
+	defer func() { _ = fresh.Close() }()
+	replacement.Store(fresh)
+	run(6, "UNCONFIRMED", "room", "reconnect", "--invite-file", a, "--session-file", filepath.Join(dir, "session-a"), "--request-id", "dropped-after-commit")
 }
 
 func exerciseEditing(
