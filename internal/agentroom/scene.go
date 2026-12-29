@@ -405,16 +405,16 @@ func textFields(element Element, text string) {
 	put(element, "textAlign", "center")
 	put(element, "verticalAlign", "middle")
 	put(element, "autoResize", true)
-	updateText(element, text)
+	updateText(element, text, true)
 }
 
-func updateText(element Element, text string) {
+func updateText(element Element, text string, resizeWidth bool) {
 	put(element, "text", text)
 	put(element, "originalText", text)
-	measureText(element, text)
+	measureText(element, text, resizeWidth)
 }
 
-func measureText(element Element, text string) {
+func measureText(element Element, text string, resizeWidth bool) {
 	longest := 0
 	lines := strings.Split(text, "\n")
 	for _, line := range lines {
@@ -428,7 +428,9 @@ func measureText(element Element, text string) {
 	if lineHeight <= 0 || lineHeight > 10 {
 		lineHeight = 1.25
 	}
-	put(element, "width", fontSize*0.6*float64(longest))
+	if resizeWidth {
+		put(element, "width", fontSize*0.6*float64(longest))
+	}
 	put(element, "height", fontSize*lineHeight*float64(len(lines)))
 }
 
@@ -451,7 +453,8 @@ func (e *edit) modify(op Operation) error {
 		if field[string](element, "type") != "text" || !validText(op.Text) {
 			return &Failure{"INVALID_INPUT"}
 		}
-		updateText(element, *op.Text)
+		resizeWidth := op.Width != 0 || string(element["autoResize"]) != "false"
+		updateText(element, *op.Text, resizeWidth)
 		if id := field[string](element, "containerId"); id != "" {
 			container, err := e.checked(id)
 			if err != nil {

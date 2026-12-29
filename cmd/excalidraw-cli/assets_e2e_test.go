@@ -140,9 +140,10 @@ func exerciseAssets(
 	}
 	own := members[0]
 	ownInput := style("own-style", own, "#556677", copied)
-	run(0, "PREVIEW", "scene", "apply", "--invite-file", a, "--input", ownInput, "--history", historyA, "--dry-run")
+	run(2, "INVALID_INPUT", "scene", "apply", "--invite-file", a, "--input", ownInput, "--history", historyA, "--dry-run")
+	run(0, "PREVIEW", "scene", "apply", "--invite-file", a, "--input", ownInput, "--dry-run")
 	if _, err := os.Stat(historyA); !errors.Is(err, os.ErrNotExist) || read(b).Revision != copied.Revision {
-		t.Fatal("tracked preview created history or changed the room")
+		t.Fatal("preview created history or changed the room")
 	}
 	apply(a, ownInput, historyA)
 	undo(2, "NO_UNDO", "b-undo", b, historyB)

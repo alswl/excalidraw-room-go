@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"regexp"
 	"slices"
 	"time"
@@ -25,8 +26,15 @@ type browserConfirmationResult struct {
 	Assets         string `json:"assets,omitempty"`
 }
 
+func browserConfirmationFromFlags(options *flag.FlagSet, target string, timeout time.Duration) browserConfirmation {
+	if timeout == 0 && !flagProvided(options, "timeout") {
+		timeout = defaultBrowserWait
+	}
+	return browserConfirmation{target, timeout}
+}
+
 func (b browserConfirmation) valid() bool {
-	return b.target != "" && (b.timeout == 0 || (b.timeout >= 100*time.Millisecond && b.timeout <= 30*time.Second))
+	return b.target != "" && b.timeout >= 100*time.Millisecond && b.timeout <= 30*time.Second
 }
 
 func (b browserConfirmation) status(endpoint, invitePath, request, sessionPath string) (response, error) {
@@ -51,11 +59,7 @@ func (b browserConfirmation) status(endpoint, invitePath, request, sessionPath s
 }
 
 func (b browserConfirmation) wait(client *agentroom.Client, invite agentroom.Invite, result response) error {
-	timeout := b.timeout
-	if timeout == 0 {
-		timeout = defaultBrowserWait
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
 	defer cancel()
 	receipt, _ := result["receipt"].(agentroom.Receipt)
 	change, hasChange := result["change"].(agentroom.Change)

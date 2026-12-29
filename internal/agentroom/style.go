@@ -65,7 +65,7 @@ func (e *edit) style(element Element, style *Style) error {
 		return err
 	}
 	if style.FontSize != nil || style.FontFamily != nil {
-		measureText(element, field[string](element, "text"))
+		measureText(element, field[string](element, "text"), true)
 		if containerID := field[string](element, "containerId"); containerID != "" {
 			container, err := e.checked(containerID)
 			if err != nil {

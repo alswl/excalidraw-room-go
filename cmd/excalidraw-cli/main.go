@@ -278,9 +278,9 @@ func run(args []string) (response, error) {
 		if *input == "" || *attemptDir != "" || *storage != "" {
 			return invalid()
 		}
-		confirmation := browserConfirmation{target, timeout}
+		confirmation := browserConfirmationFromFlags(options, target, timeout)
 		switch {
-		case *dryRun && *confirm == "" && target == "" && timeout == 0:
+		case *dryRun && *confirm == "" && target == "" && timeout == 0 && !flagProvided(options, "history"):
 		case !*dryRun && *confirm == "room" && target == "" && timeout == 0:
 		case !*dryRun && *confirm == "browser" && confirmation.valid():
 		default:
@@ -303,7 +303,7 @@ func run(args []string) (response, error) {
 			return readLegacy(*endpoint, *invitePath, timeout, updates)
 		}
 		if command == "request status" && target != "" {
-			confirmation := browserConfirmation{target, timeout}
+			confirmation := browserConfirmationFromFlags(options, target, timeout)
 			if !confirmation.valid() {
 				return invalid()
 			}
@@ -319,6 +319,14 @@ func run(args []string) (response, error) {
 }
 
 func invalid() (response, error) { return nil, &agentroom.Failure{Code: "INVALID_INPUT"} }
+
+func flagProvided(options *flag.FlagSet, name string) bool {
+	provided := false
+	options.Visit(func(option *flag.Flag) {
+		provided = provided || option.Name == name
+	})
+	return provided
+}
 
 func createRoom(endpoint, tokenPath, invitePath, seed string) (response, error) {
 	client, err := agentroom.NewClient(endpoint)
