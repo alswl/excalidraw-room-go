@@ -8,6 +8,7 @@ import (
 	"flag"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
@@ -238,59 +239,76 @@ func createRoom(endpoint, tokenPath, invitePath, seed string) (response, error) 
 			return nil, err
 		}
 	}
-	invite := client.NewInvite()
-	file, err := os.OpenFile(invitePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	// The caller's destination can change during the network request. Stage
+	// under a private directory, then publish with a no-clobber hard link.
+	if _, err := os.Lstat(invitePath); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return nil, &agentroom.Failure{Code: "CONFLICT"}
+		}
+		return nil, err
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(invitePath), ".agent-invite-*")
 	if err != nil {
 		return nil, err
 	}
+	staging, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	const name = "invite"
+	recovery := filepath.Join(dir, name)
+	keep, staged := false, false
+	defer func() {
+		if !keep && staged {
+			_ = staging.Remove(name)
+		}
+		_ = staging.Close()
+		if !keep {
+			_ = os.Remove(dir)
+		}
+	}()
+	invite := client.NewInvite()
+	file, err := staging.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, err
+	}
+	staged = true
 	writeErr := json.NewEncoder(file).Encode(invite)
 	if writeErr == nil {
 		writeErr = file.Sync()
 	}
-	info, statErr := file.Stat()
-	closeErr := file.Close()
-	if err := errors.Join(writeErr, statErr, closeErr); err != nil {
-		if info != nil {
-			if cleanupErr := removeCreatedInvite(invitePath, info); cleanupErr != nil {
-				return response{"invite_state": "retained"}, cleanupErr
-			}
-		}
+	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return nil, err
 	}
-	if err := client.Create(invite, token, doc); err != nil {
-		var failure *agentroom.Failure
-		if errors.As(err, &failure) {
-			switch failure.Code {
-			case "ACCESS_DENIED", "INVALID_INPUT", "CONFLICT", "LIMIT_EXCEEDED", "UNSUPPORTED_PROFILE":
-				if cleanupErr := removeCreatedInvite(invitePath, info); cleanupErr != nil {
-					return response{"invite_state": "retained", "create_error": failure.Code}, cleanupErr
-				}
-				return response{"invite_state": "rejected"}, err
+	createErr := client.Create(invite, token, doc)
+	var failure *agentroom.Failure
+	if errors.As(createErr, &failure) {
+		switch failure.Code {
+		case "ACCESS_DENIED", "INVALID_INPUT", "CONFLICT", "LIMIT_EXCEEDED", "UNSUPPORTED_PROFILE":
+			if _, err := os.Lstat(invitePath); err == nil {
+				return response{"invite_state": "retained", "create_error": failure.Code}, &agentroom.Failure{Code: "CONFLICT"}
 			}
+			return response{"invite_state": "rejected"}, createErr
 		}
-		return response{"invite_state": "pending"}, err
 	}
-	result, err := read(endpoint, invitePath, "room status", "")
+	if err := os.Link(recovery, invitePath); err != nil {
+		keep = true
+		result := response{"invite_state": "pending", "invite_recovery_path": recovery}
+		if errors.Is(err, os.ErrExist) {
+			return result, &agentroom.Failure{Code: "CONFLICT"}
+		}
+		return result, err
+	}
+	if createErr != nil {
+		return response{"invite_state": "pending"}, createErr
+	}
+	root, current, err := client.Read(invite)
 	if err != nil {
 		return response{"invite_state": "pending"}, &agentroom.Failure{Code: "UNCONFIRMED"}
 	}
-	result["invite_state"] = "ready"
-	return result, nil
-}
-
-func removeCreatedInvite(path string, created os.FileInfo) error {
-	current, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(created, current) || created.Size() != current.Size() ||
-		!created.ModTime().Equal(current.ModTime()) {
-		return &agentroom.Failure{Code: "CONFLICT"}
-	}
-	return os.Remove(path)
+	elements, _ := current.Elements()
+	return response{"code": "OK", "state": sceneState(elements), "revision": root.Revision,
+		"room": invite.Room, "invite_state": "ready"}, nil
 }
 
 func openRoom(endpoint, invitePath string) (*agentroom.Client, agentroom.Invite, error) {
@@ -332,12 +350,15 @@ func read(endpoint, invitePath, command, id string) (response, error) {
 		result["tokens"] = agentroom.Tokens(elements)
 	case "request status":
 		result["request_id"] = id
-		receipt, err := client.Status(invite, id)
+		receipt, change, err := client.Outcome(invite, id)
 		if err != nil {
 			return result, err
 		}
 		result["code"] = "COMMITTED"
 		result["receipt"] = receipt
+		if receipt.HasChange {
+			result["change"] = change
+		}
 	}
 	return result, nil
 }
@@ -387,7 +408,7 @@ func mutationResult(id string, dryRun bool, receipt agentroom.Receipt, change ag
 		result["confirmation"] = "room"
 		result["receipt"] = receipt
 		result["repeated"] = repeated
-		if !repeated {
+		if receipt.HasChange {
 			result["change"] = change
 		}
 	}

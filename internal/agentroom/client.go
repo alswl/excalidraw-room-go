@@ -163,25 +163,49 @@ func (c *Client) Status(invite Invite, id string) (Receipt, error) {
 	return receipt, err
 }
 
-// LookupReceipt distinguishes a definite missing ledger entry from a failed lookup.
-func (c *Client) LookupReceipt(invite Invite, id string) (Receipt, bool, error) {
-	if !requestPattern.MatchString(id) {
-		return Receipt{}, false, &Failure{"INVALID_INPUT"}
-	}
-	var receipt Receipt
-	var meta responseMeta
-	err := c.callWith(http.MethodGet, "/"+invite.Room+"/requests/"+id, invite.Token, nil, &receipt, nil, &meta)
-	if meta.missing {
-		return Receipt{}, false, nil
+// Outcome returns the first committed result, with the original receipt. Legacy
+// entries have only the receipt and leave HasChange false.
+func (c *Client) Outcome(invite Invite, id string) (Receipt, Change, error) {
+	r, found, err := c.lookupOutcome(invite, id, true)
+	if err == nil && !found {
+		err = &Failure{"UNCONFIRMED"}
 	}
 	if err != nil {
-		return Receipt{}, false, err
+		return Receipt{}, Change{}, err
 	}
-	if !validReceipt(receipt, invite.Epoch, id, meta.proposal) {
-		return Receipt{}, false, &Failure{"UNCONFIRMED"}
+	change, err := invite.openOutcome(r)
+	return r.Receipt, change, err
+}
+
+// LookupReceipt distinguishes a definite missing ledger entry from a failed lookup.
+func (c *Client) LookupReceipt(invite Invite, id string) (Receipt, bool, error) {
+	r, found, err := c.lookupOutcome(invite, id, false)
+	return r.Receipt, found, err
+}
+
+func (c *Client) lookupOutcome(invite Invite, id string, includeChange bool) (receiptOutcome, bool, error) {
+	if !requestPattern.MatchString(id) {
+		return receiptOutcome{}, false, &Failure{"INVALID_INPUT"}
 	}
-	receipt.Proposal = meta.proposal
-	return receipt, true, nil
+	var result receiptOutcome
+	var meta responseMeta
+	var headers map[string]string
+	if includeChange {
+		headers = map[string]string{outcomeHeader: "1"}
+	}
+	err := c.callWith(http.MethodGet, "/"+invite.Room+"/requests/"+id, invite.Token, nil, &result, headers, &meta)
+	if meta.missing {
+		return receiptOutcome{}, false, nil
+	}
+	if err != nil {
+		return receiptOutcome{}, false, err
+	}
+	if !validReceipt(result.Receipt, invite.Epoch, id, meta.proposal) {
+		return receiptOutcome{}, false, &Failure{"UNCONFIRMED"}
+	}
+	result.Proposal = meta.proposal
+	result.HasChange = len(result.Outcome) != 0
+	return result, true, nil
 }
 
 func validReceipt(receipt Receipt, epoch, id, proposal string) bool {
@@ -261,15 +285,16 @@ func (c *Client) mutateHead(invite Invite, id, digest string, preview bool, plan
 		return Receipt{}, Change{}, false, err
 	}
 	if !preview {
-		receipt, found, err := c.LookupReceipt(invite, id)
+		result, found, err := c.lookupOutcome(invite, id, true)
 		if err != nil {
 			return Receipt{}, Change{}, false, err
 		}
 		if found {
-			if receipt.Digest != digest {
+			if result.Digest != digest {
 				return Receipt{}, Change{}, false, &Failure{"REQUEST_ID_REUSED"}
 			}
-			return receipt, Change{}, true, nil
+			change, err := invite.openOutcome(result)
+			return result.Receipt, change, true, err
 		}
 	}
 	change, err := plan(root.Revision, doc)
@@ -284,37 +309,49 @@ func (c *Client) mutateHead(invite Invite, id, digest string, preview bool, plan
 	if err != nil {
 		return Receipt{}, Change{}, false, err
 	}
-	input := Commit{id, digest, next}
+	input := Commit{ID: id, Digest: digest, Root: next}
+	input.Outcome, err = invite.sealOutcome(input, change)
+	if err != nil {
+		return Receipt{}, Change{}, false, err
+	}
 	if prepare != nil {
 		if err := prepare(input, change); err != nil {
 			return Receipt{}, change, false, err
 		}
 	}
-	receipt, repeated, err := c.submit(invite, input)
+	return c.submit(invite, input)
+}
+
+func (c *Client) ResumeTracked(invite Invite, pending PendingUndo) (Receipt, Change, bool, error) {
+	if _, _, err := c.Read(invite); err != nil {
+		return Receipt{}, Change{}, false, err
+	}
+	receipt, change, repeated, err := c.submit(invite, pending.Commit)
+	if err == nil && !receipt.HasChange && pending.Record.Matches(receipt) {
+		// A pre-outcome journal can still prove that its own proposal landed.
+		receipt.HasChange = true
+		change = pending.Change
+	}
 	return receipt, change, repeated, err
 }
 
-func (c *Client) ResumeTracked(invite Invite, pending PendingUndo) (Receipt, bool, error) {
-	if _, _, err := c.Read(invite); err != nil {
-		return Receipt{}, false, err
-	}
-	return c.submit(invite, pending.Commit)
-}
-
-func (c *Client) submit(invite Invite, input Commit) (Receipt, bool, error) {
-	var receipt Receipt
+func (c *Client) submit(invite Invite, input Commit) (Receipt, Change, bool, error) {
+	var result receiptOutcome
 	var meta responseMeta
-	err := c.callWith(http.MethodPut, "/"+invite.Room, invite.Token, input, &receipt, nil, &meta)
+	headers := map[string]string{outcomeHeader: "1"}
+	err := c.callWith(http.MethodPut, "/"+invite.Room, invite.Token, input, &result, headers, &meta)
 	if err != nil {
-		return Receipt{}, false, err
+		return Receipt{}, Change{}, false, err
 	}
-	if !validReceipt(receipt, invite.Epoch, input.ID, meta.proposal) || receipt.Digest != input.Digest ||
-		receipt.Revision > input.Revision {
-		return Receipt{}, false, &Failure{"UNCONFIRMED"}
+	if !validReceipt(result.Receipt, invite.Epoch, input.ID, meta.proposal) || result.Digest != input.Digest {
+		return Receipt{}, Change{}, false, &Failure{"UNCONFIRMED"}
 	}
-	if meta.status == http.StatusCreated && (receipt.Revision != input.Revision || meta.proposal != input.proposal()) {
-		return Receipt{}, false, &Failure{"UNCONFIRMED"}
+	if meta.status == http.StatusCreated && (result.Revision != input.Revision || meta.proposal != input.proposal() ||
+		!bytes.Equal(result.Outcome, input.Outcome)) {
+		return Receipt{}, Change{}, false, &Failure{"UNCONFIRMED"}
 	}
-	receipt.Proposal = meta.proposal
-	return receipt, meta.status == http.StatusOK, nil
+	result.Proposal = meta.proposal
+	result.HasChange = len(result.Outcome) != 0
+	change, err := invite.openOutcome(result)
+	return result.Receipt, change, meta.status == http.StatusOK, err
 }

@@ -100,10 +100,20 @@ func (e *edit) rebindLabel(text Element, targetID string) error {
 		if !isContainer(old) || !hasReference(old, ref) {
 			return &Failure{"CONFLICT"}
 		}
-		if initial != targetID {
-			if err := e.unlink(old, ref); err != nil {
+		if initial == targetID {
+			// An explicit rebind repairs older labels that predate inherited groups.
+			groups, err := elementGroups(old)
+			if err != nil {
 				return err
 			}
+			if !slices.Equal(groups, field[[]string](text, "groupIds")) {
+				put(text, "groupIds", groups)
+				e.mark(text)
+			}
+			return nil
+		}
+		if err := e.unlink(old, ref); err != nil {
+			return err
 		}
 	}
 	if initial == targetID {
@@ -111,6 +121,7 @@ func (e *edit) rebindLabel(text Element, targetID string) error {
 	}
 	if targetID == "" {
 		put(text, "containerId", nil)
+		put(text, "groupIds", []string{})
 	} else {
 		container, err := e.checked(targetID)
 		if err != nil {
@@ -142,7 +153,12 @@ func (e *edit) rebindLabel(text Element, targetID string) error {
 		if err := e.link(container, ref); err != nil {
 			return err
 		}
+		groups, err := elementGroups(container)
+		if err != nil {
+			return err
+		}
 		put(text, "containerId", targetID)
+		put(text, "groupIds", groups)
 		put(text, "frameId", frame)
 		centerText(text, container)
 	}

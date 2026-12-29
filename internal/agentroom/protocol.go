@@ -25,6 +25,7 @@ const (
 	MaxBody        = 1 << 20
 	Protocol       = 1
 	proposalHeader = "X-Agent-Applied-Proposal"
+	outcomeHeader  = "X-Agent-Receipt-Outcome"
 )
 
 var (
@@ -58,14 +59,16 @@ type Commit struct {
 	ID     string `json:"id"`
 	Digest string `json:"digest"`
 	Root
+	Outcome []byte `json:"outcome,omitempty"`
 }
 
 type Receipt struct {
-	ID       string `json:"id"`
-	Digest   string `json:"digest"`
-	Epoch    string `json:"epoch"`
-	Revision uint64 `json:"revision"`
-	Proposal string `json:"proposal,omitempty"`
+	ID        string `json:"id"`
+	Digest    string `json:"digest"`
+	Epoch     string `json:"epoch"`
+	Revision  uint64 `json:"revision"`
+	Proposal  string `json:"proposal,omitempty"`
+	HasChange bool   `json:"-"`
 }
 
 func (c Commit) proposal() string {

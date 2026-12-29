@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -243,7 +244,7 @@ func TestAgentRoomReceiptReconciliation(t *testing.T) {
 	winner, replay := race(apply(a, same, ah), apply(b, same, bh), 0, "COMMITTED")
 	entries := saw("same", 201, 200)
 	if winner.Repeated || !replay.Repeated || winner.Receipt != replay.Receipt || winner.Receipt.Revision != base.Revision+1 ||
-		len(winner.Change.Affected) != 1 || len(replay.Change.Affected) != 0 || entries[0].proposal == entries[1].proposal ||
+		len(winner.Change.Affected) != 1 || !reflect.DeepEqual(winner.Change, replay.Change) || entries[0].proposal == entries[1].proposal ||
 		entries[0].applied != winner.Receipt.Proposal || entries[1].applied != winner.Receipt.Proposal {
 		t.Fatal("same-ID proposals did not resolve to one actual commit")
 	}
@@ -287,7 +288,7 @@ func TestAgentRoomReceiptReconciliation(t *testing.T) {
 	recovered := run(0, "COMMITTED", apply(a, lost, ah)...)
 	logs := saw("lost", 201)
 	if !recovered.Repeated || status.Receipt != recovered.Receipt || status.Receipt.Proposal != logs[0].proposal ||
-		read().Revision != base.Revision+1 {
+		status.Change.IDs["box"] == "" || !reflect.DeepEqual(status.Change, recovered.Change) || read().Revision != base.Revision+1 {
 		t.Fatal("lost reply did not recover the original winning proposal")
 	}
 	run(0, "COMMITTED", undo(a, ah, "undo-lost")...)
@@ -312,7 +313,7 @@ func TestAgentRoomReceiptReconciliation(t *testing.T) {
 	won, _ := race(apply(a, loss, ah), apply(b, loss, bh), 6, "UNCONFIRMED")
 	saw("lost-replay", 201, 200)
 	if status := run(0, "COMMITTED", "request", "status", "--invite-file", b, "--id", "lost-replay"); status.Receipt != won.Receipt ||
-		read().Revision != base.Revision+1 {
+		!reflect.DeepEqual(status.Change, won.Change) || read().Revision != base.Revision+1 {
 		t.Fatal("lost replay response did not resolve to the winner's receipt")
 	}
 	run(0, "COMMITTED", undo(b, bh, "undo-previous-after-lost-replay")...)

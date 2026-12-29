@@ -14,21 +14,23 @@ import (
 )
 
 const (
-	maxRooms    = 32
-	maxReceipts = 256
+	maxRooms        = 32
+	maxReceipts     = 256
+	maxOutcomeBytes = maxRooms * MaxBody
 )
 
 type room struct {
 	token    [32]byte
 	root     Root
-	receipts map[string]Receipt
+	receipts map[string]receiptOutcome
 	presence presence
 }
 
 type Coordinator struct {
-	provision [32]byte
-	mu        sync.Mutex
-	rooms     map[string]*room
+	provision    [32]byte
+	mu           sync.Mutex
+	rooms        map[string]*room
+	outcomeBytes int
 }
 
 func NewCoordinator(token string) *Coordinator {
@@ -92,7 +94,7 @@ func (c *Coordinator) Create(w http.ResponseWriter, r *http.Request) {
 	if !exists && !full {
 		c.rooms[newRoom.Room] = &room{
 			token: sha256.Sum256([]byte(newRoom.Token)), root: newRoom.Root,
-			receipts: make(map[string]Receipt),
+			receipts: make(map[string]receiptOutcome),
 		}
 	}
 	c.mu.Unlock()
@@ -136,7 +138,7 @@ func (c *Coordinator) Room(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusNotFound, "UNCONFIRMED")
 			return
 		}
-		writeReceipt(w, http.StatusOK, result)
+		writeReceipt(w, r, http.StatusOK, result)
 	case r.Method == http.MethodGet && !receipt:
 		c.mu.Lock()
 		root := room.root
@@ -155,7 +157,8 @@ func (c *Coordinator) commit(w http.ResponseWriter, r *http.Request, room *room)
 		return
 	}
 	digest, err := hex.DecodeString(change.Digest)
-	if err != nil || len(digest) != 32 || !requestPattern.MatchString(change.ID) || len(change.Sealed) < 28 {
+	if err != nil || len(digest) != 32 || !requestPattern.MatchString(change.ID) || len(change.Sealed) < 28 ||
+		(len(change.Outcome) != 0 && len(change.Outcome) < 28) {
 		fail(w, http.StatusBadRequest, "INVALID_INPUT")
 		return
 	}
@@ -164,37 +167,45 @@ func (c *Coordinator) commit(w http.ResponseWriter, r *http.Request, room *room)
 		fail(w, status, code)
 		return
 	}
-	writeReceipt(w, status, result)
+	writeReceipt(w, r, status, result)
 }
 
-func writeReceipt(w http.ResponseWriter, status int, result Receipt) {
+func writeReceipt(w http.ResponseWriter, r *http.Request, status int, result receiptOutcome) {
 	w.Header().Set(proposalHeader, result.Proposal)
-	// Keep the coordinator's existing receipt JSON compatible with older CLI builds.
+	// Older clients use a strict decoder and receive the original receipt JSON.
 	result.Proposal = ""
+	if r.Header.Get(outcomeHeader) != "1" {
+		result.Outcome = nil
+	}
 	writeJSON(w, status, result)
 }
 
-func (c *Coordinator) record(room *room, change Commit) (Receipt, int, string) {
+func (c *Coordinator) record(room *room, change Commit) (receiptOutcome, int, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if change.Epoch != room.root.Epoch {
-		return Receipt{}, http.StatusConflict, "UNSYNCED"
+		return receiptOutcome{}, http.StatusConflict, "UNSYNCED"
 	}
 	if prior, exists := room.receipts[change.ID]; exists {
 		if prior.Digest != change.Digest {
-			return Receipt{}, http.StatusConflict, "REQUEST_ID_REUSED"
+			return receiptOutcome{}, http.StatusConflict, "REQUEST_ID_REUSED"
 		}
 		return prior, http.StatusOK, ""
 	}
 	if change.Revision != room.root.Revision+1 {
-		return Receipt{}, http.StatusConflict, "HEAD_MOVED"
+		return receiptOutcome{}, http.StatusConflict, "HEAD_MOVED"
 	}
-	if len(room.receipts) >= maxReceipts {
-		return Receipt{}, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED"
+	if len(room.receipts) >= maxReceipts || len(change.Outcome) > maxOutcomeBytes-c.outcomeBytes {
+		return receiptOutcome{}, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED"
 	}
-	result := Receipt{change.ID, change.Digest, change.Epoch, change.Revision, change.proposal()}
+	result := receiptOutcome{
+		Receipt: Receipt{ID: change.ID, Digest: change.Digest, Epoch: change.Epoch,
+			Revision: change.Revision, Proposal: change.proposal()},
+		Outcome: change.Outcome,
+	}
 	room.root = change.Root
 	room.receipts[change.ID] = result
+	c.outcomeBytes += len(change.Outcome)
 	room.presence.emit("scene", "", change.Revision)
 	return result, http.StatusCreated, ""
 }

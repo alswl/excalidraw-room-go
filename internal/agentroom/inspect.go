@@ -36,7 +36,7 @@ func (d Document) Inspect(id string, region *[4]float64, includeDeleted bool) ([
 			(!includeDeleted && field[bool](element, "isDeleted")) {
 			continue
 		}
-		bounds, err := inspectionBounds(element)
+		bounds, err := geometryBounds(element)
 		if err != nil {
 			return nil, err
 		}
@@ -63,7 +63,7 @@ func (d Document) Inspect(id string, region *[4]float64, includeDeleted bool) ([
 	return result, nil
 }
 
-func inspectionBounds(element Element) ([4]float64, error) {
+func geometryBounds(element Element) ([4]float64, error) {
 	x, y := field[float64](element, "x"), field[float64](element, "y")
 	w, h := field[float64](element, "width"), field[float64](element, "height")
 	s, c := math.Sincos(field[float64](element, "angle"))

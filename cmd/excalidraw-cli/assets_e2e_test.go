@@ -81,9 +81,14 @@ func exerciseAssets(
 		t.Fatal("repeated source IDs collided with a prior import")
 	}
 	again := importScene(0, "COMMITTED", "merge-one", "--confirm", "room")
-	if !again.Repeated || again.Receipt != merged.Receipt || read(a).Revision != m2.Revision {
-		t.Fatal("repeated merge did not return the original receipt")
+	status := run(0, "COMMITTED", "request", "status", "--invite-file", b, "--id", "merge-one")
+	replayed := read(a)
+	if !again.Repeated || again.Receipt != merged.Receipt || status.Receipt != merged.Receipt ||
+		!reflect.DeepEqual(again.Change, merged.Change) || !reflect.DeepEqual(status.Change, merged.Change) ||
+		replayed.Revision != m2.Revision || !equalDocument(replayed.Document, m2.Document) {
+		t.Fatal("repeated merge did not return the first proposal's element, group and file mappings")
 	}
+	t.Log("merge status and replay returned first element, group and file mappings after a second collision")
 
 	members := []string{merged.Change.IDs["original-shape"], merged.Change.IDs["import-target"], merged.Change.IDs["import-arrow"], merged.Change.IDs["import-image"]}
 	copyInput := batch("copy-imported", m2.Tokens, map[string]any{"op": "copy", "id": "selection", "members": members})

@@ -142,7 +142,7 @@ func (d Document) merge(room string, input Import) (Change, error) {
 		files[id] = record
 	}
 	for _, element := range incoming {
-		if err := remapElement(element, change, false); err != nil {
+		if err := remapElement(element, change, field[bool](element, "isDeleted")); err != nil {
 			return Change{}, err
 		}
 		if !input.Replace && len(current) != 0 && len(element["index"]) != 0 {
@@ -302,8 +302,9 @@ func remapElement(e Element, change Change, detach bool) error {
 		if key == "fileId" {
 			ids = change.FileIDs
 		}
-		// A missing file is an error for both import and copy.
-		if err := remapField(e, key, ids, detach && key != "fileId"); err != nil {
+		// Historical links may be absent from an exported tombstone. Never
+		// resolve a missing link against a destination element or resource.
+		if err := remapField(e, key, ids, detach && (key != "fileId" || !liveElement(e))); err != nil {
 			return err
 		}
 	}

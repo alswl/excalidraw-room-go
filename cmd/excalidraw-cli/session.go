@@ -98,12 +98,15 @@ func sessionCommand(endpoint, invitePath, path, command, request string, count i
 	result := response{"code": "OK", "state": sceneState(elements), "revision": root.Revision, "member": session.ID, "presence": presence}
 	if request != "" {
 		result["request_id"] = request
-		receipt, err := client.Status(invite, request)
+		receipt, change, err := client.Outcome(invite, request)
 		if err != nil {
 			return result, err
 		}
 		result["code"] = "COMMITTED"
 		result["receipt"] = receipt
+		if receipt.HasChange {
+			result["change"] = change
+		}
 	}
 	return result, nil
 }

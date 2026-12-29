@@ -27,6 +27,23 @@ func (e *edit) editGroup(op Operation) error {
 		}
 		selected[id] = true
 	}
+	// Older callers list the roots only. Labels in the same group are part
+	// of the selected container's closure and still require their own token.
+	for _, label := range e.elements {
+		container := field[string](label, "containerId")
+		if !liveElement(label) || !selected[container] ||
+			!slices.Contains(field[[]string](label, "groupIds"), group) {
+			continue
+		}
+		id := field[string](label, "id")
+		if field[string](label, "type") != "text" || !hasReference(e.index[container], reference{id, "text"}) {
+			return &Failure{"CONFLICT"}
+		}
+		if _, err := e.checked(id); err != nil {
+			return err
+		}
+		selected[id] = true
+	}
 	members := make([]Element, 0, len(selected))
 	for _, element := range e.elements {
 		if !liveElement(element) {
@@ -238,12 +255,11 @@ func worldPath(element Element) ([][2]float64, error) {
 func groupBox(members []Element) ([4]float64, error) {
 	box := [4]float64{math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)}
 	for _, element := range members {
-		points, err := elementOutline(element)
+		bounds, err := geometryBounds(element)
 		if err != nil {
 			return box, err
 		}
-		minX, minY, maxX, maxY := bounds(points)
-		box = [4]float64{min(box[0], minX), min(box[1], minY), max(box[2], maxX), max(box[3], maxY)}
+		box = [4]float64{min(box[0], bounds[0]), min(box[1], bounds[1]), max(box[2], bounds[2]), max(box[3], bounds[3])}
 	}
 	return box, nil
 }

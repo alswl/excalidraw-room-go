@@ -297,7 +297,12 @@ func (e *edit) create(room string, op Operation) error {
 			if !isContainer(container) || field[bool](container, "locked") || slices.ContainsFunc(field[[]reference](container, "boundElements"), func(r reference) bool { return r.Type == "text" }) {
 				return &Failure{"INVALID_INPUT"}
 			}
+			groups, err := elementGroups(container)
+			if err != nil {
+				return err
+			}
 			put(element, "containerId", field[string](container, "id"))
+			put(element, "groupIds", groups)
 			if frame, ok := container["frameId"]; ok {
 				element["frameId"] = frame
 			}

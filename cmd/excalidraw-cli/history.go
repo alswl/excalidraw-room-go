@@ -161,10 +161,10 @@ func trackedApply(client *agentroom.Client, invite agentroom.Invite, batch agent
 		if err := invite.CheckUndoReplay(pending.Record, batch); err != nil {
 			return response{"request_id": batch.ID}, err
 		}
-		receipt, repeated, err := client.ResumeTracked(invite, *pending)
+		receipt, change, repeated, err := client.ResumeTracked(invite, *pending)
 		var failure *agentroom.Failure
 		if !errors.As(err, &failure) || failure.Code != "HEAD_MOVED" {
-			return h.result(batch.ID, receipt, pending.Change, repeated, err)
+			return h.result(batch.ID, receipt, change, repeated, err)
 		}
 		// The exact old candidate lost CAS and cannot land after this head.
 		next := h.data

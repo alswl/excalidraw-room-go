@@ -15,7 +15,7 @@ func (e *edit) group(room string, op Operation) error {
 		found := false
 		for _, element := range e.elements {
 			groups := field[[]string](element, "groupIds")
-			if field[bool](element, "isDeleted") || !slices.Contains(groups, id) {
+			if !liveElement(element) || field[string](element, "containerId") != "" || !slices.Contains(groups, id) {
 				continue
 			}
 			if err := e.changeGroups(element, slices.DeleteFunc(groups, func(group string) bool { return group == id })); err != nil {
@@ -35,6 +35,7 @@ func (e *edit) group(room string, op Operation) error {
 	hash := e.elementHash(room, "group/"+op.ID)
 	groupID := hex.EncodeToString(hash[:10])
 	seen := make(map[string]bool, len(op.Members))
+	members := make([]Element, 0, len(op.Members))
 	for _, member := range op.Members {
 		element, err := e.checked(member)
 		if err != nil {
@@ -45,10 +46,25 @@ func (e *edit) group(room string, op Operation) error {
 			return &Failure{"INVALID_INPUT"}
 		}
 		seen[id] = true
+		members = append(members, element)
+	}
+	roots := 0
+	for _, element := range members {
+		if container := field[string](element, "containerId"); container != "" {
+			if !seen[container] || field[string](element, "type") != "text" ||
+				!hasReference(e.index[container], reference{field[string](element, "id"), "text"}) {
+				return &Failure{"CONFLICT"}
+			}
+			continue
+		}
 		groups := field[[]string](element, "groupIds")
 		if err := e.changeGroups(element, append(groups, groupID)); err != nil {
 			return err
 		}
+		roots++
+	}
+	if roots < 2 {
+		return &Failure{"INVALID_INPUT"}
 	}
 	e.change.IDs[op.ID] = groupID
 	return nil
@@ -58,17 +74,45 @@ func (e *edit) changeGroups(element Element, groups []string) error {
 	if _, err := e.checked(field[string](element, "id")); err != nil {
 		return err
 	}
-	if field[bool](element, "locked") ||
-		(field[string](element, "type") == "text" && field[string](element, "containerId") != "") {
+	if field[bool](element, "locked") {
 		return &Failure{"INVALID_INPUT"}
 	}
-	var existing []string
-	if raw, ok := element["groupIds"]; ok && json.Unmarshal(raw, &existing) != nil {
+	if _, err := elementGroups(element); err != nil {
+		return err
+	}
+	var refs []reference
+	if raw, ok := element["boundElements"]; ok && json.Unmarshal(raw, &refs) != nil {
 		return &Failure{"INVALID_INPUT"}
+	}
+	for _, ref := range refs {
+		if ref.Type != "text" {
+			continue
+		}
+		label, err := e.checked(ref.ID)
+		if err != nil {
+			return err
+		}
+		if field[bool](label, "locked") || field[string](label, "type") != "text" ||
+			field[string](label, "containerId") != field[string](element, "id") {
+			return &Failure{"CONFLICT"}
+		}
+		put(label, "groupIds", groups)
+		e.mark(label)
 	}
 	put(element, "groupIds", groups)
 	e.mark(element)
 	return nil
+}
+
+func elementGroups(element Element) ([]string, error) {
+	var groups []string
+	if raw, ok := element["groupIds"]; ok && json.Unmarshal(raw, &groups) != nil {
+		return nil, &Failure{"INVALID_INPUT"}
+	}
+	if groups == nil {
+		groups = []string{}
+	}
+	return groups, nil
 }
 
 func (e *edit) layer(op Operation) error {

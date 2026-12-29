@@ -169,9 +169,33 @@ func TestAgentRoomHardening(t *testing.T) {
 				}
 			}
 		}
-		deleted := write(t, "deleted-image.excalidraw", `{"type":"excalidraw","elements":[{"id":"gone","type":"image","fileId":"absent","isDeleted":true}]}`)
+		deleted := write(t, "deleted-image.excalidraw", `{"type":"excalidraw","elements":[
+			{"id":"gone","type":"image","fileId":"absent","frameId":"old-frame","isDeleted":true,"opaque":{"keep":true}}]}`)
 		invite := create(t, "deleted-image", deleted)
-		run(t, 0, "OK", "scene", "export", "--invite-file", invite, "--output", filepath.Join(dir, "deleted-export.excalidraw"))
+		export := filepath.Join(dir, "deleted-export.excalidraw")
+		run(t, 0, "OK", "scene", "export", "--invite-file", invite, "--output", export)
+		// A destination file with the same ID must not satisfy a missing source reference.
+		dest := create(t, "reimport-deleted", write(t, "tombstone-destination.excalidraw",
+			`{"type":"excalidraw","elements":[{"id":"gone","type":"rectangle"},{"id":"old-frame","type":"frame"}],"files":{"absent":{"id":"absent","custom":"unchanged"}}}`))
+		read := func() testResult { return run(t, 0, "OK", "scene", "list", "--invite-file", dest) }
+		before := read()
+		live := write(t, "live-missing.excalidraw", `{"type":"excalidraw","elements":[{"id":"live","type":"image","fileId":"absent"}]}`)
+		run(t, 5, "CONFLICT", "scene", "import", "--invite-file", dest, "--id", "live-missing", "--input", live, "--confirm", "room")
+		if after := read(); after.Revision != before.Revision || !equalDocument(before.Document, after.Document) {
+			t.Fatal("missing live source image changed the destination")
+		}
+		merged := run(t, 0, "COMMITTED", "scene", "import", "--invite-file", dest, "--id", "tombstone", "--input", export, "--confirm", "room")
+		after := read()
+		newID := merged.Change.IDs["gone"]
+		imported := byID(t, after.Document)[newID]
+		if newID == "" || newID == "gone" || string(imported["isDeleted"]) != "true" ||
+			string(imported["fileId"]) != "null" || string(imported["frameId"]) != "null" ||
+			string(imported["opaque"]) != `{"keep":true}` ||
+			!bytes.Equal(before.Document["files"], after.Document["files"]) ||
+			after.Tokens["gone"] != before.Tokens["gone"] || after.Tokens["old-frame"] != before.Tokens["old-frame"] {
+			t.Fatal("reimported tombstone captured a destination reference or modified the original drawing")
+		}
+		t.Log("tombstone reimport detached only missing historical links and preserved destination bytes and tokens")
 	})
 
 	t.Run("invite distinguishes rejected and pending creation", func(t *testing.T) {
@@ -194,41 +218,63 @@ func TestAgentRoomHardening(t *testing.T) {
 			t.Fatal("the retained invite did not recover the committed room")
 		}
 
-		replaced := filepath.Join(dir, "replaced-invite")
-		pause := &pausedWrite{entered: make(chan struct{}), abandoned: make(chan struct{})}
-		holdCreate.Store(pause)
-		var output bytes.Buffer
-		process := exec.CommandContext(ctx, bin, "room", "create", "--create-token-file", wrong,
-			"--invite-out", replaced, "--server", svc.URL)
-		process.Stdout = &output
-		if err := process.Start(); err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			if process.ProcessState == nil {
-				_ = process.Process.Kill()
-				_ = process.Wait()
-			}
-		}()
-		select {
-		case <-pause.entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("creation never reached the paused request")
-		}
-		original := "another process's file"
-		if err := os.Rename(write(t, "other-invite", original), replaced); err != nil {
-			t.Fatal(err)
-		}
-		close(pause.abandoned)
-		var exit *exec.ExitError
-		err = process.Wait()
-		t.Logf("excalidraw-cli room create with replaced invite\nexit=%v\n%s", err, output.Bytes())
-		var conflict testResult
-		current, readErr := os.ReadFile(replaced)
-		if !errors.As(err, &exit) || exit.ExitCode() != 5 ||
-			json.Unmarshal(output.Bytes(), &conflict) != nil || conflict.Code != "CONFLICT" ||
-			conflict.InviteState != "retained" || readErr != nil || string(current) != original {
-			t.Fatal("rejected creation removed or changed another process's file")
+		for _, tc := range []struct {
+			name, tokenPath, state string
+		}{
+			{"rejected-create-occupied-target", wrong, "retained"},
+			{"committed-create-occupied-target", provision, "pending"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(dir, tc.name)
+				pause := &pausedWrite{entered: make(chan struct{}), abandoned: make(chan struct{})}
+				holdCreate.Store(pause)
+				var output bytes.Buffer
+				process := exec.CommandContext(ctx, bin, "room", "create", "--create-token-file", tc.tokenPath,
+					"--invite-out", path, "--server", svc.URL)
+				process.Stdout = &output
+				if err := process.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if process.ProcessState == nil {
+						_ = process.Process.Kill()
+						_ = process.Wait()
+					}
+				}()
+				select {
+				case <-pause.entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("creation never reached the paused request")
+				}
+				other := "another process's file"
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("creation published a credential before receiving a decision: %v", err)
+				}
+				if err := os.Rename(write(t, tc.name+".other", other), path); err != nil {
+					t.Fatal(err)
+				}
+				close(pause.abandoned)
+				var exit *exec.ExitError
+				err := process.Wait()
+				t.Logf("excalidraw-cli room create with occupied target\nexit=%v\n%s", err, output.Bytes())
+				var conflict struct {
+					testResult
+					Recovery string `json:"invite_recovery_path"`
+				}
+				current, readErr := os.ReadFile(path)
+				if !errors.As(err, &exit) || exit.ExitCode() != 5 ||
+					json.Unmarshal(output.Bytes(), &conflict) != nil || conflict.Code != "CONFLICT" ||
+					conflict.InviteState != tc.state || readErr != nil || string(current) != other {
+					t.Fatal("creation removed or changed another process's file")
+				}
+				if tc.state == "pending" {
+					info, err := os.Stat(conflict.Recovery)
+					if err != nil || info.Mode().Perm() != 0600 {
+						t.Fatalf("no private invite for recovery: %v", err)
+					}
+					run(t, 0, "OK", "room", "status", "--invite-file", conflict.Recovery)
+				}
+			})
 		}
 	})
 

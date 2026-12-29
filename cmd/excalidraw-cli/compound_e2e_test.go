@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -68,7 +69,7 @@ func exerciseCompoundEdits(
 	index = byID(t, state.Document)
 	if bindingTarget(index[arrow], "startBinding") != left || bindingTarget(index[arrow], "endBinding") != external ||
 		referenceExists(index[right], arrow, "arrow") || !referenceExists(index[external], arrow, "arrow") ||
-		referenceExists(index[arrow], label, "text") || !referenceExists(index[right], label, "text") {
+		referenceExists(index[arrow], label, "text") || !referenceExists(index[right], label, "text") || !bytes.Equal(index[right]["groupIds"], index[label]["groupIds"]) {
 		t.Fatal("retarget did not remove the old and install the new reverse relations")
 	}
 	apply(b, 0, "COMMITTED", "detach-start", state, map[string]any{"op": "unbind", "id": arrow, "slot": "start"})
@@ -183,6 +184,75 @@ func exerciseCompoundEdits(
 		undone.Tokens[ids["original"]] != state.Tokens[ids["original"]] {
 		t.Fatal("undo failed to restore compound geometry and preserve the original")
 	}
+	newLabel := apply(a, 0, "COMMITTED", "create-group-label", undone,
+		map[string]any{"op": "text", "id": "new-label", "container": left, "text": "L"})
+	leftLabel := newLabel.Change.IDs["new-label"]
+	current := read(b)
+	withoutLabel := read(b)
+	delete(withoutLabel.Tokens, leftLabel)
+	apply(b, 5, "CONFLICT", "ungroup-without-label-token", withoutLabel, map[string]any{"op": "ungroup", "id": group})
+	if unchanged := read(a); unchanged.Revision != current.Revision || !equalDocument(unchanged.Document, current.Document) {
+		t.Fatal("ungroup with a missing label token changed the scene")
+	}
+	for _, tc := range []struct {
+		id, suffix string
+		want       []string
+	}{
+		{group, "inner", []string{ids["outer"]}},
+		{ids["outer"], "outer", []string{}},
+	} {
+		apply(b, 0, "COMMITTED", "ungroup-with-labels-"+tc.suffix, current, map[string]any{"op": "ungroup", "id": tc.id})
+		current = read(a)
+		elements := byID(t, current.Document)
+		expected, _ := json.Marshal(tc.want)
+		for _, id := range []string{left, right, leftLabel, label} {
+			if !bytes.Equal(elements[id]["groupIds"], expected) {
+				t.Fatalf("group %s left inconsistent membership on %s", tc.suffix, id)
+			}
+		}
+		if !referenceExists(elements[left], leftLabel, "text") || !referenceExists(elements[right], label, "text") {
+			t.Fatal("ungroup removed a bound label")
+		}
+	}
+	t.Log("created and rebound labels share nested membership and both ungroup operations preserve reciprocal bindings")
+
+	mixed := apply(a, 0, "COMMITTED", "mixed-group-seed", current,
+		map[string]any{"op": "ellipse", "id": "oval", "x": 600, "y": 40, "width": 100, "height": 30},
+		map[string]any{"op": "diamond", "id": "kite", "x": 780, "y": 50, "width": 90, "height": 70},
+		map[string]any{"op": "polyline", "id": "path", "x": 710, "y": 66, "points": [][]int{{0, 0}, {44, -19}, {57, 7}}},
+		map[string]any{"op": "rotate", "id": "oval", "angle": .42},
+		map[string]any{"op": "rotate", "id": "kite", "angle": .72},
+		map[string]any{"op": "rotate", "id": "path", "angle": .18},
+		map[string]any{"op": "group", "id": "mixed", "members": []string{"oval", "kite", "path"}})
+	mixedIDs := mixed.Change.IDs
+	mixedMembers := []string{mixedIDs["oval"], mixedIDs["kite"], mixedIDs["path"]}
+	box := [4]float64{math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)}
+	queried := run(0, "OK", "scene", "query", "--invite-file", b, "--region=550,-20,920,150")
+	originalBounds := make(map[string][4]float64)
+	for _, item := range queried.Matches {
+		id := elementString(item.Element, "id")
+		if slices.Contains(mixedMembers, id) {
+			originalBounds[id] = item.Bounds
+			box = [4]float64{min(box[0], item.Bounds[0]), min(box[1], item.Bounds[1]),
+				max(box[2], item.Bounds[2]), max(box[3], item.Bounds[3])}
+		}
+	}
+	if len(originalBounds) != len(mixedMembers) {
+		t.Fatal("query missed a mixed geometry member")
+	}
+	pivot := [2]float64{(box[0] + box[2]) / 2, (box[1] + box[3]) / 2}
+	apply(b, 0, "COMMITTED", "mixed-group-resize", read(a),
+		map[string]any{"op": "group-resize", "id": mixedIDs["mixed"], "members": mixedMembers, "scale": 1.5})
+	for _, id := range mixedMembers {
+		got := run(0, "OK", "scene", "get", "--invite-file", a, "--id", id).Match.Bounds
+		for i, coord := range originalBounds[id] {
+			want := pivot[i%2] + (coord-pivot[i%2])*1.5
+			if math.Abs(got[i]-want) > 1e-6 {
+				t.Fatalf("default pivot disagreed with query for %s: got %v expected coordinate %g", id, got, want)
+			}
+		}
+	}
+	t.Logf("mixed rotated ellipse, diamond and polyline resize used query bounds center %v", pivot)
 	exerciseAssetCommands(t, run, batch, read, a, b, dir)
 }
 
