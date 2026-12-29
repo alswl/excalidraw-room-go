@@ -1,4 +1,4 @@
-// Command excalidraw-cli provides a pure Agent collaboration client.
+// Command excalidraw-cli provides Agent room collaboration and legacy observation.
 package main
 
 import (
@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
 	"github.com/alswl/excalidraw-room-go/pkg/version"
@@ -68,12 +69,14 @@ func exitCode(code string) int {
 const usage = `excalidraw-cli version
 excalidraw-cli room create --server URL --create-token-file PATH --invite-out PATH [--seed PATH]
 excalidraw-cli room join --server URL --invite-file PATH [--session-out PATH]
+excalidraw-cli room join --legacy --server URL --invite-file PATH [--timeout DURATION]
 excalidraw-cli room status|members --server URL --invite-file PATH
 excalidraw-cli room reconnect --server URL --invite-file PATH --session-file PATH [--request-id ID]
 excalidraw-cli room leave --server URL --invite-file PATH --session-file PATH
 excalidraw-cli room watch --server URL --invite-file PATH --session-file PATH [--count N]
 excalidraw-cli session serve --server URL --invite-file PATH --session-file PATH [--count N]
 excalidraw-cli scene list --server URL --invite-file PATH
+excalidraw-cli scene list --legacy --server URL --invite-file PATH [--timeout DURATION] [--updates N]
 excalidraw-cli scene get --server URL --invite-file PATH --id ID [--include-deleted]
 excalidraw-cli scene query --server URL --invite-file PATH --region X1,Y1,X2,Y2 [--include-deleted]
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--dry-run | --confirm room [--history PATH]]
@@ -108,6 +111,14 @@ func run(args []string) (response, error) {
 		return createRoom(*endpoint, *token, *invite, *seed)
 	}
 	invitePath := options.String("invite-file", "", "")
+	var legacy bool
+	var timeout time.Duration
+	if command == "room join" || command == "scene list" || command == "scene apply" {
+		options.BoolVar(&legacy, "legacy", false, "")
+	}
+	if command == "room join" || command == "scene list" {
+		options.DurationVar(&timeout, "timeout", 0, "")
+	}
 	switch command {
 	case "scene get", "scene query":
 		var id, region string
@@ -141,6 +152,15 @@ func run(args []string) (response, error) {
 	case "room join":
 		session := options.String("session-out", "", "")
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 {
+			return invalid()
+		}
+		if legacy {
+			if *session != "" {
+				return invalid()
+			}
+			return readLegacy(*endpoint, *invitePath, timeout, 0)
+		}
+		if timeout != 0 {
 			return invalid()
 		}
 		if *session == "" {
@@ -198,17 +218,32 @@ func run(args []string) (response, error) {
 		dryRun := options.Bool("dry-run", false, "")
 		confirm := options.String("confirm", "", "")
 		history := options.String("history", "", "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *input == "" ||
-			(!*dryRun && *confirm != "room") || (*dryRun && *confirm != "") {
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 {
+			return invalid()
+		}
+		if legacy {
+			return response{"profile": "legacy"}, &agentroom.Failure{Code: "UNSUPPORTED_PROFILE"}
+		}
+		if *input == "" || (!*dryRun && *confirm != "room") || (*dryRun && *confirm != "") {
 			return invalid()
 		}
 		return apply(*endpoint, *invitePath, *input, *history, *dryRun)
 	case "room status", "scene list", "request status":
 		var id string
+		var updates int
+		if command == "scene list" {
+			options.IntVar(&updates, "updates", 0, "")
+		}
 		if command == "request status" {
 			options.StringVar(&id, "id", "", "")
 		}
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 || (command == "request status" && id == "") {
+			return invalid()
+		}
+		if legacy {
+			return readLegacy(*endpoint, *invitePath, timeout, updates)
+		}
+		if timeout != 0 || updates != 0 {
 			return invalid()
 		}
 		return read(*endpoint, *invitePath, command, id)
