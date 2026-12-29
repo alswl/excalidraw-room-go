@@ -112,7 +112,7 @@ func createPath(element Element, op Operation) error {
 	return nil
 }
 
-func bounds(points [][2]float64) (minX, minY, maxX, maxY float64) {
+func bounds[P ~[2]float64](points []P) (minX, minY, maxX, maxY float64) {
 	minX, minY = points[0][0], points[0][1]
 	maxX, maxY = minX, minY
 	for _, point := range points[1:] {
@@ -200,62 +200,7 @@ func boundID(element Element, key string) string {
 	return field[binding](element, key).ElementID
 }
 
-func (e *edit) refreshArrow(arrow Element, moved string) error {
-	startID, endID := boundID(arrow, "startBinding"), boundID(arrow, "endBinding")
-	if startID != moved && endID != moved {
-		return &Failure{"INVALID_INPUT"}
-	}
-	return e.redrawArrow(arrow)
-}
-
 func straightArrow(arrow Element) bool {
 	return field[string](arrow, "type") == "arrow" && !field[bool](arrow, "elbowed") &&
 		field[float64](arrow, "angle") == 0 && len(field[[][2]float64](arrow, "points")) == 2
-}
-
-func (e *edit) redrawArrow(arrow Element) error {
-	if !straightArrow(arrow) {
-		return &Failure{"INVALID_INPUT"}
-	}
-	startID, endID := boundID(arrow, "startBinding"), boundID(arrow, "endBinding")
-	points := field[[][2]float64](arrow, "points")
-	x, y := field[float64](arrow, "x"), field[float64](arrow, "y")
-	sx, sy := x+points[0][0], y+points[0][1]
-	ex, ey := x+points[1][0], y+points[1][1]
-	nodes := [2]Element{}
-	for i, id := range []string{startID, endID} {
-		if id == "" {
-			continue
-		}
-		node, err := e.checked(id)
-		if err != nil {
-			return err
-		}
-		if !bindable(node) {
-			return &Failure{"INVALID_INPUT"}
-		}
-		nodes[i] = node
-	}
-	switch {
-	case nodes[0] != nil && nodes[1] != nil:
-		arrowGeometry(arrow, nodes[0], nodes[1])
-	case nodes[0] != nil:
-		cx, cy := center(nodes[0])
-		dx, dy := direction(ex-cx, ey-cy)
-		sx, sy = anchor(nodes[0], dx, dy)
-		putArrowPoints(arrow, sx, sy, ex, ey)
-	case nodes[1] != nil:
-		cx, cy := center(nodes[1])
-		dx, dy := direction(sx-cx, sy-cy)
-		ex, ey = anchor(nodes[1], dx, dy)
-		putArrowPoints(arrow, sx, sy, ex, ey)
-	}
-	return e.updateLabels(arrow)
-}
-
-func direction(dx, dy float64) (float64, float64) {
-	if dx == 0 && dy == 0 {
-		return 1, 0
-	}
-	return dx, dy
 }

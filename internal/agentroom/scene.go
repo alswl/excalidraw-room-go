@@ -326,9 +326,9 @@ func (e *edit) create(room string, op Operation) error {
 			!bindable(start) || !bindable(end) || field[bool](start, "locked") || field[bool](end, "locked") {
 			return &Failure{"INVALID_INPUT"}
 		}
-		arrowGeometry(element, start, end)
-		put(element, "startBinding", endpoint(start))
-		put(element, "endBinding", endpoint(end))
+		if err := initializeArrow(element, start, end); err != nil {
+			return err
+		}
 		put(element, "startArrowhead", nil)
 		put(element, "endArrowhead", "arrow")
 		put(element, "lastCommittedPoint", nil)
@@ -384,48 +384,12 @@ func endpoint(node Element) map[string]any {
 func center(e Element) (float64, float64) {
 	x, y := field[float64](e, "x"), field[float64](e, "y")
 	if field[string](e, "type") == "arrow" {
-		points := field[[][2]float64](e, "points")
-		if len(points) == 2 {
-			return x + (points[0][0]+points[1][0])/2, y + (points[0][1]+points[1][1])/2
+		if route, err := arrowWorldPoints(e); err == nil {
+			p := routeMidpoint(route)
+			return p[0], p[1]
 		}
 	}
 	return x + field[float64](e, "width")/2, y + field[float64](e, "height")/2
-}
-
-func anchor(node Element, dx, dy float64) (float64, float64) {
-	x, y := center(node)
-	sine, cosine := math.Sincos(field[float64](node, "angle"))
-	horizontal := math.Abs(dx*cosine+dy*sine) / (field[float64](node, "width")/2 + 4)
-	vertical := math.Abs(-dx*sine+dy*cosine) / (field[float64](node, "height")/2 + 4)
-	denominator := math.Max(horizontal, vertical)
-	switch field[string](node, "type") {
-	case "diamond":
-		denominator = horizontal + vertical
-	case "ellipse":
-		denominator = math.Hypot(horizontal, vertical)
-	}
-	scale := 1 / denominator
-	return x + dx*scale, y + dy*scale
-}
-
-func arrowGeometry(arrow, start, end Element) {
-	sx, sy := center(start)
-	ex, ey := center(end)
-	dx, dy := ex-sx, ey-sy
-	if dx == 0 && dy == 0 {
-		dx = 1
-	}
-	sx, sy = anchor(start, dx, dy)
-	ex, ey = anchor(end, -dx, -dy)
-	putArrowPoints(arrow, sx, sy, ex, ey)
-}
-
-func putArrowPoints(arrow Element, sx, sy, ex, ey float64) {
-	put(arrow, "x", sx)
-	put(arrow, "y", sy)
-	put(arrow, "width", math.Abs(ex-sx))
-	put(arrow, "height", math.Abs(ey-sy))
-	put(arrow, "points", [][2]float64{{0, 0}, {ex - sx, ey - sy}})
 }
 
 func textFields(element Element, text string) {
@@ -530,9 +494,6 @@ func (e *edit) updateBindings(container Element) error {
 			}
 			centerText(target, container)
 		case "arrow":
-			if field[bool](target, "elbowed") || len(field[[][2]float64](target, "points")) != 2 {
-				return &Failure{"INVALID_INPUT"}
-			}
 			if err := e.refreshArrow(target, field[string](container, "id")); err != nil {
 				return err
 			}

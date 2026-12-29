@@ -1,7 +1,6 @@
 package agentroom
 
 import (
-	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"slices"
@@ -77,73 +76,115 @@ func (e *edit) layer(op Operation) error {
 	if err != nil {
 		return err
 	}
-	if field[bool](element, "locked") ||
-		(field[string](element, "type") == "text" && field[string](element, "containerId") != "") {
+	if field[bool](element, "locked") || field[string](element, "containerId") != "" {
 		return &Failure{"INVALID_INPUT"}
 	}
-	var live []int
-	from := 0
 	id := field[string](element, "id")
+	block := []Element{element}
+	moving := map[string]bool{id: true}
+	var live []int
+	var roots []string
+	from := 0
 	for i, current := range e.elements {
-		if field[bool](current, "isDeleted") {
+		if !liveElement(current) {
 			continue
 		}
-		if field[string](current, "id") == id {
-			from = len(live)
-		}
 		live = append(live, i)
+		currentID := field[string](current, "id")
+		container := field[string](current, "containerId")
+		if container == id {
+			if field[string](current, "type") != "text" || len(block) != 1 ||
+				!hasReference(element, reference{currentID, "text"}) || field[bool](current, "locked") {
+				return &Failure{"CONFLICT"}
+			}
+			if _, err := e.checked(currentID); err != nil {
+				return err
+			}
+			block = append(block, current)
+			moving[currentID] = true
+		}
+		if container == "" {
+			if currentID == id {
+				from = len(roots)
+			}
+			roots = append(roots, currentID)
+		}
 	}
-	var to int
+	for _, ref := range field[[]reference](element, "boundElements") {
+		if ref.Type == "text" && !moving[ref.ID] {
+			return &Failure{"CONFLICT"}
+		}
+	}
+	var neighbor string
 	switch op.Direction {
-	case "front":
-		to = len(live) - 1
-	case "back":
-		to = 0
+	case "front", "back":
 	case "forward":
-		to = min(from+1, len(live)-1)
+		if from+1 == len(roots) {
+			return nil
+		}
+		neighbor = roots[from+1]
 	case "backward":
-		to = max(from-1, 0)
+		if from == 0 {
+			return nil
+		}
+		neighbor = roots[from-1]
 	default:
 		return &Failure{"INVALID_INPUT"}
 	}
-	if from == to {
-		return nil
+
+	rest := make([]Element, 0, len(live)-len(block))
+	insert := 0
+	found := false
+	for _, i := range live {
+		current := e.elements[i]
+		currentID := field[string](current, "id")
+		if moving[currentID] {
+			continue
+		}
+		inUnit := neighbor != "" &&
+			(currentID == neighbor || field[string](current, "containerId") == neighbor)
+		if inUnit && (op.Direction == "forward" || !found) {
+			insert = len(rest)
+			if op.Direction == "forward" {
+				insert++
+			}
+			found = true
+		}
+		rest = append(rest, current)
 	}
-	low, high := min(from, to), max(from, to)
-	positions := live[low : high+1]
-	order := make([]Element, len(positions))
-	indices := make([]json.RawMessage, len(positions))
-	for i, position := range positions {
-		current := e.elements[position]
-		if _, err := e.checked(field[string](current, "id")); err != nil {
+	if op.Direction == "front" {
+		insert = len(rest)
+	}
+	order := slices.Concat(rest[:insert], block, rest[insert:])
+	changed := false
+	for j, i := range live {
+		before := field[string](e.elements[i], "id")
+		after := field[string](order[j], "id")
+		if before == after {
+			continue
+		}
+		if _, err := e.checked(before); err != nil {
 			return err
 		}
-		order[i], indices[i] = current, current["index"]
-	}
-	if from < to {
-		copy(order, order[1:])
-		order[len(order)-1] = element
-	} else {
-		copy(order[1:], order)
-		order[0] = element
-	}
-	for i, position := range positions {
-		current := order[i]
-		if !bytes.Equal(current["index"], indices[i]) {
-			if field[bool](current, "locked") {
-				return &Failure{"INVALID_INPUT"}
-			}
-			if indices[i] == nil {
-				delete(current, "index")
-			} else {
-				current["index"] = indices[i]
-			}
-			e.mark(current)
+		if _, err := e.checked(after); err != nil {
+			return err
 		}
-		e.elements[position] = current
+		changed = true
 	}
-	// A reordering changes the moved element's token even with unindexed slots.
-	e.mark(element)
+	if !changed {
+		return nil
+	}
+	for j, i := range live {
+		e.elements[i] = order[j]
+	}
+	for _, member := range block {
+		// Preserve unrelated index fields and their tokens. The moved block
+		// uses scene order until a consumer assigns it new fractional indices.
+		if _, hasIndex := member["index"]; hasIndex {
+			put(member, "index", nil)
+		}
+		e.mark(member)
+	}
 	return nil
 }
 

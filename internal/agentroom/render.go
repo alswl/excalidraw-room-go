@@ -294,7 +294,7 @@ func (d *drawing) addArrowHead(item drawItem, kind string, start bool) {
 		if kind != "arrow" && kind != "triangle" {
 			d.note("Arrow heads other than open arrows and triangles use an open-arrow approximation.")
 		}
-		length := max(8, item.width*4)
+		length := min(max(8, item.width*4), n*.8)
 		dx, dy = dx/n*length, dy/n*length
 		left := point{tip[0] - dx + dy*0.45, tip[1] - dy - dx*0.45}
 		right := point{tip[0] - dx - dy*0.45, tip[1] - dy + dx*0.45}

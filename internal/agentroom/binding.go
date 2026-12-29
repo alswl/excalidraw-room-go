@@ -19,7 +19,7 @@ func (e *edit) rebind(op Operation) error {
 	if op.Slot == "container" {
 		return e.rebindLabel(source, op.Target)
 	}
-	if !straightArrow(source) || (op.Slot != "start" && op.Slot != "end") {
+	if (op.Slot != "start" && op.Slot != "end") || field[string](source, "type") != "arrow" {
 		return &Failure{"INVALID_INPUT"}
 	}
 	key, other := "startBinding", "endBinding"
@@ -76,7 +76,7 @@ func (e *edit) rebind(op Operation) error {
 		}
 		put(source, key, endpoint(target))
 	}
-	if err := e.redrawArrow(source); err != nil {
+	if err := e.routeArrow(source, [2]bool{op.Slot == "start", op.Slot == "end"}); err != nil {
 		return err
 	}
 	e.mark(source)
@@ -116,9 +116,13 @@ func (e *edit) rebindLabel(text Element, targetID string) error {
 		if err != nil {
 			return err
 		}
-		if !isContainer(container) ||
-			(field[string](container, "type") == "arrow" && !straightArrow(container)) {
+		if !isContainer(container) {
 			return &Failure{"INVALID_INPUT"}
+		}
+		if field[string](container, "type") == "arrow" {
+			if _, err := arrowWorldPoints(container); err != nil {
+				return err
+			}
 		}
 		// Bound text is not a legal arrow target. Also verify the existing
 		// container's label slot before adding the opposite reference.
