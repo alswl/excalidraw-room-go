@@ -103,14 +103,29 @@ func (c *Client) WaitBrowserApplication(ctx context.Context, invite Invite, targ
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	path := "/" + invite.Room + "/browser/" + target + "/applications/" + commit.ID
+	verify := func(evidence BrowserEvidence) (BrowserResult, error) {
+		return invite.VerifyBrowserApplication(target, commit, evidence, needsAssets)
+	}
+	var headers map[string]string
+	if c.actor.ID != "" {
+		path = "/" + invite.Room + "/browser/" + target + "/actor-applications/" + c.actor.ID + "/requests/" + commit.ID
+		headers = c.actorHeaders(invite, nil)
+		context, _ := invite.actorBrowserContext(c.actor.ID, target, commit)
+		verify = func(evidence BrowserEvidence) (BrowserResult, error) {
+			if !sameBrowserCommit(commit, evidence.Commit) || len(evidence.Sealed) > maxBrowserEnvelope {
+				return BrowserResult{}, &Failure{"UNCONFIRMED"}
+			}
+			return invite.verifyBrowserResult(context, evidence.Sealed, needsAssets)
+		}
+	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		var evidence BrowserEvidence
 		var meta responseMeta
-		err := c.callWithContext(ctx, http.MethodGet, path, invite.Token, nil, &evidence, nil, &meta)
+		err := c.callWithContext(ctx, http.MethodGet, path, invite.Token, nil, &evidence, headers, &meta)
 		if err == nil {
-			return invite.VerifyBrowserApplication(target, commit, evidence, needsAssets)
+			return verify(evidence)
 		}
 		if !meta.missing {
 			var failure *Failure

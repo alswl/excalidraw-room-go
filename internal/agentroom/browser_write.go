@@ -134,7 +134,7 @@ func (c *Coordinator) recordBrowserWrite(r *http.Request, id, target string, can
 	if !now.Before(grant.head.expires) {
 		return receiptOutcome{}, http.StatusConflict, "SESSION_EXPIRED"
 	}
-	return c.advanceRoom(room, change, target, candidate.BaseProposal)
+	return c.advanceRoom(room, change, commitOwner{browser: target, baseProposal: candidate.BaseProposal})
 }
 
 func (c *Coordinator) BrowserWriteStatus(w http.ResponseWriter, r *http.Request) {

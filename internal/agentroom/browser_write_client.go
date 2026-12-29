@@ -40,7 +40,7 @@ func (i Invite) PrepareBrowserWrite(target string, snapshot BrowserWriteSnapshot
 		return BrowserWriteCandidate{}, err
 	}
 	commit := Commit{ID: batch.ID, Digest: digest, Root: root}
-	commit.Outcome, err = i.sealScopedOutcome(target, commit, change)
+	commit.Outcome, err = i.sealScopedOutcome("/browser-writer/"+target, commit, change)
 	if err != nil {
 		return BrowserWriteCandidate{}, err
 	}
@@ -57,7 +57,7 @@ func (i Invite) OpenBrowserWriteReceipt(target, request string, result BrowserWr
 		!validReceipt(r, i.Epoch, request, r.Proposal) || err != nil || len(digest) != 32 || len(result.Outcome) < 28 {
 		return Change{}, &Failure{"UNCONFIRMED"}
 	}
-	return i.openScopedOutcome(target, receiptOutcome{Receipt: r, Outcome: result.Outcome})
+	return i.openScopedOutcome("/browser-writer/"+target, receiptOutcome{Receipt: r, Outcome: result.Outcome})
 }
 
 // VerifyBrowserWriteReceipt additionally reconciles a submit response with

@@ -21,14 +21,16 @@ const (
 )
 
 type room struct {
-	token      [32]byte
-	root       Root
-	receipts   map[string]receiptOutcome
-	presence   presence
-	headID     string
-	headWriter string
-	headAt     time.Time
-	browsers   browserState
+	token         [32]byte
+	root          Root
+	receipts      map[string]receiptOutcome
+	actorReceipts map[actorRequest]receiptOutcome
+	presence      presence
+	headID        string
+	headWriter    string
+	headActor     string
+	headAt        time.Time
+	browsers      browserState
 }
 
 type Coordinator struct {
@@ -240,18 +242,25 @@ func (c *Coordinator) record(room *room, change Commit) (receiptOutcome, int, st
 		}
 		return prior, http.StatusOK, ""
 	}
-	return c.advanceRoom(room, change, "", "")
+	return c.advanceRoom(room, change, commitOwner{})
+}
+
+type commitOwner struct {
+	browser, actor, baseProposal string
 }
 
 // advanceRoom is the shared CAS for both strict write profiles. The caller
 // holds c.mu and has already checked epoch, admission and request replay.
-func (c *Coordinator) advanceRoom(room *room, change Commit, target, baseProposal string) (receiptOutcome, int, string) {
+func (c *Coordinator) advanceRoom(room *room, change Commit, owner commitOwner) (receiptOutcome, int, string) {
 	if change.Revision != room.root.Revision+1 {
 		return receiptOutcome{}, http.StatusConflict, "HEAD_MOVED"
 	}
 	full := len(room.receipts) >= maxReceipts
-	if target != "" {
+	if owner.browser != "" {
 		full = len(room.browsers.writes) >= maxBrowserWrites
+	}
+	if owner.actor != "" {
+		full = len(room.actorReceipts) >= maxReceipts
 	}
 	if full || len(change.Outcome) > maxOutcomeBytes-c.outcomeBytes {
 		return receiptOutcome{}, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED"
@@ -259,17 +268,23 @@ func (c *Coordinator) advanceRoom(room *room, change Commit, target, baseProposa
 	result := receiptOutcome{
 		Receipt: Receipt{ID: change.ID, Digest: change.Digest, Epoch: change.Epoch,
 			Revision: change.Revision, Proposal: change.proposal()},
-		Outcome: change.Outcome, baseProposal: baseProposal,
+		Outcome: change.Outcome, baseProposal: owner.baseProposal,
 	}
 	room.root = change.Root
-	room.headID, room.headWriter, room.headAt = change.ID, target, time.Now()
-	if target == "" {
-		room.receipts[change.ID] = result
-	} else {
+	room.headID, room.headWriter, room.headActor, room.headAt = change.ID, owner.browser, owner.actor, time.Now()
+	switch {
+	case owner.actor != "":
+		if room.actorReceipts == nil {
+			room.actorReceipts = make(map[actorRequest]receiptOutcome)
+		}
+		room.actorReceipts[actorRequest{owner.actor, change.ID}] = result
+	case owner.browser != "":
 		if room.browsers.writes == nil {
 			room.browsers.writes = make(map[browserWriterRequest]receiptOutcome)
 		}
-		room.browsers.writes[browserWriterRequest{target, change.ID}] = result
+		room.browsers.writes[browserWriterRequest{owner.browser, change.ID}] = result
+	default:
+		room.receipts[change.ID] = result
 	}
 	c.outcomeBytes += len(change.Outcome)
 	room.presence.emit("scene", "", change.Revision)

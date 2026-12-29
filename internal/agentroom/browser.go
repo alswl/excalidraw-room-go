@@ -37,7 +37,7 @@ type browserState struct {
 }
 
 type browserApplicationKey struct {
-	target, request, writer string
+	target, request, writer, actor string
 }
 
 type browserWriterRequest struct {
@@ -184,7 +184,7 @@ func (c *Coordinator) BrowserHead(w http.ResponseWriter, r *http.Request) {
 	var snapshot BrowserSnapshot
 	if allowed {
 		snapshot.Root = room.root
-		if head, present := room.receipts[room.headID]; present && room.headWriter == "" && head.Revision == room.root.Revision {
+		if head, present := room.receipts[room.headID]; present && room.headWriter == "" && room.headActor == "" && head.Revision == room.root.Revision {
 			snapshot.Commit = &head.Receipt
 		}
 	}
@@ -235,6 +235,9 @@ func (c *Coordinator) lookupBrowserApplication(r *http.Request, id string, key b
 	room := c.rooms[id]
 	now := time.Now()
 	allowed := room != nil && (authorize(r, room.token) || browserAllowed(r, room, key.target, true, now))
+	if key.actor != "" {
+		allowed = browserAllowed(r, room, key.target, true, now) || authorizeActor(r, room, key.actor)
+	}
 	if !allowed && key.writer != "" {
 		grant, ok := browserAuthorization(r, room, key.writer, now)
 		allowed = ok && grant.write
@@ -262,6 +265,9 @@ func (c *Coordinator) recordBrowserApplication(r *http.Request, id string, key b
 		return BrowserEvidence{}, http.StatusUnauthorized, "ACCESS_DENIED"
 	}
 	saved, committed := room.receipts[key.request]
+	if key.actor != "" {
+		saved, committed = room.actorReceipts[actorRequest{key.actor, key.request}]
+	}
 	if key.writer != "" {
 		if key.writer == key.target || !browserAllowed(r, room, key.target, false, now) {
 			return BrowserEvidence{}, http.StatusUnauthorized, "ACCESS_DENIED"
@@ -287,7 +293,8 @@ func (c *Coordinator) recordBrowserApplication(r *http.Request, id string, key b
 		return BrowserEvidence{}, http.StatusConflict, "CONFLICT"
 	}
 	expires := room.headAt.Add(browserEvidenceTTL)
-	if saved.Revision != room.root.Revision || room.headID != key.request || room.headWriter != key.writer || !now.Before(expires) {
+	if saved.Revision != room.root.Revision || room.headID != key.request || room.headWriter != key.writer ||
+		room.headActor != key.actor || !now.Before(expires) {
 		return BrowserEvidence{}, http.StatusConflict, "UNCONFIRMED"
 	}
 	if key.writer != "" && room.browsers.grants[key.target].observedRevision != saved.Revision {

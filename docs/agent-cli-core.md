@@ -111,6 +111,20 @@ An example input batch creates a node and binds text to it.
 }
 ```
 
+## Scope strict requests to a joined Agent
+
+Pass the private file created by `room join --session-out` as `--session-file` on strict `scene apply`, `scene undo` and `request status`. Use a separate session file and history for each Agent. A joined identity owns its request IDs, stable element allocation and encrypted outcomes for the room epoch. Reusing that identity and request ID with the same intent recovers the original result. A different intent is rejected. Presence lease expiry does not change the actor identity. Explicit leave revokes its scoped access.
+
+```sh
+excalidraw-cli scene apply --server "$relay" --invite-file "$invite" --session-file "$session" \
+  --input "$batch" --confirm room --history "$history"
+excalidraw-cli request status --server "$relay" --invite-file "$invite" --session-file "$session" --id "$request"
+excalidraw-cli room reconnect --server "$relay" --invite-file "$invite" --session-file "$session" \
+  --request-id "$request" --request-scope actor
+```
+
+Without a session file, requests use the existing room ledger. Reconnect defaults to `--request-scope room` for existing callers. Select `actor` explicitly to recover a session request. The CLI never searches another namespace when an outcome is missing. Existing request records and undo journals remain room-scoped. An actor history is bound to that actor. Asset staging and document import retain their existing room-scoped commands. Both scopes edit the same canvas.
+
 ## Confirm an edit at a named browser target
 
 Use this confirmation scope in a strict room with a cooperating target already provisioned by the operator for the room and epoch. Pass the target's nonsecret, case-sensitive name using 1–64 ASCII letters, digits, underscores or hyphens. The CLI uses the existing private Agent invite. The target bearer stays with the target.
@@ -130,6 +144,8 @@ The CLI requires an authenticated `assets: ready` report when the recorded opera
 On absent, mismatched or insufficient evidence, expect exit 6 and `UNCONFIRMED`, with the original `request_id`, the known room `receipt` and `confirmation: room`. Keep that request ID and query `request status` with the same browser target. The status command makes only reads and can verify a report received later. A report first attempted after a newer head takes over remains unresolved under this protocol.
 
 The existing `--confirm room`, dry-run and legacy workflows remain available. This confirmation scope applies to strict `scene apply` and read-only `request status`. The loopback test uses a synthetic target. Real browser application and rendering require separate verification.
+
+For a session-scoped edit, use the same `--session-file` when querying a named target. The target reads `/browser/{target}/actor-applications/head` below the strict room route and uses `/browser/{target}/actor-applications/{actor}/requests/{request}` to publish evidence for that exact head. The encrypted evidence binds the actor separately from the observer. The original room-scoped Agent and browser-writer application endpoints retain their own namespaces.
 
 ```sh
 ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=45s -v -run '^TestBrowserConfirmationCLI$' ./cmd/excalidraw-cli

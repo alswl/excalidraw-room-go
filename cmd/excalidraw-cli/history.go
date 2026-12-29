@@ -13,16 +13,17 @@ type history struct {
 	path   string
 	invite agentroom.Invite
 	data   agentroom.UndoHistory
+	actor  string
 }
 
 const maxHistoryBytes = 4 * agentroom.MaxBody
 
-func lockHistory(path string, invite agentroom.Invite) (*history, func(), error) {
+func lockHistory(path string, invite agentroom.Invite, actor string) (*history, func(), error) {
 	release, err := acquireHistoryLock(path + ".lock")
 	if err != nil {
 		return nil, nil, err
 	}
-	h := &history{path: path, invite: invite}
+	h := &history{path: path, invite: invite, actor: actor}
 	entry, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return h, release, nil
@@ -56,6 +57,10 @@ func lockHistory(path string, invite agentroom.Invite) (*history, func(), error)
 		release()
 		return nil, nil, err
 	}
+	if current.Actor != actor {
+		release()
+		return nil, nil, &agentroom.Failure{Code: "ACCESS_DENIED"}
+	}
 	h.data = current
 	return h, release, nil
 }
@@ -68,6 +73,7 @@ func (h *history) save(next agentroom.UndoHistory) error {
 		h.data = next
 		return nil
 	}
+	next.Actor = h.actor
 	sealed, err := h.invite.SealUndo(next)
 	if err != nil {
 		return err
@@ -141,7 +147,7 @@ func (h *history) result(id string, receipt agentroom.Receipt, change agentroom.
 }
 
 func trackedApply(client *agentroom.Client, invite agentroom.Invite, batch agentroom.Batch, file string) (response, error) {
-	h, release, err := lockHistory(file, invite)
+	h, release, err := lockHistory(file, invite, client.ActorID())
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +156,7 @@ func trackedApply(client *agentroom.Client, invite agentroom.Invite, batch agent
 		return response{"request_id": batch.ID}, err
 	}
 	if h.data.Confirmed != nil {
-		if err := invite.CheckUndoReplay(*h.data.Confirmed, batch); err != nil {
+		if err := client.CheckUndoReplay(invite, *h.data.Confirmed, batch); err != nil {
 			return response{"request_id": batch.ID}, err
 		}
 	}
@@ -158,7 +164,7 @@ func trackedApply(client *agentroom.Client, invite agentroom.Invite, batch agent
 		if pending.Record.Request != batch.ID {
 			return response{"request_id": pending.Record.Request}, &agentroom.Failure{Code: "UNCONFIRMED"}
 		}
-		if err := invite.CheckUndoReplay(pending.Record, batch); err != nil {
+		if err := client.CheckUndoReplay(invite, pending.Record, batch); err != nil {
 			return response{"request_id": batch.ID}, err
 		}
 		receipt, change, repeated, err := client.ResumeTracked(invite, *pending)
@@ -181,12 +187,12 @@ func trackedApply(client *agentroom.Client, invite agentroom.Invite, batch agent
 	return h.result(batch.ID, receipt, change, repeated, err)
 }
 
-func sceneUndo(endpoint, invitePath, request, file string) (response, error) {
-	client, invite, err := openRoom(endpoint, invitePath)
+func sceneUndo(endpoint, invitePath, request, file, sessionPath string) (response, error) {
+	client, invite, err := openScopedRoom(endpoint, invitePath, sessionPath)
 	if err != nil {
 		return nil, err
 	}
-	h, release, err := lockHistory(file, invite)
+	h, release, err := lockHistory(file, invite, client.ActorID())
 	if err != nil {
 		return nil, err
 	}

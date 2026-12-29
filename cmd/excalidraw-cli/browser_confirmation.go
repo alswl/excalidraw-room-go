@@ -29,8 +29,8 @@ func (b browserConfirmation) valid() bool {
 	return b.target != "" && (b.timeout == 0 || (b.timeout >= 100*time.Millisecond && b.timeout <= 30*time.Second))
 }
 
-func (b browserConfirmation) status(endpoint, invitePath, request string) (response, error) {
-	client, invite, err := openRoom(endpoint, invitePath)
+func (b browserConfirmation) status(endpoint, invitePath, request, sessionPath string) (response, error) {
+	client, invite, err := openScopedRoom(endpoint, invitePath, sessionPath)
 	if err != nil {
 		return nil, err
 	}

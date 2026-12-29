@@ -29,6 +29,9 @@ func New(cfg config.Config) *Server {
 		router.Get(agentroom.Path+"/{room}", coordinator.Room)
 		router.Put(agentroom.Path+"/{room}", coordinator.Room)
 		router.Get(agentroom.Path+"/{room}/requests/{request}", coordinator.Room)
+		actor := agentroom.Path + "/{room}/actors/{actor}"
+		router.Put(actor, coordinator.ActorRequest)
+		router.Get(actor+"/requests/{request}", coordinator.ActorRequest)
 		router.Get(agentroom.Path+"/{room}/members", coordinator.Presence)
 		router.Post(agentroom.Path+"/{room}/members/{member}", coordinator.Presence)
 		router.Delete(agentroom.Path+"/{room}/members/{member}", coordinator.Presence)
@@ -45,6 +48,9 @@ func New(cfg config.Config) *Server {
 		router.Get(browser+"/observations/head", coordinator.BrowserObservationHead)
 		router.Get(browser+"/observations/{writer}/requests/{request}", coordinator.BrowserObservation)
 		router.Put(browser+"/observations/{writer}/requests/{request}", coordinator.BrowserObservation)
+		router.Get(browser+"/actor-applications/head", coordinator.ActorBrowserHead)
+		router.Get(browser+"/actor-applications/{actor}/requests/{request}", coordinator.ActorBrowserApplication)
+		router.Put(browser+"/actor-applications/{actor}/requests/{request}", coordinator.ActorBrowserApplication)
 	}
 	setupHTTP(router, cfg.StaticDir)
 

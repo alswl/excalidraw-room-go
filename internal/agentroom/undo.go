@@ -34,6 +34,7 @@ type PendingUndo struct {
 }
 
 type UndoHistory struct {
+	Actor     string       `json:"Actor,omitempty"`
 	Confirmed *UndoRecord  `json:"Confirmed,omitempty"`
 	Pending   *PendingUndo `json:"Pending,omitempty"`
 }
@@ -91,9 +92,9 @@ func (record UndoRecord) Matches(receipt Receipt) bool {
 		receipt.ID == record.Request && receipt.Digest == record.Digest && receipt.Revision == record.Revision
 }
 
-func (i Invite) CheckUndoReplay(record UndoRecord, batch Batch) error {
+func (c *Client) CheckUndoReplay(i Invite, record UndoRecord, batch Batch) error {
 	if record.Request == batch.ID {
-		digest, err := i.intentDigest(batch)
+		digest, err := c.intentDigest(i, batch)
 		if err != nil {
 			return err
 		}

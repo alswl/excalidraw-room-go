@@ -17,6 +17,7 @@ import (
 type Client struct {
 	endpoint string
 	http     *http.Client
+	actor    Session
 }
 
 func NewClient(endpoint string) (*Client, error) {
@@ -182,7 +183,7 @@ func (c *Client) Outcome(invite Invite, id string) (Receipt, Change, error) {
 	if err != nil {
 		return Receipt{}, Change{}, err
 	}
-	change, err := invite.openOutcome(r)
+	change, err := invite.openScopedOutcome(c.outcomeScope(), r)
 	return r.Receipt, change, err
 }
 
@@ -202,7 +203,7 @@ func (c *Client) lookupOutcome(invite Invite, id string, includeChange bool) (re
 	if includeChange {
 		headers = map[string]string{outcomeHeader: "1"}
 	}
-	err := c.callWith(http.MethodGet, "/"+invite.Room+"/requests/"+id, invite.Token, nil, &result, headers, &meta)
+	err := c.callWith(http.MethodGet, c.requestPath(invite)+"/requests/"+id, invite.Token, nil, &result, c.actorHeaders(invite, headers), &meta)
 	if meta.missing {
 		return receiptOutcome{}, false, nil
 	}
@@ -238,13 +239,13 @@ func (c *Client) apply(invite Invite, batch Batch, preview bool, save func(Pendi
 	plan := func(revision uint64, doc Document) (Change, error) {
 		record = UndoRecord{}
 		if save == nil {
-			return doc.Apply(invite.Room, batch)
+			return doc.Apply(c.documentNamespace(invite), batch)
 		}
 		before, err := doc.Elements()
 		if err != nil {
 			return Change{}, err
 		}
-		change, err := doc.Apply(invite.Room, batch)
+		change, err := doc.Apply(c.documentNamespace(invite), batch)
 		if err != nil || len(change.Affected) == 0 {
 			return change, err
 		}
@@ -255,7 +256,7 @@ func (c *Client) apply(invite Invite, batch Batch, preview bool, save func(Pendi
 		if len(record.Elements) == 0 {
 			return nil
 		}
-		record.Proposal = input.proposal()
+		record.Proposal, record.Digest = input.proposal(), input.Digest
 		return save(PendingUndo{Commit: input, Record: record, Change: change})
 	}
 	return c.mutatePrepared(invite, batch.ID, batch, preview, plan, prepare)
@@ -272,7 +273,7 @@ func (c *Client) mutatePrepared(invite Invite, id string, intent any, preview bo
 	var digest string
 	if !preview {
 		var err error
-		digest, err = invite.intentDigest(intent)
+		digest, err = c.intentDigest(invite, intent)
 		if err != nil {
 			return Receipt{}, Change{}, false, err
 		}
@@ -302,7 +303,7 @@ func (c *Client) mutateHead(invite Invite, id, digest string, preview bool, plan
 			if result.Digest != digest {
 				return Receipt{}, Change{}, false, &Failure{"REQUEST_ID_REUSED"}
 			}
-			change, err := invite.openOutcome(result)
+			change, err := invite.openScopedOutcome(c.outcomeScope(), result)
 			return result.Receipt, change, true, err
 		}
 	}
@@ -319,7 +320,7 @@ func (c *Client) mutateHead(invite Invite, id, digest string, preview bool, plan
 		return Receipt{}, Change{}, false, err
 	}
 	input := Commit{ID: id, Digest: digest, Root: next}
-	input.Outcome, err = invite.sealOutcome(input, change)
+	input.Outcome, err = invite.sealScopedOutcome(c.outcomeScope(), input, change)
 	if err != nil {
 		return Receipt{}, Change{}, false, err
 	}
@@ -348,7 +349,7 @@ func (c *Client) submit(invite Invite, input Commit) (Receipt, Change, bool, err
 	var result receiptOutcome
 	var meta responseMeta
 	headers := map[string]string{outcomeHeader: "1"}
-	err := c.callWith(http.MethodPut, "/"+invite.Room, invite.Token, input, &result, headers, &meta)
+	err := c.callWith(http.MethodPut, c.requestPath(invite), invite.Token, input, &result, c.actorHeaders(invite, headers), &meta)
 	if err != nil {
 		return Receipt{}, Change{}, false, err
 	}
@@ -361,6 +362,6 @@ func (c *Client) submit(invite Invite, input Commit) (Receipt, Change, bool, err
 	}
 	result.Proposal = meta.proposal
 	result.HasChange = len(result.Outcome) != 0
-	change, err := invite.openOutcome(result)
+	change, err := invite.openScopedOutcome(c.outcomeScope(), result)
 	return result.Receipt, change, meta.status == http.StatusOK, err
 }

@@ -71,7 +71,7 @@ excalidraw-cli room create --server URL --create-token-file PATH --invite-out PA
 excalidraw-cli room join --server URL --invite-file PATH [--session-out PATH]
 excalidraw-cli room join --legacy --server URL --invite-file PATH [--timeout DURATION]
 excalidraw-cli room status|members --server URL --invite-file PATH
-excalidraw-cli room reconnect --server URL --invite-file PATH --session-file PATH [--request-id ID]
+excalidraw-cli room reconnect --server URL --invite-file PATH --session-file PATH [--request-id ID [--request-scope room|actor]]
 excalidraw-cli room leave --server URL --invite-file PATH --session-file PATH
 excalidraw-cli room watch --server URL --invite-file PATH --session-file PATH [--count N]
 excalidraw-cli session serve --server URL --invite-file PATH --session-file PATH [--count N]
@@ -79,17 +79,17 @@ excalidraw-cli scene list --server URL --invite-file PATH
 excalidraw-cli scene list --legacy --server URL --invite-file PATH [--timeout DURATION] [--updates N]
 excalidraw-cli scene get --server URL --invite-file PATH --id ID [--include-deleted]
 excalidraw-cli scene query --server URL --invite-file PATH --region X1,Y1,X2,Y2 [--include-deleted]
-excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--dry-run | --confirm room [--history PATH]]
-excalidraw-cli scene apply --server URL --invite-file PATH --input PATH --confirm browser --browser-target TARGET [--timeout DURATION] [--history PATH]
+excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--session-file PATH] [--dry-run | --confirm room [--history PATH]]
+excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--session-file PATH] --confirm browser --browser-target TARGET [--timeout DURATION] [--history PATH]
 excalidraw-cli scene apply --legacy --server URL --invite-file PATH --input PATH [--dry-run | --confirm peer --attempt-dir DIR] [--storage-origin URL] [--timeout DURATION]
-excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID --confirm room
+excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID --confirm room [--session-file PATH]
 excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID [--replace] [--dry-run | --confirm TOKEN]
 excalidraw-cli scene export --server URL --invite-file PATH --output PATH [--format excalidraw|png|svg]
 excalidraw-cli asset add --server URL --invite-file PATH --id REQUEST --input PATH [--dry-run | --confirm room]
 excalidraw-cli asset add --legacy --server URL --invite-file PATH --storage-origin URL --id REQUEST --input PATH --confirm storage --attempt-dir DIR
 excalidraw-cli asset get --server URL --invite-file PATH --id FILE --output PATH
 excalidraw-cli asset get --legacy --server URL --invite-file PATH --storage-origin URL --id FILE --output PATH
-excalidraw-cli request status --server URL --invite-file PATH --id ID [--browser-target TARGET [--timeout DURATION]]`
+excalidraw-cli request status --server URL --invite-file PATH --id ID [--session-file PATH] [--browser-target TARGET [--timeout DURATION]]`
 
 func run(args []string) (response, error) {
 	if len(args) == 0 || (len(args) == 1 && (args[0] == "--help" || args[0] == "help")) {
@@ -117,7 +117,7 @@ func run(args []string) (response, error) {
 	invitePath := options.String("invite-file", "", "")
 	var legacy bool
 	var timeout time.Duration
-	var target string
+	var target, sessionFile string
 	if command == "room join" || command == "scene list" || command == "scene apply" || command == "asset get" || command == "asset add" {
 		options.BoolVar(&legacy, "legacy", false, "")
 	}
@@ -132,6 +132,9 @@ func run(args []string) (response, error) {
 			target = value
 			return nil
 		})
+	}
+	if command == "scene apply" || command == "scene undo" || command == "request status" {
+		options.StringVar(&sessionFile, "session-file", "", "")
 	}
 	switch command {
 	case "scene get", "scene query":
@@ -195,27 +198,29 @@ func run(args []string) (response, error) {
 			return invalid()
 		}
 		if *session == "" {
-			return read(*endpoint, *invitePath, command, "")
+			return read(*endpoint, *invitePath, command, "", "")
 		}
-		return sessionCommand(*endpoint, *invitePath, *session, "join", "", 0)
+		return sessionCommand(*endpoint, *invitePath, *session, "join", "", 0, false)
 	case "room members":
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 {
 			return invalid()
 		}
-		return sessionCommand(*endpoint, *invitePath, "", "members", "", 0)
+		return sessionCommand(*endpoint, *invitePath, "", "members", "", 0, false)
 	case "room reconnect", "room leave", "room watch", "session serve":
 		session := options.String("session-file", "", "")
 		request := options.String("request-id", "", "")
 		count := options.Int("count", 0, "")
+		requestScope := options.String("request-scope", "room", "")
 		action := command[len("room "):]
 		if command == "session serve" {
 			action = "watch"
 		}
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *session == "" || *count < 0 ||
-			(*request != "" && action != "reconnect") || (*count > 0 && action != "watch") {
+			(*request != "" && action != "reconnect") || (*count > 0 && action != "watch") ||
+			(*requestScope != "room" && (*requestScope != "actor" || *request == "")) {
 			return invalid()
 		}
-		return sessionCommand(*endpoint, *invitePath, *session, action, *request, *count)
+		return sessionCommand(*endpoint, *invitePath, *session, action, *request, *count, *requestScope == "actor")
 	case "scene undo":
 		id := options.String("id", "", "")
 		history := options.String("history", "", "")
@@ -223,7 +228,7 @@ func run(args []string) (response, error) {
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *id == "" || *history == "" || *confirm != "room" {
 			return invalid()
 		}
-		return sceneUndo(*endpoint, *invitePath, *id, *history)
+		return sceneUndo(*endpoint, *invitePath, *id, *history, sessionFile)
 	case "scene import":
 		input := options.String("input", "", "")
 		id := options.String("id", "", "")
@@ -255,7 +260,7 @@ func run(args []string) (response, error) {
 			return invalid()
 		}
 		if legacy {
-			if target != "" || (*confirm != "" && *confirm != "peer") {
+			if sessionFile != "" || target != "" || (*confirm != "" && *confirm != "peer") {
 				return response{"profile": "legacy"}, &agentroom.Failure{Code: "UNSUPPORTED_PROFILE"}
 			}
 			if *input == "" || *history != "" ||
@@ -276,7 +281,7 @@ func run(args []string) (response, error) {
 		default:
 			return invalid()
 		}
-		return apply(*endpoint, *invitePath, *input, *history, *dryRun, confirmation)
+		return apply(*endpoint, *invitePath, *input, *history, sessionFile, *dryRun, confirmation)
 	case "room status", "scene list", "request status":
 		var id string
 		var updates int
@@ -297,12 +302,12 @@ func run(args []string) (response, error) {
 			if !confirmation.valid() {
 				return invalid()
 			}
-			return confirmation.status(*endpoint, *invitePath, id)
+			return confirmation.status(*endpoint, *invitePath, id, sessionFile)
 		}
 		if timeout != 0 || updates != 0 {
 			return invalid()
 		}
-		return read(*endpoint, *invitePath, command, id)
+		return read(*endpoint, *invitePath, command, id, sessionFile)
 	default:
 		return invalid()
 	}
@@ -421,8 +426,8 @@ func openRoom(endpoint, invitePath string) (*agentroom.Client, agentroom.Invite,
 	return client, invite, nil
 }
 
-func read(endpoint, invitePath, command, id string) (response, error) {
-	client, invite, err := openRoom(endpoint, invitePath)
+func read(endpoint, invitePath, command, id, sessionPath string) (response, error) {
+	client, invite, err := openScopedRoom(endpoint, invitePath, sessionPath)
 	if err != nil {
 		return nil, err
 	}
@@ -463,8 +468,8 @@ func sceneState(elements []agentroom.Element) string {
 	return "ready_empty"
 }
 
-func apply(endpoint, invitePath, input, history string, dryRun bool, confirmation browserConfirmation) (response, error) {
-	client, invite, err := openRoom(endpoint, invitePath)
+func apply(endpoint, invitePath, input, history, sessionPath string, dryRun bool, confirmation browserConfirmation) (response, error) {
+	client, invite, err := openScopedRoom(endpoint, invitePath, sessionPath)
 	if err != nil {
 		return nil, err
 	}

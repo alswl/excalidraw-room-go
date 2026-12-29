@@ -20,12 +20,9 @@ func (i Invite) sealOutcome(input Commit, change Change) ([]byte, error) {
 	return i.sealScopedOutcome("", input, change)
 }
 
-func (i Invite) scopedOutcomeContext(target string, r Receipt) []byte {
+func (i Invite) scopedOutcomeContext(scope string, r Receipt) []byte {
 	context := i.outcomeContext(r)
-	if target != "" {
-		context = fmt.Appendf(context, "/browser-writer/%s", target)
-	}
-	return context
+	return append(context, scope...)
 }
 
 func (i Invite) sealScopedOutcome(target string, input Commit, change Change) ([]byte, error) {

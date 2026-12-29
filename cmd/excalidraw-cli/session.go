@@ -36,7 +36,7 @@ func createSession(path string, invite agentroom.Invite) (agentroom.Session, err
 	return session, err
 }
 
-func sessionCommand(endpoint, invitePath, path, command, request string, count int) (response, error) {
+func sessionCommand(endpoint, invitePath, path, command, request string, count int, actorScope bool) (response, error) {
 	client, invite, err := openRoom(endpoint, invitePath)
 	if err != nil {
 		return nil, err
@@ -98,6 +98,12 @@ func sessionCommand(endpoint, invitePath, path, command, request string, count i
 	result := response{"code": "OK", "state": sceneState(elements), "revision": root.Revision, "member": session.ID, "presence": presence}
 	if request != "" {
 		result["request_id"] = request
+		if actorScope {
+			client, err = client.WithSession(invite, session)
+			if err != nil {
+				return result, err
+			}
+		}
 		receipt, change, err := client.Outcome(invite, request)
 		if err != nil {
 			return result, err
@@ -196,4 +202,17 @@ func watchRoom(client *agentroom.Client, invite agentroom.Invite, s agentroom.Se
 		remaining--
 	}
 	return response{"code": "OK", "state": "watch_complete"}, nil
+}
+
+func openScopedRoom(endpoint, invitePath, sessionPath string) (*agentroom.Client, agentroom.Invite, error) {
+	client, invite, err := openRoom(endpoint, invitePath)
+	if err != nil || sessionPath == "" {
+		return client, invite, err
+	}
+	session, err := loadSession(sessionPath, invite)
+	if err != nil {
+		return nil, invite, err
+	}
+	client, err = client.WithSession(invite, session)
+	return client, invite, err
 }
