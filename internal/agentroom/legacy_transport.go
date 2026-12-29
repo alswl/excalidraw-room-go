@@ -87,7 +87,7 @@ func (t *legacyWebSocket) DoOpen() {
 			if total > 16<<20 {
 				break
 			}
-			var buffer types.BufferInterface = types.NewBytesBuffer(data)
+			buffer := types.NewBytesBuffer(data)
 			if kind == websocket.TextMessage {
 				buffer = types.NewStringBuffer(data)
 			}
@@ -108,7 +108,7 @@ func (t *legacyWebSocket) failed(err error) {
 		return
 	}
 	var timeout net.Error
-	if t.ctx.Err() == nil && !(errors.As(err, &timeout) && timeout.Timeout()) {
+	if t.ctx.Err() == nil && (!errors.As(err, &timeout) || !timeout.Timeout()) {
 		t.report("DISCONNECTED")
 	}
 }
