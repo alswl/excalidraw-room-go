@@ -22,16 +22,30 @@ The pinned browser fork uses Socket.IO for encrypted scene messages. Run this pr
 ```sh
 excalidraw-cli room join --legacy --server "$relay" --invite-file "$legacy_invite"
 excalidraw-cli scene list --legacy --server "$relay" --invite-file "$legacy_invite" --timeout 10s --updates 2
+excalidraw-cli scene get --legacy --server "$relay" --invite-file "$legacy_invite" --id "$element_id"
 ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=60s -v -run '^TestLegacyRoomCLI$' ./cmd/excalidraw-cli
 ```
 
-Each command opens a new read-only observation. `--timeout` covers connection, initialization and requested observations. It defaults to five seconds and accepts 100 ms to 30 s. `scene list` can wait for up to 32 authenticated UPDATE frames after the first INIT. `observed_updates` counts those frames, including a frame whose versions lose reconciliation. `buffered_updates` counts the earlier UPDATE frames merged after the authenticated INIT. `first-in-room` and UPDATE alone leave the room `awaiting_initial`. An authenticated empty peer snapshot is `ready_empty`. A later peer INIT is ignored for this connection.
+Each command opens a new read-only observation. `--timeout` covers connection, initialization and requested observations. It defaults to five seconds and accepts 100 ms to 30 s. `scene list` and `scene get` can wait for up to 32 authenticated UPDATE frames after the first INIT. `observed_updates` counts those frames, including a frame whose versions lose reconciliation. `buffered_updates` counts the earlier UPDATE frames merged after the authenticated INIT. `first-in-room` and UPDATE alone leave the room `awaiting_initial`. An authenticated empty peer snapshot is `ready_empty`. A later peer INIT is ignored for this connection.
 
 The observation retains native element IDs, JSON fields and versions. Larger versions win. At an equal version a deletion wins over a live element, and the lower nonce wins between elements with the same deletion status. Equal version and nonce keep the first accepted record. An accepted tombstone stays deleted for the observation. A complete set of unique fractional indices supplies draw order. Otherwise the CLI keeps initial scene order and appends newly observed IDs. Browser-local edits, index repair and deletions the peer has already dropped are outside the observed scene. Image references stay in the document. `asset_state: unavailable` identifies images whose bytes were unavailable on the legacy socket. The output includes missing file IDs and image IDs whose file reference is absent. [Pinned browser reconciliation](https://github.com/alswl/excalidraw/blob/704168cd6d1759b6393c827e2182dad71a2ac5ac/packages/excalidraw/data/reconcile.ts)
 
 Responses identify `profile: legacy`, `observation_scope: peer_observation` and, when established, `source: scene_init`. An unreachable relay or a missing socket join returns `DISCONNECTED`. Timeout after the join event and before INIT returns `UNSYNCED` with exit 3. A validly shaped frame that fails authentication returns `KEY_REJECTED` with exit 4. With a silent peer, the CLI has no authenticated material to test the supplied key. A missing requested post-INIT observation returns `UNCONFIRMED` with exit 6. Size and frame budgets return `LIMIT_EXCEEDED` with exit 7. Limits include a 5 MiB WebSocket message, 16 MiB or 256 messages per observation, 32 pre-INIT update frames totaling at most 8 MiB, and at most 1,000 retained elements and 5 MiB of serialized elements.
 
+`scene get` selects the exact case-sensitive native element ID from that same authenticated, reconciled observation. It returns `match.element` with its original JSON fields and `match.token` with the same value as the corresponding list token. It includes `match.bounds` where the supported geometry permits calculating finite bounds. Add `--include-deleted` to select tombstones. A missing ID or a hidden tombstone returns `RESOURCE_UNAVAILABLE` (exit 3) after observation. Image matches report `match.asset: unavailable` and retain their `fileId` when present. The response keeps observation-wide `asset_state` and missing-reference indicators. Use the separate `asset get` command to retrieve supported bytes from an explicitly configured store.
+
 Legacy reads use no strict epoch, commit revision, local session journal or browser application receipt. Strict CLI commands keep their existing profile. The loopback test uses the product relay with an independent simulated browser peer and a loopback HTTP store. Pinned browser execution, deployed HTTP storage, strict browser adaptation and migration require separate verification.
+
+### Legacy roster and subscription boundary
+
+The relay's `room-user-change` roster identifies sockets in the current relay view. An authenticated scene frame establishes shared-key possession by a sender, while the legacy broadcast gives the observer no authenticated mapping from that sender to a roster socket or an Agent identity. A future roster view can report anonymous relay sockets with their source and connection state. Durable membership and strict browser confirmation require their own evidence.
+
+A future subscription should expose disconnection and gaps, discard stale connection-local state, and rejoin with a fresh authenticated INIT before accepting updates again. The legacy relay supplies no durable cursor or replay guarantee. If fresh INIT is missing, remain unsynced. The loopback fixtures below cover transport roster changes and authenticated observation separately.
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -v -run '^TestSocketIO(Rooms|Disconnect)$' ./pkg/server
+ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -v -run '^TestLegacyRoomCLI$/^get_observed_element$' ./cmd/excalidraw-cli
+```
 
 ### Preview and observe a legacy edit
 

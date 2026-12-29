@@ -11,6 +11,35 @@ import (
 )
 
 func readLegacy(endpoint, inviteFile string, timeout time.Duration, updates int) (response, error) {
+	observation, result, err := observeLegacy(endpoint, inviteFile, timeout, updates)
+	if err != nil {
+		return result, err
+	}
+	elements, err := observation.Document.Elements()
+	if err != nil {
+		return result, err
+	}
+	result["code"] = "OK"
+	result["document"] = observation.Document
+	result["tokens"] = agentroom.Tokens(elements)
+	return result, nil
+}
+
+func getLegacyElement(endpoint, inviteFile, id string, timeout time.Duration, updates int, includeDeleted bool) (response, error) {
+	observation, result, err := observeLegacy(endpoint, inviteFile, timeout, updates)
+	if err != nil {
+		return result, err
+	}
+	match, err := observation.InspectID(id, includeDeleted)
+	if err != nil {
+		return result, err
+	}
+	result["code"] = "OK"
+	result["match"] = match
+	return result, nil
+}
+
+func observeLegacy(endpoint, inviteFile string, timeout time.Duration, updates int) (agentroom.LegacyObservation, response, error) {
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
@@ -29,15 +58,8 @@ func readLegacy(endpoint, inviteFile string, timeout time.Duration, updates int)
 		result["source"] = observation.Source
 	}
 	if err != nil {
-		return result, err
+		return observation, result, err
 	}
-	result["code"] = "OK"
-	elements, err := observation.Document.Elements()
-	if err != nil {
-		return result, err
-	}
-	result["document"] = observation.Document
-	result["tokens"] = agentroom.Tokens(elements)
 	result["asset_state"] = observation.AssetState
 	if len(observation.Missing) != 0 {
 		result["missing_file_ids"] = observation.Missing
@@ -45,7 +67,7 @@ func readLegacy(endpoint, inviteFile string, timeout time.Duration, updates int)
 	if len(observation.MissingRefs) != 0 {
 		result["images_without_file_id"] = observation.MissingRefs
 	}
-	return result, nil
+	return observation, result, nil
 }
 
 func getLegacyAsset(endpoint, inviteFile, storage, id, output string) (response, error) {

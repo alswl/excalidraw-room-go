@@ -83,6 +83,7 @@ excalidraw-cli session serve --server URL --invite-file PATH --session-file PATH
 excalidraw-cli scene list --server URL --invite-file PATH
 excalidraw-cli scene list --legacy --server URL --invite-file PATH [--timeout DURATION] [--updates N]
 excalidraw-cli scene get --server URL --invite-file PATH --id ID [--include-deleted]
+excalidraw-cli scene get --legacy --server URL --invite-file PATH --id ID [--include-deleted] [--timeout DURATION] [--updates N]
 excalidraw-cli scene query --server URL --invite-file PATH --region X1,Y1,X2,Y2 [--include-deleted]
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--session-file PATH] [--dry-run | --confirm room [--history PATH]]
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--session-file PATH] --confirm browser --browser-target TARGET [--timeout DURATION] [--history PATH]
@@ -123,10 +124,10 @@ func run(args []string) (response, error) {
 	var legacy bool
 	var timeout time.Duration
 	var target, sessionFile string
-	if command == "room join" || command == "scene list" || command == "scene apply" || command == "asset get" || command == "asset add" {
+	if command == "room join" || command == "scene list" || command == "scene get" || command == "scene apply" || command == "asset get" || command == "asset add" {
 		options.BoolVar(&legacy, "legacy", false, "")
 	}
-	if command == "room join" || command == "scene list" || command == "scene apply" || command == "request status" {
+	if command == "room join" || command == "scene list" || command == "scene get" || command == "scene apply" || command == "request status" {
 		options.DurationVar(&timeout, "timeout", 0, "")
 	}
 	if command == "scene apply" || command == "request status" {
@@ -144,13 +145,21 @@ func run(args []string) (response, error) {
 	switch command {
 	case "scene get", "scene query":
 		var id, region string
+		var updates int
 		if command == "scene get" {
 			options.StringVar(&id, "id", "", "")
+			options.IntVar(&updates, "updates", 0, "")
 		} else {
 			options.StringVar(&region, "region", "", "")
 		}
 		deleted := options.Bool("include-deleted", false, "")
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 || (id == "" && region == "") {
+			return invalid()
+		}
+		if legacy {
+			return getLegacyElement(*endpoint, *invitePath, id, timeout, updates, *deleted)
+		}
+		if flagProvided(options, "timeout") || flagProvided(options, "updates") {
 			return invalid()
 		}
 		return inspectScene(*endpoint, *invitePath, id, region, *deleted)

@@ -2,6 +2,7 @@ package agentroom
 
 import (
 	"math"
+	"slices"
 )
 
 type Inspection struct {
@@ -32,8 +33,7 @@ func (d Document) Inspect(id string, region *[4]float64, includeDeleted bool) ([
 	result := make([]Inspection, 0)
 	assets := make(map[string]string)
 	for _, element := range elements {
-		if (id != "" && field[string](element, "id") != id) ||
-			(!includeDeleted && field[bool](element, "isDeleted")) {
+		if !matchesInspection(element, id, includeDeleted) {
 			continue
 		}
 		bounds, err := geometryBounds(element)
@@ -61,6 +61,45 @@ func (d Document) Inspect(id string, region *[4]float64, includeDeleted bool) ([
 		return nil, &Failure{"RESOURCE_UNAVAILABLE"}
 	}
 	return result, nil
+}
+
+func matchesInspection(element Element, id string, includeDeleted bool) bool {
+	return (id == "" || field[string](element, "id") == id) && (includeDeleted || liveElement(element))
+}
+
+// LegacyInspection keeps the raw element even when its bounds cannot be
+// calculated using the supported geometry.
+type LegacyInspection struct {
+	Element Element     `json:"element"`
+	Token   string      `json:"token"`
+	Bounds  *[4]float64 `json:"bounds,omitempty"`
+	Asset   string      `json:"asset,omitempty"`
+}
+
+func (o LegacyObservation) InspectID(id string, includeDeleted bool) (LegacyInspection, error) {
+	if id == "" {
+		return LegacyInspection{}, &Failure{"INVALID_INPUT"}
+	}
+	elements, err := o.Document.Elements()
+	if err != nil {
+		return LegacyInspection{}, err
+	}
+	for _, element := range elements {
+		if !matchesInspection(element, id, includeDeleted) {
+			continue
+		}
+		entry := LegacyInspection{Element: element, Token: digest(element)}
+		if box, err := geometryBounds(element); err == nil && !slices.ContainsFunc(box[:], func(value float64) bool {
+			return math.IsNaN(value) || math.IsInf(value, 0)
+		}) {
+			entry.Bounds = &box
+		}
+		if field[string](element, "type") == "image" {
+			entry.Asset = "unavailable"
+		}
+		return entry, nil
+	}
+	return LegacyInspection{}, &Failure{"RESOURCE_UNAVAILABLE"}
 }
 
 func geometryBounds(element Element) ([4]float64, error) {

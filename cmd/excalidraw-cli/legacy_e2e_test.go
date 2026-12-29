@@ -49,9 +49,13 @@ func TestLegacyRoomCLI(t *testing.T) {
 	encodedKey := base64.RawURLEncoding.EncodeToString(key)
 	app := server.New(config.Config{StaticDir: dir, MaxHTTPBufferSize: 6 << 20})
 	defer func() { _ = app.Close() }()
+	var relayWrites atomic.Int32
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.RequestURI, encodedKey) || r.Header.Get("Authorization") != "" {
 			t.Error("legacy invitation secret reached the relay HTTP request")
+		}
+		if r.Method != http.MethodGet {
+			relayWrites.Add(1)
 		}
 		app.Handler.ServeHTTP(w, r)
 	}))
@@ -106,23 +110,24 @@ func TestLegacyRoomCLI(t *testing.T) {
 	invite := writeInvite("legacy.invite", "#room="+room+","+encodedKey, 0600)
 	type legacyResult struct {
 		testResult
-		Profile     string   `json:"profile"`
-		Source      string   `json:"source"`
-		Scope       string   `json:"observation_scope"`
-		First       bool     `json:"first_in_room"`
-		Updates     int      `json:"observed_updates"`
-		Buffered    int      `json:"buffered_updates"`
-		AssetState  string   `json:"asset_state"`
-		Missing     []string `json:"missing_file_ids"`
-		MissingRefs []string `json:"images_without_file_id"`
-		ID          string   `json:"id"`
-		Request     string   `json:"request_id"`
-		Peer        string   `json:"roster_peer"`
-		Attempted   bool     `json:"attempted"`
-		Stored      string   `json:"storage_state"`
-		MIME        string   `json:"mime_type"`
-		Digest      string   `json:"sha256"`
-		Bytes       int      `json:"bytes"`
+		Profile      string                      `json:"profile"`
+		Source       string                      `json:"source"`
+		Scope        string                      `json:"observation_scope"`
+		First        bool                        `json:"first_in_room"`
+		Updates      int                         `json:"observed_updates"`
+		Buffered     int                         `json:"buffered_updates"`
+		AssetState   string                      `json:"asset_state"`
+		Missing      []string                    `json:"missing_file_ids"`
+		MissingRefs  []string                    `json:"images_without_file_id"`
+		ID           string                      `json:"id"`
+		Request      string                      `json:"request_id"`
+		Peer         string                      `json:"roster_peer"`
+		Attempted    bool                        `json:"attempted"`
+		Stored       string                      `json:"storage_state"`
+		MIME         string                      `json:"mime_type"`
+		Digest       string                      `json:"sha256"`
+		Bytes        int                         `json:"bytes"`
+		ElementMatch *agentroom.LegacyInspection `json:"match"`
 	}
 	run := func(args ...string) (legacyResult, int) {
 		t.Helper()
@@ -167,6 +172,93 @@ func TestLegacyRoomCLI(t *testing.T) {
 	observe := func(path, wait string, updates ...string) []string {
 		return append([]string{"scene", "list", "--legacy", "--server", relay.URL, "--invite-file", path, "--timeout", wait}, updates...)
 	}
+
+	t.Run("get_observed_element", func(t *testing.T) {
+		var sceneWrites atomic.Int32
+		_ = peer.On("client-broadcast", func(...any) { sceneWrites.Add(1) })
+		defer peer.RemoveAllListeners("client-broadcast")
+		beforeWrites := relayWrites.Load()
+		get := func(path, id, wait string, flags ...string) []string {
+			return append([]string{"scene", "get", "--legacy", "--server", relay.URL, "--invite-file", path,
+				"--id", id, "--timeout", wait}, flags...)
+		}
+		steps := func() {
+			send("SCENE_INIT", `[
+				{"id":"shape-original","type":"rectangle","version":1,"versionNonce":42,"x":8,"width":40,"height":20},
+				{"id":"native.future:ID","type":"future-element","version":1,"versionNonce":44,"extra":["keep",null]},
+				{"id":"deleted-path","type":"line","version":3,"versionNonce":9,"isDeleted":true,"future":{"exact":9007199254740993}},
+				{"id":"native-image","type":"image","version":1,"versionNonce":15,"fileId":"original-image-file","status":"saved"},
+				{"id":"no-file","type":"image","version":1,"versionNonce":16}]`)
+			// Dispatch the update in a separate relay turn, as in the list fixture.
+			time.Sleep(70 * time.Millisecond)
+			send("SCENE_UPDATE", `[{"id":"shape-original","type":"rectangle","version":2,"versionNonce":43,
+				"x":12,"width":40,"height":20,"extension":{"exact":9007199254740993}}]`)
+		}
+		scenario.Store(&steps)
+		before := check(0, "OK", observe(invite, "2s", "--updates", "1")...)
+		got := check(0, "OK", get(invite, "shape-original", "2s", "--updates", "1")...)
+		match := got.ElementMatch
+		if match == nil || got.Document != nil || got.Profile != "legacy" || got.Scope != "peer_observation" ||
+			got.Source != "scene_init" || got.State != "ready" || got.Updates != 1 || got.Revision != 0 ||
+			match.Token != before.Tokens["shape-original"] ||
+			!reflect.DeepEqual(match.Element, byID(t, before.Document)["shape-original"]) ||
+			string(match.Element["extension"]) != `{"exact":9007199254740993}` ||
+			match.Bounds == nil || *match.Bounds != [4]float64{12, 0, 52, 20} {
+			t.Fatal("lookup did not preserve the authenticated merged record and token")
+		}
+		unknown := check(0, "OK", get(invite, "native.future:ID", "2s")...)
+		if unknown.ElementMatch == nil || string(unknown.ElementMatch.Element["extra"]) != `["keep",null]` {
+			t.Fatal("lookup lost the native ID or unknown element fields")
+		}
+		for _, id := range []string{"deleted-path", "missing-id", "NATIVE.future:ID"} {
+			missing := check(3, "RESOURCE_UNAVAILABLE", get(invite, id, "2s")...)
+			if missing.ElementMatch != nil || missing.Source != "scene_init" {
+				t.Fatal("missing element should only be decided from authenticated state")
+			}
+		}
+		deleted := check(0, "OK", get(invite, "deleted-path", "2s", "--include-deleted")...)
+		if deleted.ElementMatch == nil || deleted.ElementMatch.Bounds != nil ||
+			string(deleted.ElementMatch.Element["isDeleted"]) != "true" ||
+			string(deleted.ElementMatch.Element["future"]) != `{"exact":9007199254740993}` {
+			t.Fatal("lookup did not preserve the tombstone without derived geometry")
+		}
+		image := check(0, "OK", get(invite, "native-image", "2s")...)
+		if image.ElementMatch == nil || image.ElementMatch.Asset != "unavailable" || image.AssetState != "unavailable" ||
+			string(image.ElementMatch.Element["fileId"]) != `"original-image-file"` ||
+			!reflect.DeepEqual(image.Missing, []string{"original-image-file"}) ||
+			!reflect.DeepEqual(image.MissingRefs, []string{"no-file"}) {
+			t.Fatal("lookup lost image references or missing-byte state")
+		}
+		wrong := bytes.Clone(key)
+		wrong[0] ^= 1
+		wrongInvite := writeInvite("get-wrong-key.invite", "#room="+room+","+base64.RawURLEncoding.EncodeToString(wrong), 0600)
+		denied := check(4, "KEY_REJECTED", get(wrongInvite, "shape-original", "1s")...)
+		if denied.ElementMatch != nil || denied.Source != "" {
+			t.Fatal("a wrong key exposed an element or authenticated source")
+		}
+		invalidInvite := writeInvite("get-invalid.invite", "#room="+room+",bad-key", 0600)
+		beforeJoins := joins.Load()
+		check(4, "KEY_REJECTED", get(invalidInvite, "shape-original", "1s")...)
+		if joins.Load() != beforeJoins {
+			t.Fatal("malformed invite reached the relay room")
+		}
+		updateOnly := func() {
+			send("SCENE_UPDATE", `[{"id":"shape-original","type":"rectangle","version":2,"versionNonce":7}]`)
+		}
+		scenario.Store(&updateOnly)
+		unsynced := check(3, "UNSYNCED", get(invite, "shape-original", "500ms")...)
+		if unsynced.ElementMatch != nil || unsynced.State != "awaiting_initial" || unsynced.Source != "" {
+			t.Fatal("an update without INIT exposed a completed result")
+		}
+		scenario.Store(&steps)
+		after := check(0, "OK", observe(invite, "2s", "--updates", "1")...)
+		if !reflect.DeepEqual(before.Document, after.Document) || !reflect.DeepEqual(before.Tokens, after.Tokens) ||
+			sceneWrites.Load() != 0 || relayWrites.Load() != beforeWrites {
+			t.Fatal("element lookup changed the scene or sent a write")
+		}
+		t.Logf("original scene and tokens preserved; application broadcasts=%d, HTTP writes=%d",
+			sceneWrites.Load(), relayWrites.Load()-beforeWrites)
+	})
 
 	t.Run("legacy_apply_observes_peer_edit", func(t *testing.T) {
 		var scene []agentroom.Element
