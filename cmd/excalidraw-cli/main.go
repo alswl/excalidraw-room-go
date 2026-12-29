@@ -73,10 +73,14 @@ excalidraw-cli room leave --server URL --invite-file PATH --session-file PATH
 excalidraw-cli room watch --server URL --invite-file PATH --session-file PATH [--count N]
 excalidraw-cli session serve --server URL --invite-file PATH --session-file PATH [--count N]
 excalidraw-cli scene list --server URL --invite-file PATH
+excalidraw-cli scene get --server URL --invite-file PATH --id ID [--include-deleted]
+excalidraw-cli scene query --server URL --invite-file PATH --region X1,Y1,X2,Y2 [--include-deleted]
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--dry-run | --confirm room [--history PATH]]
 excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID --confirm room
 excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID [--replace] [--dry-run | --confirm TOKEN]
 excalidraw-cli scene export --server URL --invite-file PATH --output PATH [--format excalidraw|png|svg]
+excalidraw-cli asset add --server URL --invite-file PATH --id REQUEST --input PATH [--dry-run | --confirm room]
+excalidraw-cli asset get --server URL --invite-file PATH --id FILE --output PATH
 excalidraw-cli request status --server URL --invite-file PATH --id ID`
 
 func run(args []string) (response, error) {
@@ -104,6 +108,35 @@ func run(args []string) (response, error) {
 	}
 	invitePath := options.String("invite-file", "", "")
 	switch command {
+	case "scene get", "scene query":
+		var id, region string
+		if command == "scene get" {
+			options.StringVar(&id, "id", "", "")
+		} else {
+			options.StringVar(&region, "region", "", "")
+		}
+		deleted := options.Bool("include-deleted", false, "")
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || (id == "" && region == "") {
+			return invalid()
+		}
+		return inspectScene(*endpoint, *invitePath, id, region, *deleted)
+	case "asset add":
+		request := options.String("id", "", "")
+		input := options.String("input", "", "")
+		dryRun := options.Bool("dry-run", false, "")
+		confirm := options.String("confirm", "", "")
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *request == "" || *input == "" ||
+			(*dryRun && *confirm != "") || (!*dryRun && *confirm != "room") {
+			return invalid()
+		}
+		return addAsset(*endpoint, *invitePath, *request, *input, *dryRun)
+	case "asset get":
+		id := options.String("id", "", "")
+		output := options.String("output", "", "")
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *id == "" || *output == "" {
+			return invalid()
+		}
+		return getAsset(*endpoint, *invitePath, *id, *output)
 	case "room join":
 		session := options.String("session-out", "", "")
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 {

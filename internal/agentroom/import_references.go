@@ -33,8 +33,7 @@ func validateImportReferences(elements []Element, files map[string]json.RawMessa
 		id, kind := field[string](element, "id"), field[string](element, "type")
 		if parent := field[string](element, "frameId"); parent != "" {
 			target := index[parent]
-			targetKind := field[string](target, "type")
-			if !liveElement(target) || (targetKind != "frame" && targetKind != "magicframe") {
+			if !liveElement(target) || !frameElement(target) {
 				return &Failure{"CONFLICT"}
 			}
 			parents[id] = parent
@@ -87,6 +86,11 @@ func validateImportReferences(elements []Element, files map[string]json.RawMessa
 
 func liveElement(element Element) bool {
 	return element != nil && !field[bool](element, "isDeleted")
+}
+
+func frameElement(element Element) bool {
+	kind := field[string](element, "type")
+	return kind == "frame" || kind == "magicframe"
 }
 
 // Use the pinned editor's binding types independently of the CLI's narrower

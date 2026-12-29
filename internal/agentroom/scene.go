@@ -44,6 +44,10 @@ type Operation struct {
 	Frame     string      `json:"frame,omitempty"`
 	Direction string      `json:"direction,omitempty"`
 	Style     *Style      `json:"style,omitempty"`
+	Slot      string      `json:"slot,omitempty"`
+	Target    string      `json:"target,omitempty"`
+	External  string      `json:"external,omitempty"`
+	Scale     *float64    `json:"scale,omitempty"`
 }
 
 type Conflict struct {
@@ -60,6 +64,7 @@ type Change struct {
 	GroupIDs     map[string]string            `json:"group_ids,omitempty"`
 	FileIDs      map[string]string            `json:"file_ids,omitempty"`
 	Affected     []string                     `json:"affected"`
+	Dependencies map[string]string            `json:"dependencies,omitempty"`
 	ReplaceToken string                       `json:"replace_token,omitempty"`
 	BaseRevision uint64                       `json:"base_revision,omitempty"`
 }
@@ -198,6 +203,12 @@ func (e *edit) checked(id string) (Element, error) {
 	if field[bool](element, "isDeleted") {
 		return nil, &Failure{"TOMBSTONED"}
 	}
+	if token != "" {
+		if e.change.Dependencies == nil {
+			e.change.Dependencies = make(map[string]string)
+		}
+		e.change.Dependencies[id] = token
+	}
 	return element, nil
 }
 
@@ -213,6 +224,10 @@ func (e *edit) apply(room string, op Operation) error {
 		return e.create(room, op)
 	case "group", "ungroup":
 		return e.group(room, op)
+	case "group-move", "group-resize", "group-rotate", "group-layer":
+		return e.editGroup(op)
+	case "bind", "unbind":
+		return e.rebind(op)
 	case "layer":
 		return e.layer(op)
 	case "delete":
@@ -354,12 +369,12 @@ func appendRef(element Element, ref reference) error {
 func bindable(element Element) bool {
 	width, height := field[float64](element, "width"), field[float64](element, "height")
 	x, y := field[float64](element, "x"), field[float64](element, "y")
-	return node(element) && dimensions(width, height) && position(&x, &y) &&
+	return importArrowTarget(element) && dimensions(width, height) && position(&x, &y) &&
 		math.Abs(field[float64](element, "angle")) <= 2*math.Pi
 }
 
 func isContainer(element Element) bool {
-	return bindable(element) || field[string](element, "type") == "arrow"
+	return (node(element) && bindable(element)) || field[string](element, "type") == "arrow"
 }
 
 func endpoint(node Element) map[string]any {
@@ -473,6 +488,8 @@ func (e *edit) modify(op Operation) error {
 				return err
 			}
 			centerText(element, container)
+		} else if err := e.updateBindings(element); err != nil {
+			return err
 		}
 	case "move", "resize", "rotate":
 		if err := e.transform(element, op); err != nil {

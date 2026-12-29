@@ -4,7 +4,7 @@ The Core CLI runs two independent CLI clients against an opt-in Agent room coord
 
 ## Reproduce on loopback
 
-Run from the repository root with Go 1.26.11 available.
+Run from the repository root with Go 1.26.11 available. The same command exercises the standalone bindings, retained and detached copies, atomic compound edits, rotated region reads, and original asset byte readback.
 
 ```sh
 ASDF_GOLANG_VERSION=1.26.11 go version
@@ -44,7 +44,18 @@ An example input batch creates a node and binds text to it.
 
 ## Install and keep a session online
 
-Install into the Go install directory with `ASDF_GOLANG_VERSION=1.26.11 go install ./cmd/excalidraw-cli` or build a local executable with `ASDF_GOLANG_VERSION=1.26.11 go build -o ./excalidraw-cli ./cmd/excalidraw-cli`. These commands expect an available Go toolchain. Run the executable with `--help` for the command contract.
+Build a pinned local executable from a checkout with Go 1.26.11 available. This uses a work-directory binary, so it also works in a clean evaluation workspace.
+
+```sh
+commit=$(git rev-parse HEAD)
+ASDF_GOLANG_VERSION=1.26.11 go build -buildvcs=false \
+  -ldflags "-X github.com/alswl/excalidraw-room-go/pkg/version.Commit=$commit" \
+  -o ./excalidraw-cli ./cmd/excalidraw-cli
+./excalidraw-cli version
+./excalidraw-cli --help
+```
+
+For an operator who wants a PATH installation, the equivalent repository entry point is `ASDF_GOLANG_VERSION=1.26.11 go install ./cmd/excalidraw-cli`.
 
 Use a distinct private session file for each Agent. The invite remains a separate credential. Joining without a session path still verifies and reads the room without advertising presence.
 
@@ -63,22 +74,64 @@ On an explicit compare-and-swap rejection, the client can reread and recheck the
 
 ### Editing operations
 
-Use keys from the most recent `scene list` in `expect`. Tokens cover existing targets and the binding, group, frame, and order dependencies of a batch. Sending the entire token map is valid. Operations in the same batch can refer to earlier creation handles. The service compares the room head at commit. A newer head returns `HEAD_MOVED`, and a stale token returns `CONFLICT` with expected and current values. Read again before planning a new request.
+Use keys from the most recent `scene list` in `expect`. Tokens cover existing targets and the binding, group, frame, and order dependencies of a batch. Sending the entire token map is valid. Preview includes the version tokens of the dependencies it actually checked. Operations in the same batch can refer to earlier creation handles. The service compares the room head at commit. A newer head returns `HEAD_MOVED`, and a stale token returns `CONFLICT` with expected and current values. Read again before planning a new request.
 
 | Command in `ops` | Inputs and effect |
 | --- | --- |
 | `rectangle`, `diamond`, `ellipse`, `frame` | Use `x`, `y`, `width`, `height`. Frames accept an optional `text` name. |
 | `line`, `polyline`, `freedraw` | Use `x`, `y`, and relative `points` pairs. A line has two points. Freehand accepts optional per-point `pressures` in the range 0–1. |
 | `arrow` | Bind both endpoints with `start` and `end` on nodes, or use `x`, `y`, and two points for an unbound arrow. |
+| `bind`, `unbind` | Use an existing source `id` and `slot` of `start`, `end`, or `container`. Bind takes a `target` and replaces a prior binding for that slot. Unbind leaves the other slot intact. |
 | `text`, `set-text` | Use `text` and either a position or a node or arrow `container` at creation. Edit existing text with `set-text`. |
 | `image` | Use a position, dimensions and `fileId` from the existing document's embedded files. Image creation uses the preserved asset bytes. |
 | `move`, `resize`, `rotate` | Use absolute `x`/`y`, `width`/`height`, or `angle` in radians. Bound arrows and text follow their geometry dependencies. Moving a frame moves only its boundary. Bound arrows and labels derive their geometry from their bindings. |
 | `style`, `lock`, `unlock` | A `style` object can set stroke and fill color, fill and stroke style, stroke width, roughness, opacity, and text font size, font family, or alignment. Use `unlock` before editing locked elements. |
-| `group`, `ungroup`, `layer` | Group two or more element IDs in `members`, then use the returned group ID to ungroup. Layer moves a single element using `direction` of `front`, `back`, `forward`, or `backward`. |
-| `copy` | Supply selected element IDs in `members` and an operation handle in `id`. Optional `x`/`y` are displacement, with a default of 20 on each axis. Copies get fresh IDs and groups and retain existing file IDs. Internal bindings, labels and frames are remapped. External references are detached. |
+| `group`, `ungroup`, `layer` | Group two or more elements in `members`, then use the returned group ID to ungroup. Layer moves a single element using `direction` of `front`, `back`, `forward`, or `backward`. |
+| `group-move`, `group-resize`, `group-rotate`, `group-layer` | Use the group ID and its exact current `members` list. Move takes `x` and `y` displacement, resize takes a uniform `scale`, and rotate takes an `angle` delta in radians. Resize and rotate use the geometry center unless supplied an explicit `x` and `y` pivot. Layer moves the selected block and keeps its relative order within its immediate parent. |
+| `copy` | Supply selected element IDs in `members` and an operation handle in `id`. Optional `x`/`y` are displacement, with a default of 20 on each axis. Copies get fresh IDs and groups and retain existing file IDs. Internal bindings, labels and frames are remapped. `external: "detach"` is the default. `external: "retain"` keeps valid outgoing arrow endpoints and frame membership. A retained endpoint adds only its new reciprocal binding to the existing target. An occupied external text container rejects the copy. External objects referring into the selection stay attached to their original targets. |
 | `set-frame`, `delete` | Set a frame ID in `frame`, or omit it to detach. Delete creates a tombstone, removes live references, tombstones owned labels, detaches only affected arrow endpoints, and clears frame membership when deleting a frame. |
 
+### Standalone binding and compound edits
+
+A batch can bind or retarget an existing element without creating it. This example retargets the end of a straight arrow and detaches its start. Replace the example IDs and tokens with the values from the current scene.
+
+```json
+{
+  "protocol": 1,
+  "id": "retarget-review",
+  "expect": {
+    "review-arrow": "arrow-token",
+    "old-node": "old-node-token",
+    "new-node": "new-node-token",
+    "start-node": "start-token",
+    "arrow-label": "label-token"
+  },
+  "ops": [
+    {"op": "bind", "id": "review-arrow", "slot": "end", "target": "new-node"},
+    {"op": "unbind", "id": "review-arrow", "slot": "start"}
+  ]
+}
+```
+
+Known shape, image, standalone text, and frame endpoints need usable bounds. Retargeting a straight arrow checks both relation directions and refreshes its label. Text can attach to a node or a straight arrow with an empty label slot. Locked elements, invalid targets, missing reciprocal entries, and stale closure tokens reject the batch. Elbow arrows and imported rotated arrows remain readable and exportable in the scene format. Independent retargeting of their geometry is outstanding.
+
+Compound transforms run in one batch. They retain frame and group membership, update attached straight arrows and label centers, and keep unrelated elements in place. Bound text stays upright and scales with its selected container. A group resize is uniform so rotated members avoid shear, and a group containing a frame cannot rotate. Frame children move only when they belong to the selected group. Layer operations preserve the selected block's internal order and check affected neighbors. A nested group with inconsistent immediate parents returns a conflict.
+
 Successful mutations return `COMMITTED` with a room receipt. On a submit, the coordinator uses HTTP 201 for a first commit and HTTP 200 for a replay. Both return the recorded receipt and the fingerprint of the exact encrypted proposal that landed. The CLI reports the fingerprint as `receipt.proposal` and replay as `repeated: true`. A lost receipt returns `UNCONFIRMED` and exit 6. Query the original request ID before retrying. During the same live epoch, an identical request returns its prior receipt and a changed intent under that ID is rejected. Exits 2, 3, 4, 5, and 7 report invalid input, unavailable state/profile, key/access failure, conflict or attempted edits of a tombstone, and I/O/size limits respectively.
+
+## Inspect elements and stage assets
+
+```sh
+excalidraw-cli scene get --server "$relay" --invite-file "$invite_a" --id "$element_id"
+excalidraw-cli scene query --server "$relay" --invite-file "$invite_a" --region 0,0,500,400
+excalidraw-cli asset add --server "$relay" --invite-file "$invite_a" --id stage-diagram --input image.png --dry-run
+excalidraw-cli asset add --server "$relay" --invite-file "$invite_a" --id stage-diagram --input image.png --confirm room
+excalidraw-cli asset get --server "$relay" --invite-file "$invite_b" --id "$file_id" --output original-image.png
+```
+
+Region coordinates are `minX,minY,maxX,maxY`. Queries intersect rotated element geometry bounds in scene order, excluding stroke and export padding. Get and query exclude tombstones by default. Use `--include-deleted` to inspect them explicitly. The legacy `scene list` response continues to return the entire document. Each inspection includes its token and reports whether a referenced image is available.
+
+Asset add validates local PNG or JPEG data and stages the original bytes in the encrypted scene. Preview and confirmed replay report the same `file_id`. Use that ID when creating an image element. Asset get returns embedded original bytes, including files already present from scene import, and refuses to overwrite the output. No asset command fetches remote content.
 
 ## Import, export, and replacement
 
@@ -114,4 +167,13 @@ Undo uses the latest tracked batch's receipt, gives restored elements new versio
 
 The coordinator stores only encrypted roots, capability hashes, and receipt metadata in server memory. One server instance holds up to 32 rooms and 256 committed requests per room, with a 1 MiB API request limit including JSON and encoding overhead, and up to 1,000 scene elements. A saturated coordinator rejects new work and keeps existing receipts. A server restart discards rooms and receipts, so old invites fail access rather than creating empty rooms. This slice uses one shared room capability and a room-wide request ID namespace. It provides room commit confirmation. Clients are trusted to construct semantically valid edits.
 
-A1–A4 remain the Core target. The CLI covers synchronous join/status and independent reads, the element kinds and edit operations above, tombstones with reference cleanup, preview and room receipts, and preservation of seeded assets and unknown content. The foreground session serves membership and subscription while scene commands continue to authenticate each request independently. Remaining work includes keeping external bindings on copy, standalone binding and retargeting, broader compound geometry and layer behavior, durable recovery across coordinator restarts, browser-side collaboration and image transfer, browser render fidelity, and independent evaluations of the [English Skill](../skills/excalidraw-cli/SKILL.md) in both Agent runtimes. The original browser UI gate and the later mock review still apply. Browser adaptation, migration, browser receipts, dual runtime Skill evaluation, and independent verification are separate gates.
+## v1 acceptance boundaries
+
+| Area | Pure Agent evidence and remaining work |
+| --- | --- |
+| A1 Room lifecycle | Private invites, authenticated initial state, join/leave, lease presence, subscriptions, and live-epoch reconnect/replay are exercised on loopback. The foreground session polls the opt-in coordinator. Legacy browser room join and room initialization through Socket.IO remain part of browser compatibility. Coordinator restart discards in-memory rooms and receipts. |
+| A2 Editing | All v1 element kinds have creation paths. The local CLI covers individual and grouped geometry, binding/retargeting, managed copies, deletion, preview, deduplication and tracked undo. Outstanding geometry includes editor-specific elbow and rotated connector editing, non-uniform compound resizing, frame-child movement outside the selection, and browser-equivalent compound layering. Undo tracks `scene apply` batches that opt into the private history; standalone import and asset staging have no history entry. |
+| A3 Interchange | Merge, explicit replace, source asset retention, PNG/JPEG staging, asset readback, and PNG/SVG output are exercised in the pure Agent flow. Other embedded image types can round-trip in `.excalidraw`. The PNG/SVG approximations above remain visible and browser-side image transfer and visual parity require their own checks. |
+| A4 Two participants | The loopback suite launches actual CLI processes and compares IDs, attachments, revisions, and original bytes. Independent acceptance of the fixed candidate remains a separate run. |
+| A5 Browser and human review | The original browser UI test and mock human review still apply, including visible text, arrows, images and the concurrent-session checks. Browser adaptation, migration and browser apply receipts are pending. |
+| A6–A7 Skill and evidence | The [English Skill](../skills/excalidraw-cli/SKILL.md) provides the workflow and evaluation fixture. Separate Codex CLI and Claude Code evaluations, cross-runtime collaboration and correction records, and the consolidated independent acceptance report remain gates. |

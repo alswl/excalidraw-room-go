@@ -1,10 +1,6 @@
 package agentroom
 
-import (
-	"encoding/json"
-	"math"
-	"strings"
-)
+import "math"
 
 func dimensions(w, h float64) bool {
 	return w > 0 && w <= 1e6 && h > 0 && h <= 1e6
@@ -28,15 +24,8 @@ func (e *edit) createShape(element Element, op Operation) error {
 	case "line", "polyline", "freedraw", "arrow":
 		return createPath(element, op)
 	case "image":
-		var file struct {
-			ID       string `json:"id"`
-			MimeType string `json:"mimeType"`
-			DataURL  string `json:"dataURL"`
-		}
-		if json.Unmarshal(e.files[op.FileID], &file) != nil || file.ID != op.FileID ||
-			!strings.HasPrefix(file.MimeType, "image/") ||
-			!strings.HasPrefix(file.DataURL, "data:"+file.MimeType+";base64,") {
-			return &Failure{"RESOURCE_UNAVAILABLE"}
+		if _, err := extractAsset(e.files, op.FileID); err != nil {
+			return err
 		}
 		put(element, "fileId", op.FileID)
 		put(element, "status", "saved")
@@ -216,6 +205,19 @@ func (e *edit) refreshArrow(arrow Element, moved string) error {
 	if startID != moved && endID != moved {
 		return &Failure{"INVALID_INPUT"}
 	}
+	return e.redrawArrow(arrow)
+}
+
+func straightArrow(arrow Element) bool {
+	return field[string](arrow, "type") == "arrow" && !field[bool](arrow, "elbowed") &&
+		field[float64](arrow, "angle") == 0 && len(field[[][2]float64](arrow, "points")) == 2
+}
+
+func (e *edit) redrawArrow(arrow Element) error {
+	if !straightArrow(arrow) {
+		return &Failure{"INVALID_INPUT"}
+	}
+	startID, endID := boundID(arrow, "startBinding"), boundID(arrow, "endBinding")
 	points := field[[][2]float64](arrow, "points")
 	x, y := field[float64](arrow, "x"), field[float64](arrow, "y")
 	sx, sy := x+points[0][0], y+points[0][1]

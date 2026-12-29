@@ -151,24 +151,9 @@ func (e *edit) setFrame(element Element, id string) error {
 	if field[string](element, "type") == "text" && field[string](element, "containerId") != "" {
 		return &Failure{"INVALID_INPUT"}
 	}
-	var value any
-	if id != "" {
-		ancestors := map[string]bool{field[string](element, "id"): true}
-		for parentID := id; parentID != ""; {
-			parent, err := e.checked(parentID)
-			if err != nil {
-				return err
-			}
-			frameID := field[string](parent, "id")
-			if field[string](parent, "type") != "frame" || ancestors[frameID] {
-				return &Failure{"INVALID_INPUT"}
-			}
-			if parentID == id {
-				value = frameID
-			}
-			ancestors[frameID] = true
-			parentID = field[string](parent, "frameId")
-		}
+	value, err := e.frameTarget(field[string](element, "id"), id)
+	if err != nil {
+		return err
 	}
 	put(element, "frameId", value)
 	for _, dependent := range e.elements {
@@ -181,6 +166,27 @@ func (e *edit) setFrame(element Element, id string) error {
 		}
 	}
 	return nil
+}
+
+func (e *edit) frameTarget(memberID, id string) (any, error) {
+	var value any
+	ancestors := map[string]bool{memberID: true}
+	for id != "" {
+		parent, err := e.checked(id)
+		if err != nil {
+			return nil, err
+		}
+		frameID := field[string](parent, "id")
+		if !frameElement(parent) || ancestors[frameID] {
+			return nil, &Failure{"INVALID_INPUT"}
+		}
+		if value == nil {
+			value = frameID
+		}
+		ancestors[frameID] = true
+		id = field[string](parent, "frameId")
+	}
+	return value, nil
 }
 
 func (e *edit) updateField(element Element, key string, value any) error {
@@ -216,7 +222,7 @@ func (e *edit) delete(id string) error {
 			}
 			continue
 		}
-		if kind == "frame" && field[string](other, "frameId") == id {
+		if frameElement(element) && field[string](other, "frameId") == id {
 			if err := e.updateField(other, "frameId", nil); err != nil {
 				return err
 			}

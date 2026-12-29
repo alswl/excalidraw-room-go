@@ -184,7 +184,7 @@ func checkUndoFrameClosure(current, updates map[string]Element) error {
 		seen := map[string]bool{id: true}
 		for parentID != "" {
 			parent := projected(parentID)
-			if seen[parentID] || field[string](parent, "type") != "frame" || field[bool](parent, "isDeleted") {
+			if seen[parentID] || !frameElement(parent) || field[bool](parent, "isDeleted") {
 				return &Failure{"CONFLICT"}
 			}
 			seen[parentID] = true

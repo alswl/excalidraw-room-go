@@ -72,6 +72,8 @@ func (e *edit) style(element Element, style *Style) error {
 				return err
 			}
 			centerText(element, container)
+		} else if err := e.updateBindings(element); err != nil {
+			return err
 		}
 	}
 	return nil

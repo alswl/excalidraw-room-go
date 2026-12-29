@@ -5,7 +5,8 @@ import (
 )
 
 func (e *edit) copy(room string, op Operation) error {
-	if len(op.Members) == 0 || !requestPattern.MatchString(op.ID) || e.change.Copies[op.ID] != nil {
+	if len(op.Members) == 0 || !requestPattern.MatchString(op.ID) || e.change.Copies[op.ID] != nil ||
+		(op.External != "" && op.External != "detach" && op.External != "retain") {
 		return &Failure{"INVALID_INPUT"}
 	}
 	dx, dy := 20.0, 20.0
@@ -79,9 +80,61 @@ func (e *edit) copy(room string, op Operation) error {
 		e.index[field[string](copy, "id")] = copy
 		e.mark(copy)
 	}
+	if op.External == "retain" {
+		for _, original := range ordered {
+			copy := e.index[change.IDs[field[string](original, "id")]]
+			if err := e.retainExternalReferences(original, copy, selected); err != nil {
+				return err
+			}
+		}
+	}
 	if e.change.Copies == nil {
 		e.change.Copies = make(map[string]map[string]string)
 	}
 	e.change.Copies[op.ID] = change.IDs
+	return nil
+}
+
+func (e *edit) retainExternalReferences(original, copy Element, selected map[string]bool) error {
+	oldID, copyID := field[string](original, "id"), field[string](copy, "id")
+	if id := field[string](original, "frameId"); id != "" && !selected[id] {
+		frame, err := e.frameTarget(copyID, id)
+		if err != nil {
+			return err
+		}
+		put(copy, "frameId", frame)
+	}
+	if id := field[string](original, "containerId"); id != "" && !selected[id] {
+		// A valid text container already owns the original label.
+		// Retaining this single-owner relationship would displace it.
+		return &Failure{"CONFLICT"}
+	}
+	external := make(map[string]bool, 2)
+	for _, key := range []string{"startBinding", "endBinding"} {
+		id := boundID(original, key)
+		if id == "" || selected[id] {
+			continue
+		}
+		target, err := e.checked(id)
+		if err != nil {
+			return err
+		}
+		if !straightArrow(original) || !bindable(target) {
+			return &Failure{"INVALID_INPUT"}
+		}
+		if !hasReference(target, reference{oldID, "arrow"}) {
+			return &Failure{"CONFLICT"}
+		}
+		if !external[id] {
+			if err := e.link(target, reference{copyID, "arrow"}); err != nil {
+				return err
+			}
+			external[id] = true
+		}
+		copy[key] = original[key]
+	}
+	if len(external) != 0 {
+		return e.redrawArrow(copy)
+	}
 	return nil
 }

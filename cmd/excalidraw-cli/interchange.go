@@ -50,23 +50,27 @@ func sceneExport(endpoint, invitePath, output, format string) (response, error) 
 	if err != nil {
 		return nil, err
 	}
+	if err := writeNewArtifact(output, data); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func writeNewArtifact(output string, data []byte) error {
 	temp, err := os.CreateTemp(filepath.Dir(output), ".agent-export-*")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = os.Remove(temp.Name()) }()
 	_, writeErr := temp.Write(data)
 	closeErr := temp.Close()
 	if writeErr != nil {
-		return nil, writeErr
+		return writeErr
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return closeErr
 	}
 	// Publishing through a hard link keeps an existing output untouched,
 	// including a file created concurrently after reading the room.
-	if err := os.Link(temp.Name(), output); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return os.Link(temp.Name(), output)
 }
