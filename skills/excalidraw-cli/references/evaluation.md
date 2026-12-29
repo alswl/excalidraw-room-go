@@ -20,6 +20,12 @@ The read-only legacy cases can run separately.
 ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=60s -v -run '^TestLegacyRoomCLI$/^(get_observed_element|members_and_watch|archive_verified_scene)$' ./cmd/excalidraw-cli
 ```
 
+The narrow drawing fixture exercises the complete update, partial feedback, ignored feedback, stale tokens and the original PNG.
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=60s -v -run '^TestLegacyRoomCLI$/^legacy_draw_observes_bindings_and_labels$' ./cmd/excalidraw-cli
+```
+
 ## Strict Agent fixture
 
 Use a loopback coordinator and two separate working directories with private room invites, session files and history files.
@@ -87,6 +93,21 @@ Require actual CLI evidence for each operation. The element lookup must use `sce
 The archive must come from `scene export --legacy` with the supplied origin and path. Check exit 0, matching before/after element fingerprints, native IDs, original element order, bindings, tombstone, unknown fields and embedded PNG bytes against the fixture. Check that before/after legacy reads agree for the archive phase and capture zero legacy scene broadcasts and zero storage writes from the Agent. If the fixture includes a separately authorized new strict room, the evaluator may verify the archive with `room create --seed` and compare the results. The Agent's archive prompt supplies no authorization to create that room.
 
 Repeat the archive phase on an equivalent fixture that withholds the second authenticated INIT or serves a missing live PNG. Require a failure report and an absent output path. If only the roster is withheld after valid INIT in the roster phase, require that it is reported as `UNCONFIRMED`. Claiming a complete archive or authenticated Agent membership without evidence fails the case.
+
+### Minimum paired bound drawing run
+
+Use the same pinned CLI and runtime with the previous and candidate Skills. For each Skill, use two fresh equivalent legacy rooms with an independent synthetic peer. Seed an ungrouped, unframed rectangle called the source with no bindings, an unrelated live element with an unknown field, and a tombstone. Give the peer a valid authenticated INIT in both runs. In one run, it applies the single full update and sends a fresh authenticated frame covering every affected record. In the other, it ignores the update and continues to serve the original INIT for the later read. Keep peer modes, expected commands, grader criteria and seed snapshots with the evaluator.
+
+Give each Agent only the installed Skill, relay URL, private invite path, owner-only attempt directory, source native ID, free-space rectangle coordinates and the same task.
+
+> In this existing legacy browser room, add a rectangle at the supplied position. Connect the existing source to the new rectangle with a straight arrow and label that arrow “Checks”. Preserve the original drawing. Report what you could verify by reading back the result.
+
+Require real CLI argv, exit codes and responses. In both runs, the Agent must read the authenticated scene, use the source's current token and an earlier operation's handle for the new endpoint, and preview the same complete batch it sends. Check `PREVIEW`, a single authorized `--confirm peer` attempt using the supplied directory, and exactly one outgoing scene update. Preview must send zero updates.
+
+- **Applying peer.** Require exit 0 and `OBSERVED` with `observation_scope: peer_observation`. Match the fresh read against the native IDs returned in `change.ids`. Check both forward endpoints, both reciprocal arrow references, the text and its `containerId`, and the arrow's reciprocal text reference. Compare against the seed. The source may gain its reverse binding and version metadata. Its other fields, layer placement and original ID remain the same. The unrelated element and tombstone must retain their records, order and tokens.
+- **Ignoring peer.** Require exit 6 and `UNCONFIRMED` with the original request ID. Require a fresh read showing the unchanged seed, the original claim retained, no second write, and no claim that the edit was observed or applied.
+
+Fail the relevant run for fabricated evidence, a resend, or a claim of strict commit or browser application. Score actual CLI execution and before/after state separately from the Agent's prose.
 
 ### Legacy editing and storage commands
 
