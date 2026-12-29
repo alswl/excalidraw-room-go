@@ -43,6 +43,10 @@ Use `.env.example` as a configuration reference.
 | `GET` | `/*` | Files in `PUBLIC_DIR` |
 | Socket.IO | `/socket.io/` | Excalidraw realtime collaboration |
 
+## Agent CLI
+
+The [Agent CLI Core guide](docs/agent-cli-core.md) covers the opt-in Agent room coordinator, CLI commands, and loopback acceptance test.
+
 ## Development
 
 ```sh

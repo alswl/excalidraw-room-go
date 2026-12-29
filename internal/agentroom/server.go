@@ -1,0 +1,179 @@
+package agentroom
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+)
+
+const (
+	maxRooms    = 32
+	maxReceipts = 256
+)
+
+type room struct {
+	token    [32]byte
+	root     Root
+	receipts map[string]Receipt
+}
+
+type Coordinator struct {
+	provision [32]byte
+	mu        sync.Mutex
+	rooms     map[string]*room
+}
+
+func NewCoordinator(token string) *Coordinator {
+	return &Coordinator{provision: sha256.Sum256([]byte(token)), rooms: make(map[string]*room)}
+}
+
+func authorize(r *http.Request, expected [32]byte) bool {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || !tokenPattern.MatchString(token) {
+		return false
+	}
+	got := sha256.Sum256([]byte(token))
+	return subtle.ConstantTimeCompare(got[:], expected[:]) == 1
+}
+
+func fail(w http.ResponseWriter, status int, code string) {
+	writeJSON(w, status, Failure{code})
+}
+
+func decodeBody(w http.ResponseWriter, r *http.Request, value any) bool {
+	body := http.MaxBytesReader(w, r.Body, MaxBody)
+	if err := Decode(body, value); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			fail(w, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED")
+		} else {
+			fail(w, http.StatusBadRequest, "INVALID_INPUT")
+		}
+		return false
+	}
+	return true
+}
+
+func (c *Coordinator) Create(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !authorize(r, c.provision) {
+		fail(w, http.StatusUnauthorized, "ACCESS_DENIED")
+		return
+	}
+	var newRoom Create
+	if !decodeBody(w, r, &newRoom) {
+		return
+	}
+	if !roomIDPattern.MatchString(newRoom.Room) || !roomIDPattern.MatchString(newRoom.Epoch) ||
+		!tokenPattern.MatchString(newRoom.Token) || newRoom.Revision != 1 || len(newRoom.Sealed) < 28 {
+		fail(w, http.StatusBadRequest, "INVALID_INPUT")
+		return
+	}
+	c.mu.Lock()
+	_, exists := c.rooms[newRoom.Room]
+	full := len(c.rooms) >= maxRooms
+	if !exists && !full {
+		c.rooms[newRoom.Room] = &room{
+			token: sha256.Sum256([]byte(newRoom.Token)), root: newRoom.Root,
+			receipts: make(map[string]Receipt),
+		}
+	}
+	c.mu.Unlock()
+	switch {
+	case exists:
+		fail(w, http.StatusConflict, "CONFLICT")
+	case full:
+		fail(w, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED")
+	default:
+		writeJSON(w, http.StatusCreated, struct {
+			Epoch string `json:"epoch"`
+		}{newRoom.Epoch})
+	}
+}
+
+// The mutex guards authorization lookup, root replacement and outcome recording.
+// Response writes happen after unlocking so slow clients cannot stall the room.
+func (c *Coordinator) Room(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	prefix := Path + "/"
+	path, ok := strings.CutPrefix(r.URL.Path, prefix)
+	if !ok {
+		fail(w, http.StatusNotFound, "UNSYNCED")
+		return
+	}
+	id, receiptPath, receipt := strings.Cut(path, "/requests/")
+	c.mu.Lock()
+	room := c.rooms[id]
+	allowed := room != nil && authorize(r, room.token)
+	c.mu.Unlock()
+	if !allowed {
+		fail(w, http.StatusUnauthorized, "ACCESS_DENIED")
+		return
+	}
+	switch {
+	case r.Method == http.MethodGet && receipt && requestPattern.MatchString(receiptPath):
+		c.mu.Lock()
+		result, exists := room.receipts[receiptPath]
+		c.mu.Unlock()
+		if !exists {
+			fail(w, http.StatusNotFound, "UNCONFIRMED")
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	case r.Method == http.MethodGet && !receipt:
+		c.mu.Lock()
+		root := room.root
+		c.mu.Unlock()
+		writeJSON(w, http.StatusOK, root)
+	case r.Method == http.MethodPut && !receipt:
+		c.commit(w, r, room)
+	default:
+		fail(w, http.StatusNotFound, "INVALID_INPUT")
+	}
+}
+
+func (c *Coordinator) commit(w http.ResponseWriter, r *http.Request, room *room) {
+	var change Commit
+	if !decodeBody(w, r, &change) {
+		return
+	}
+	digest, err := hex.DecodeString(change.Digest)
+	if err != nil || len(digest) != 32 || !requestPattern.MatchString(change.ID) || len(change.Sealed) < 28 {
+		fail(w, http.StatusBadRequest, "INVALID_INPUT")
+		return
+	}
+	result, status, code := c.record(room, change)
+	if code != "" {
+		fail(w, status, code)
+		return
+	}
+	writeJSON(w, status, result)
+}
+
+func (c *Coordinator) record(room *room, change Commit) (Receipt, int, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if change.Epoch != room.root.Epoch {
+		return Receipt{}, http.StatusConflict, "UNSYNCED"
+	}
+	if prior, exists := room.receipts[change.ID]; exists {
+		if prior.Digest != change.Digest {
+			return Receipt{}, http.StatusConflict, "REQUEST_ID_REUSED"
+		}
+		return prior, http.StatusOK, ""
+	}
+	if change.Revision != room.root.Revision+1 {
+		return Receipt{}, http.StatusConflict, "HEAD_MOVED"
+	}
+	if len(room.receipts) >= maxReceipts {
+		return Receipt{}, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED"
+	}
+	result := Receipt{change.ID, change.Digest, change.Epoch, change.Revision}
+	room.root = change.Root
+	room.receipts[change.ID] = result
+	return result, http.StatusOK, ""
+}

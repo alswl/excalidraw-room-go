@@ -1,0 +1,271 @@
+// Command excalidraw-cli provides a pure Agent collaboration client.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"io"
+	"os"
+
+	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/version"
+)
+
+type response map[string]any
+
+func main() {
+	result, err := run(os.Args[1:])
+	if result == nil {
+		result = response{}
+	}
+	result["protocol"] = agentroom.Protocol
+	code := 0
+	if err != nil {
+		var failure *agentroom.Failure
+		if errors.As(err, &failure) {
+			result["code"] = failure.Code
+			code = exitCode(failure.Code)
+			if code == 5 {
+				result["action"] = "Read the current scene and check the affected elements before making a new request."
+			}
+		} else if conflict := agentroom.AsConflict(err); conflict != nil {
+			result["code"] = "CONFLICT"
+			result["conflict"] = conflict
+			result["action"] = "Read the current scene and recheck the target and its dependencies."
+			code = 5
+		} else {
+			result["code"] = "IO_ERROR"
+			code = 7
+		}
+	}
+	if json.NewEncoder(os.Stdout).Encode(result) != nil {
+		os.Exit(7)
+	}
+	os.Exit(code)
+}
+
+func exitCode(code string) int {
+	switch code {
+	case "INVALID_INPUT", "REQUEST_ID_REUSED":
+		return 2
+	case "UNSYNCED", "DISCONNECTED", "UNSUPPORTED_PROFILE":
+		return 3
+	case "KEY_REJECTED", "ACCESS_DENIED":
+		return 4
+	case "CONFLICT", "TOMBSTONED", "HEAD_MOVED":
+		return 5
+	case "UNCONFIRMED":
+		return 6
+	default:
+		return 7
+	}
+}
+
+const usage = `excalidraw-cli version
+excalidraw-cli room create --server URL --create-token-file PATH --invite-out PATH [--seed PATH]
+excalidraw-cli room join|status --server URL --invite-file PATH
+excalidraw-cli scene list --server URL --invite-file PATH
+excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--dry-run | --confirm room]
+excalidraw-cli request status --server URL --invite-file PATH --id ID`
+
+func run(args []string) (response, error) {
+	if len(args) == 0 || (len(args) == 1 && (args[0] == "--help" || args[0] == "help")) {
+		return response{"code": "OK", "usage": usage}, nil
+	}
+	if len(args) == 1 && (args[0] == "version" || args[0] == "--version") {
+		return response{"code": "OK", "version": version.Version, "commit": version.Commit}, nil
+	}
+	if len(args) < 2 {
+		return invalid()
+	}
+	command := args[0] + " " + args[1]
+	options := flag.NewFlagSet(command, flag.ContinueOnError)
+	options.SetOutput(io.Discard)
+	endpoint := options.String("server", "", "")
+	if command == "room create" {
+		token := options.String("create-token-file", "", "")
+		invite := options.String("invite-out", "", "")
+		seed := options.String("seed", "", "")
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *token == "" || *invite == "" {
+			return invalid()
+		}
+		return createRoom(*endpoint, *token, *invite, *seed)
+	}
+	invitePath := options.String("invite-file", "", "")
+	switch command {
+	case "scene apply":
+		input := options.String("input", "", "")
+		dryRun := options.Bool("dry-run", false, "")
+		confirm := options.String("confirm", "", "")
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *input == "" ||
+			(!*dryRun && *confirm != "room") || (*dryRun && *confirm != "") {
+			return invalid()
+		}
+		return apply(*endpoint, *invitePath, *input, *dryRun)
+	case "room join", "room status", "scene list", "request status":
+		var id string
+		if command == "request status" {
+			options.StringVar(&id, "id", "", "")
+		}
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || (command == "request status" && id == "") {
+			return invalid()
+		}
+		return read(*endpoint, *invitePath, command, id)
+	default:
+		return invalid()
+	}
+}
+
+func invalid() (response, error) { return nil, &agentroom.Failure{Code: "INVALID_INPUT"} }
+
+func createRoom(endpoint, tokenPath, invitePath, seed string) (response, error) {
+	client, err := agentroom.NewClient(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	token, err := agentroom.ReadCreateToken(tokenPath)
+	if err != nil {
+		return nil, &agentroom.Failure{Code: "ACCESS_DENIED"}
+	}
+	doc := agentroom.EmptyDocument()
+	if seed != "" {
+		data, err := readInput(seed)
+		if err != nil {
+			return nil, err
+		}
+		doc, err = agentroom.ReadDocument(data)
+		if err != nil {
+			return nil, err
+		}
+	}
+	invite := client.NewInvite()
+	file, err := os.OpenFile(invitePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, err
+	}
+	writeErr := json.NewEncoder(file).Encode(invite)
+	if writeErr == nil {
+		writeErr = file.Sync()
+	}
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		_ = os.Remove(invitePath)
+		return nil, err
+	}
+	if err := client.Create(invite, token, doc); err != nil {
+		return nil, err
+	}
+	result, err := read(endpoint, invitePath, "room status", "")
+	if err != nil {
+		return nil, &agentroom.Failure{Code: "UNCONFIRMED"}
+	}
+	return result, nil
+}
+
+func openRoom(endpoint, invitePath string) (*agentroom.Client, agentroom.Invite, error) {
+	var invite agentroom.Invite
+	client, err := agentroom.NewClient(endpoint)
+	if err != nil {
+		return nil, invite, err
+	}
+	data, err := agentroom.ReadPrivate(invitePath)
+	if err != nil {
+		return nil, invite, &agentroom.Failure{Code: "ACCESS_DENIED"}
+	}
+	if agentroom.Decode(bytes.NewReader(data), &invite) != nil {
+		return nil, invite, &agentroom.Failure{Code: "INVALID_INPUT"}
+	}
+	if err := client.ValidateInvite(invite); err != nil {
+		return nil, invite, err
+	}
+	return client, invite, nil
+}
+
+func read(endpoint, invitePath, command, id string) (response, error) {
+	client, invite, err := openRoom(endpoint, invitePath)
+	if err != nil {
+		return nil, err
+	}
+	root, doc, err := client.Read(invite)
+	if err != nil {
+		return nil, err
+	}
+	elements, err := doc.Elements()
+	if err != nil {
+		return nil, err
+	}
+	state := "ready"
+	if len(elements) == 0 {
+		state = "ready_empty"
+	}
+	result := response{"code": "OK", "state": state, "revision": root.Revision, "room": invite.Room}
+	switch command {
+	case "scene list":
+		result["document"] = doc
+		result["tokens"] = agentroom.Tokens(elements)
+	case "request status":
+		result["request_id"] = id
+		receipt, err := client.Status(invite, id)
+		if err != nil {
+			return result, err
+		}
+		result["code"] = "COMMITTED"
+		result["receipt"] = receipt
+	}
+	return result, nil
+}
+
+func apply(endpoint, invitePath, input string, dryRun bool) (response, error) {
+	client, invite, err := openRoom(endpoint, invitePath)
+	if err != nil {
+		return nil, err
+	}
+	data, err := readInput(input)
+	if err != nil {
+		return nil, err
+	}
+	var batch agentroom.Batch
+	if agentroom.Decode(bytes.NewReader(data), &batch) != nil {
+		return invalid()
+	}
+	if err := batch.Validate(); err != nil {
+		return nil, err
+	}
+	result := response{"request_id": batch.ID}
+	receipt, change, repeated, err := client.Apply(invite, batch, dryRun)
+	if err != nil {
+		return result, err
+	}
+	if dryRun {
+		result["code"] = "PREVIEW"
+		result["change"] = change
+	} else {
+		result["code"] = "COMMITTED"
+		result["confirmation"] = "room"
+		result["receipt"] = receipt
+		result["repeated"] = repeated
+		if !repeated {
+			result["change"] = change
+		}
+	}
+	return result, nil
+}
+
+func readInput(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("invalid input file")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, agentroom.MaxBody+1))
+	if len(data) > agentroom.MaxBody {
+		return nil, &agentroom.Failure{Code: "LIMIT_EXCEEDED"}
+	}
+	return data, err
+}

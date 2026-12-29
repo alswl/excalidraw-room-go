@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+
+	"github.com/alswl/excalidraw-room-go/internal/agentroom"
 )
 
 // DefaultMaxHTTPBufferSize is the default maximum size in bytes of a single
@@ -14,6 +16,8 @@ const DefaultMaxHTTPBufferSize = 5 * 1024 * 1024 // 5MB
 // Config holds the server configuration, read from the environment (12-factor
 // style) with Go-friendly defaults.
 type Config struct {
+	// AgentRoomCreateToken enables the separate Agent room coordinator.
+	AgentRoomCreateToken string
 	// Port is the HTTP listen port. Defaults to 8080.
 	Port int
 	// CORSOrigin is the allowed Socket.IO origin. Defaults to "*".
@@ -62,6 +66,13 @@ func Load() (Config, error) {
 			return cfg, fmt.Errorf("MAX_HTTP_BUFFER_SIZE must be a positive number of bytes, got %d", n)
 		}
 		cfg.MaxHTTPBufferSize = n
+	}
+	if path := os.Getenv("AGENT_ROOM_CREATE_TOKEN_FILE"); path != "" {
+		token, err := agentroom.ReadCreateToken(path)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.AgentRoomCreateToken = token
 	}
 	return cfg, nil
 }

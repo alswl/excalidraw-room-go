@@ -4,6 +4,7 @@ package server
 import (
 	"net/http"
 
+	"github.com/alswl/excalidraw-room-go/internal/agentroom"
 	"github.com/alswl/excalidraw-room-go/pkg/config"
 	"github.com/go-chi/chi/v5"
 	socketio "github.com/zishang520/socket.io/v2/socket"
@@ -21,6 +22,13 @@ func New(cfg config.Config) *Server {
 	router := chi.NewRouter()
 	router.Use(requestID, requestLogger, recovery)
 
+	if cfg.AgentRoomCreateToken != "" {
+		coordinator := agentroom.NewCoordinator(cfg.AgentRoomCreateToken)
+		router.Post(agentroom.Path, coordinator.Create)
+		router.Get(agentroom.Path+"/{room}", coordinator.Room)
+		router.Put(agentroom.Path+"/{room}", coordinator.Room)
+		router.Get(agentroom.Path+"/{room}/requests/{request}", coordinator.Room)
+	}
 	setupHTTP(router, cfg.StaticDir)
 
 	// Guard against a zero-value Config (e.g. tests constructing it directly)
