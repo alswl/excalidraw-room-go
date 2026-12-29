@@ -31,7 +31,22 @@ The observation retains native element IDs, JSON fields and versions. Larger ver
 
 Responses identify `profile: legacy`, `observation_scope: peer_observation` and, when established, `source: scene_init`. An unreachable relay or a missing socket join returns `DISCONNECTED`. Timeout after the join event and before INIT returns `UNSYNCED` with exit 3. A validly shaped frame that fails authentication returns `KEY_REJECTED` with exit 4. With a silent peer, the CLI has no authenticated material to test the supplied key. A missing requested post-INIT observation returns `UNCONFIRMED` with exit 6. Size and frame budgets return `LIMIT_EXCEEDED` with exit 7. Limits include a 5 MiB WebSocket message, 16 MiB or 256 messages per observation, 32 pre-INIT update frames totaling at most 8 MiB, and at most 1,000 retained elements and 5 MiB of serialized elements.
 
-`scene apply --legacy` returns `UNSUPPORTED_PROFILE`. The observation uses no strict epoch, commit revision, local session journal or browser application receipt. Strict CLI commands keep their existing profile. The loopback test uses the product relay with an independent simulated browser peer. Pinned browser execution, deployed HTTP storage, legacy writes, strict browser adaptation and migration require separate verification.
+Legacy reads use no strict epoch, commit revision, local session journal or browser application receipt. Strict CLI commands keep their existing profile. The loopback test uses the product relay with an independent simulated browser peer. Pinned browser execution, deployed HTTP storage, legacy image upload, strict browser adaptation and migration require separate verification.
+
+### Preview and observe a legacy edit
+
+```sh
+excalidraw-cli scene apply --legacy --server "$relay" --invite-file "$legacy_invite" --input batch.json --dry-run
+excalidraw-cli scene apply --legacy --server "$relay" --invite-file "$legacy_invite" --input batch.json \
+  --confirm peer --attempt-dir "$private_attempt_dir"
+```
+
+Use the `tokens` from the last `scene list --legacy` for existing targets and their binding dependencies. Each preview and send rechecks an authenticated INIT on a new connection. This slice supports up to 16 operations that create rectangles, diamonds or ellipses, or move existing ungrouped, unframed nodes of those types. It uses the Core's stable IDs, version checks, and geometry updates for existing bound arrows and text. It requires a valid reference graph and unique usable layer indices, refuses unknown live element kinds and scenes with unresolved image resources, and refuses an INIT preceded by scene updates. New nodes append valid layer indices within the supported length. Frame edits, deletes, and binding changes are outside this slice. Preview returns `PREVIEW` without sending or reserving the request.
+
+A write requires `--confirm peer` and one existing owner-only attempt directory shared by the local actors using that room. Before attempting one reliable `SCENE_UPDATE`, the CLI stores an exclusive claim for the room and request ID in that directory. Keep the claim and use the same directory for retries. An existing claim returns `UNCONFIRMED` without sending. A local claim records an attempt boundary. It carries no scene data or room key. The default deadline is 25 seconds for apply and five seconds for preview. The send contains just the affected elements.
+
+The CLI requires a relay roster containing itself and exactly one other participant. It reports the other socket as `roster_peer`. `OBSERVED` requires a fresh authenticated frame after the send with the affected IDs, versions, geometry and bindings. An exact encrypted echo and frames missing the effect do not qualify. A known newer competing effect or deletion returns a conflict when the evidence suffices. A timeout, disconnect or roster change after the send returns `UNCONFIRMED` with the original request ID. The relay does not authenticate the sender's identity inside a broadcast against the room roster. The result is a shared-key peer observation. It carries no strict commit or browser application receipt. Read the room again and reconcile the outcome before a new intentional edit. [Pinned reliable browser broadcast](https://github.com/alswl/excalidraw/blob/704168cd6d1759b6393c827e2182dad71a2ac5ac/excalidraw-app/collab/Portal.tsx#L78-L94).
+
 
 ### Read image bytes from the pinned HTTP storage profile
 

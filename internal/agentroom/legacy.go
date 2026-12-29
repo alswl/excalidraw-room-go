@@ -41,8 +41,9 @@ type LegacyObservation struct {
 }
 
 type legacyEvent struct {
-	name string
-	args []any
+	name     string
+	args     []any
+	sequence uint64
 }
 
 // ReadLegacy opens one bounded observation. It sends only the Socket.IO room
@@ -71,69 +72,32 @@ func readLegacy(endpoint, inviteFile string, timeout time.Duration, updates int)
 
 func observeLegacy(endpoint, room string, aead cipher.AEAD, timeout time.Duration, updates int, result LegacyObservation) (LegacyObservation, error) {
 	result.Room = room
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	failures := make(chan string, 1)
-	report := func(code string) {
-		select {
-		case failures <- code:
-		default:
-		}
-	}
-	incoming := make(chan legacyEvent, 8)
-	var joined atomic.Bool
-	onEvent := func(name string, args []any) {
-		if joined.Load() {
-			select {
-			case incoming <- legacyEvent{name, args}:
-			case <-ctx.Done():
-			}
-		}
-	}
-	opts := socket.DefaultOptions()
-	opts.SetAutoConnect(false)
-	opts.SetReconnection(false)
-	opts.SetUpgrade(false)
-	opts.SetTimeout(timeout + time.Second)
-	opts.SetTransports(types.NewSet[engine.TransportCtor](&legacyWebSocketBuilder{ctx, report}))
-	opts.SetParser(legacyOrderedParser{socketparser.NewParser(), onEvent})
-	s := socket.NewManager(endpoint, opts).Socket("/", opts)
-	_ = s.On("init-room", func(...any) {
-		if joined.CompareAndSwap(false, true) && s.Emit("join-room", room) != nil {
-			report("DISCONNECTED")
-		}
-	})
-	_ = s.On("connect_error", func(...any) { report("DISCONNECTED") })
-	_ = s.On("disconnect", func(...any) { report("DISCONNECTED") })
-	s.Connect()
-	defer func() {
-		cancel()
-		s.Disconnect()
-	}()
+	connection := openLegacyConnection(endpoint, room, timeout, false)
+	defer connection.close()
 
 	scene := legacyScene{elements: []Element{}, offsets: make(map[string]int)}
 	var buffered [][]Element
 	bufferedBytes := 0
 	for {
 		select {
-		case code := <-failures:
-			if joined.Load() {
+		case code := <-connection.failures:
+			if connection.joined.Load() {
 				result.State = "awaiting_initial"
 				if result.Source != "" {
 					result.State = "disconnected"
 				}
 			}
 			return result, &Failure{code}
-		case <-ctx.Done():
+		case <-connection.ctx.Done():
 			if result.Source != "" {
 				return result, &Failure{"UNCONFIRMED"}
 			}
-			if joined.Load() {
+			if connection.joined.Load() {
 				result.State = "awaiting_initial"
 				return result, &Failure{"UNSYNCED"}
 			}
 			return result, &Failure{"DISCONNECTED"}
-		case event := <-incoming:
+		case event := <-connection.incoming:
 			if result.Source == "" {
 				result.State = "awaiting_initial"
 			}
@@ -191,6 +155,63 @@ func observeLegacy(endpoint, room string, aead cipher.AEAD, timeout time.Duratio
 	}
 }
 
+type legacyConnection struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	socket   *socket.Socket
+	incoming <-chan legacyEvent
+	failures <-chan string
+	joined   atomic.Bool
+	sequence atomic.Uint64
+}
+
+func openLegacyConnection(endpoint, room string, timeout time.Duration, roster bool) *legacyConnection {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	connection := &legacyConnection{ctx: ctx, cancel: cancel}
+	failures := make(chan string, 1)
+	report := func(code string) {
+		select {
+		case failures <- code:
+		default:
+		}
+	}
+	incoming := make(chan legacyEvent, 8)
+	onEvent := func(name string, args []any) {
+		if connection.joined.Load() {
+			select {
+			case incoming <- legacyEvent{name, args, connection.sequence.Add(1)}:
+			case <-ctx.Done():
+			}
+		}
+	}
+	opts := socket.DefaultOptions()
+	opts.SetAutoConnect(false)
+	opts.SetReconnection(false)
+	opts.SetUpgrade(false)
+	opts.SetTimeout(timeout + time.Second)
+	opts.SetTransports(types.NewSet[engine.TransportCtor](&legacyWebSocketBuilder{ctx, report}))
+	opts.SetParser(legacyOrderedParser{Parser: socketparser.NewParser(), event: onEvent, roster: roster})
+	s := socket.NewManager(endpoint, opts).Socket("/", opts)
+	_ = s.On("init-room", func(...any) {
+		if connection.joined.CompareAndSwap(false, true) && s.Emit("join-room", room) != nil {
+			report("DISCONNECTED")
+		}
+	})
+	_ = s.On("connect_error", func(...any) { report("DISCONNECTED") })
+	_ = s.On("disconnect", func(...any) { report("DISCONNECTED") })
+	connection.socket = s
+	connection.failures = failures
+	connection.incoming = incoming
+	s.Connect()
+	return connection
+
+}
+
+func (c *legacyConnection) close() {
+	c.cancel()
+	c.socket.Disconnect()
+}
+
 func readLegacyInvite(path string) (string, cipher.AEAD, error) {
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
@@ -231,8 +252,10 @@ func readLegacyInvite(path string) (string, cipher.AEAD, error) {
 }
 
 type legacySceneFrame struct {
-	Type    string
-	Payload struct{ Elements []Element }
+	Type    string `json:"type"`
+	Payload struct {
+		Elements []Element `json:"elements"`
+	} `json:"payload"`
 }
 
 func openLegacyScene(aead cipher.AEAD, args []any) (legacySceneFrame, int, error) {

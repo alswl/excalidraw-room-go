@@ -80,6 +80,7 @@ excalidraw-cli scene list --legacy --server URL --invite-file PATH [--timeout DU
 excalidraw-cli scene get --server URL --invite-file PATH --id ID [--include-deleted]
 excalidraw-cli scene query --server URL --invite-file PATH --region X1,Y1,X2,Y2 [--include-deleted]
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--dry-run | --confirm room [--history PATH]]
+excalidraw-cli scene apply --legacy --server URL --invite-file PATH --input PATH [--dry-run | --confirm peer --attempt-dir DIR] [--timeout DURATION]
 excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID --confirm room
 excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID [--replace] [--dry-run | --confirm TOKEN]
 excalidraw-cli scene export --server URL --invite-file PATH --output PATH [--format excalidraw|png|svg]
@@ -117,7 +118,7 @@ func run(args []string) (response, error) {
 	if command == "room join" || command == "scene list" || command == "scene apply" || command == "asset get" {
 		options.BoolVar(&legacy, "legacy", false, "")
 	}
-	if command == "room join" || command == "scene list" {
+	if command == "room join" || command == "scene list" || command == "scene apply" {
 		options.DurationVar(&timeout, "timeout", 0, "")
 	}
 	switch command {
@@ -226,13 +227,23 @@ func run(args []string) (response, error) {
 		dryRun := options.Bool("dry-run", false, "")
 		confirm := options.String("confirm", "", "")
 		history := options.String("history", "", "")
+		attemptDir := options.String("attempt-dir", "", "")
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 {
 			return invalid()
 		}
 		if legacy {
-			return response{"profile": "legacy"}, &agentroom.Failure{Code: "UNSUPPORTED_PROFILE"}
+			if *confirm != "" && *confirm != "peer" {
+				return response{"profile": "legacy"}, &agentroom.Failure{Code: "UNSUPPORTED_PROFILE"}
+			}
+			if *input == "" || *history != "" ||
+				(*dryRun && (*confirm != "" || *attemptDir != "")) ||
+				(!*dryRun && (*confirm != "peer" || *attemptDir == "")) {
+				return invalid()
+			}
+			return applyLegacy(*endpoint, *invitePath, *input, *attemptDir, timeout, *dryRun)
 		}
-		if *input == "" || (!*dryRun && *confirm != "room") || (*dryRun && *confirm != "") {
+		if *input == "" || timeout != 0 || *attemptDir != "" ||
+			(!*dryRun && *confirm != "room") || (*dryRun && *confirm != "") {
 			return invalid()
 		}
 		return apply(*endpoint, *invitePath, *input, *history, *dryRun)

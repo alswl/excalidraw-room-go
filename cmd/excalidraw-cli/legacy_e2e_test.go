@@ -24,10 +24,12 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alswl/excalidraw-room-go/internal/agentroom"
 	"github.com/alswl/excalidraw-room-go/pkg/config"
 	"github.com/alswl/excalidraw-room-go/pkg/server"
 	"github.com/zishang520/engine.io-client-go/transports"
@@ -111,6 +113,9 @@ func TestLegacyRoomCLI(t *testing.T) {
 		Missing     []string `json:"missing_file_ids"`
 		MissingRefs []string `json:"images_without_file_id"`
 		ID          string   `json:"id"`
+		Request     string   `json:"request_id"`
+		Peer        string   `json:"roster_peer"`
+		Attempted   bool     `json:"attempted"`
 		MIME        string   `json:"mime_type"`
 		Digest      string   `json:"sha256"`
 		Bytes       int      `json:"bytes"`
@@ -158,6 +163,251 @@ func TestLegacyRoomCLI(t *testing.T) {
 	observe := func(path, wait string, updates ...string) []string {
 		return append([]string{"scene", "list", "--legacy", "--server", relay.URL, "--invite-file", path, "--timeout", wait}, updates...)
 	}
+
+	t.Run("legacy_apply_observes_peer_edit", func(t *testing.T) {
+		var scene []agentroom.Element
+		if err := json.Unmarshal([]byte(`[
+			{"id":"left","type":"rectangle","index":"a0","x":10,"y":20,"width":40,"height":40,"angle":0,
+			 "version":1,"versionNonce":10,"future":{"preserve":["while moving",42]},"boundElements":[{"id":"edge","type":"arrow"}]},
+			{"id":"right","type":"rectangle","index":"a1","x":210,"y":20,"width":40,"height":40,"angle":0,
+			 "version":1,"versionNonce":11,"boundElements":[{"id":"edge","type":"arrow"}]},
+			{"id":"edge","type":"arrow","index":"a2","x":54,"y":40,"width":152,"height":0,"angle":0,
+			 "points":[[0,0],[152,0]],"version":1,"versionNonce":12,
+			 "startBinding":{"elementId":"left","gap":4},"endBinding":{"elementId":"right","gap":4},
+			 "boundElements":[{"id":"caption","type":"text"}]},
+			{"id":"caption","type":"text","index":"a3","x":100,"y":30,"width":60,"height":20,"fontSize":20,
+			 "text":"original label","containerId":"edge","version":1,"versionNonce":13},
+			{"id":"unrelated","type":"ellipse","index":"a4","x":10,"y":110,"width":50,"height":25,
+			 "version":2,"versionNonce":14,"future":{"large":9007199254740993}},
+			{"id":"dead","type":"rectangle","index":"a5","isDeleted":true,"version":3,"versionNonce":15}]`), &scene); err != nil {
+			t.Fatal(err)
+		}
+		var sceneMu sync.Mutex
+		snapshot := func() string {
+			sceneMu.Lock()
+			defer sceneMu.Unlock()
+			data, _ := json.Marshal(scene)
+			return string(data)
+		}
+		establish := func() { send("SCENE_INIT", snapshot()) }
+		scenario.Store(&establish)
+		var incoming atomic.Int32
+		var mode atomic.Value
+		mode.Store("apply")
+		_ = peer.On("client-broadcast", func(args ...any) {
+			incoming.Add(1)
+			if len(args) != 2 {
+				t.Error("wire edit did not contain two binary attachments")
+				return
+			}
+			sealed, wireOK := args[0].(*types.BytesBuffer)
+			iv, ivOK := args[1].(*types.BytesBuffer)
+			if !wireOK || !ivOK || iv.Len() != aead.NonceSize() {
+				t.Error("wire edit did not use the expected AES-GCM envelope")
+				return
+			}
+			plain, err := aead.Open(nil, iv.Bytes(), sealed.Bytes(), nil)
+			if err != nil {
+				t.Error("simulated browser could not authenticate the edit")
+				return
+			}
+			var message map[string]json.RawMessage
+			if json.Unmarshal(plain, &message) != nil || string(message["type"]) != `"SCENE_UPDATE"` {
+				t.Error("wire edit did not use scene-update framing")
+				return
+			}
+			var payload struct {
+				Elements []agentroom.Element `json:"elements"`
+			}
+			if json.Unmarshal(message["payload"], &payload) != nil || len(payload.Elements) == 0 {
+				t.Error("wire edit contained no patch")
+				return
+			}
+			switch mode.Load().(string) {
+			case "ignore":
+				return
+			case "echo":
+				_ = peer.Emit("server-broadcast", room, types.NewBytesBuffer(sealed.Bytes()), types.NewBytesBuffer(iv.Bytes()))
+				return
+			case "old":
+				send("SCENE_UPDATE", snapshot())
+				return
+			case "compete":
+				for _, element := range payload.Elements {
+					element["version"] = json.RawMessage("100")
+					element["x"] = json.RawMessage("11")
+				}
+				data, _ := json.Marshal(payload.Elements)
+				send("SCENE_UPDATE", string(data))
+				return
+			}
+
+			sceneMu.Lock()
+			for _, element := range payload.Elements {
+				id := elementString(element, "id")
+				if id == "unrelated" || id == "dead" || id == "right" {
+					t.Error("wire patch contained an unchanged object")
+				}
+				i := slices.IndexFunc(scene, func(e agentroom.Element) bool { return elementString(e, "id") == id })
+				if i < 0 {
+					scene = append(scene, element)
+				} else {
+					scene[i] = element
+				}
+			}
+			sceneMu.Unlock()
+			send("SCENE_UPDATE", snapshot())
+		})
+
+		attempts := filepath.Join(dir, "legacy-attempts")
+		if err := os.Mkdir(attempts, 0700); err != nil {
+			t.Fatal(err)
+		}
+		batch := func(id string, expect map[string]string, ops string) string {
+			t.Helper()
+			path := filepath.Join(dir, id+".json")
+			tokens, _ := json.Marshal(expect)
+			text := `{"protocol":1,"id":"` + id + `","expect":` + string(tokens) + `,"ops":` + ops + `}`
+			if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}
+		apply := func(input string, exit int, code string, preview bool) legacyResult {
+			t.Helper()
+			args := []string{"scene", "apply", "--legacy", "--server", relay.URL, "--invite-file", invite,
+				"--input", input, "--timeout", "650ms"}
+			if preview {
+				args = append(args, "--dry-run")
+			} else {
+				args = append(args, "--confirm", "peer", "--attempt-dir", attempts)
+			}
+			result, got := run(args...)
+			if got != exit || result.Code != code {
+				t.Fatalf("legacy apply exit=%d code=%s, want %d %s", got, result.Code, exit, code)
+			}
+			return result
+		}
+
+		before := check(0, "OK", observe(invite, "2s")...)
+		patch := batch("legacy-node", before.Tokens, `[
+			{"op":"move","id":"left","x":40,"y":20},
+			{"op":"rectangle","id":"node","x":100,"y":120,"width":80,"height":40}]`)
+		preview := apply(patch, 0, "PREVIEW", true)
+		files, err := os.ReadDir(attempts)
+		if err != nil || len(files) != 0 || incoming.Load() != 0 {
+			t.Fatal("legacy preview reserved or sent an edit")
+		}
+		observed := apply(patch, 0, "OBSERVED", false)
+		newID := preview.Change.IDs["node"]
+		if incoming.Load() != 1 || !observed.Attempted || observed.Request != "legacy-node" || observed.Peer == "" ||
+			observed.Scope != "peer_observation" || observed.Receipt.ID != "" || observed.Revision != 0 ||
+			newID == "" || !reflect.DeepEqual(observed.Change, preview.Change) {
+			t.Fatal("observed edit did not match the preview or exceeded the peer-observation scope")
+		}
+		after := check(0, "OK", observe(invite, "2s")...)
+		original, got := byID(t, before.Document), byID(t, after.Document)
+		if !bytes.Equal(got[newID]["x"], []byte("100")) || !bytes.Equal(got["left"]["x"], []byte("40")) ||
+			!bytes.Equal(original["left"]["future"], got["left"]["future"]) ||
+			!referenceExists(got["left"], "edge", "arrow") || !referenceExists(got["edge"], "caption", "text") ||
+			bindingTarget(got["edge"], "startBinding") != "left" || bindingTarget(got["edge"], "endBinding") != "right" ||
+			bytes.Equal(original["edge"]["points"], got["edge"]["points"]) ||
+			bytes.Equal(original["caption"]["x"], got["caption"]["x"]) ||
+			!reflect.DeepEqual(original["unrelated"], got["unrelated"]) || !reflect.DeepEqual(original["dead"], got["dead"]) ||
+			!reflect.DeepEqual(original["right"], got["right"]) {
+			t.Fatal("peer canvas lost an original object, unknown field, label or directed binding")
+		}
+
+		stale := batch("legacy-stale", before.Tokens, `[{"op":"move","id":"left","x":45,"y":20}]`)
+		deleted := batch("legacy-deleted", after.Tokens, `[{"op":"move","id":"dead","x":45,"y":20}]`)
+		apply(stale, 5, "CONFLICT", false)
+		missingDependency := make(map[string]string)
+		for id, token := range after.Tokens {
+			if id != "right" {
+				missingDependency[id] = token
+			}
+		}
+		apply(batch("legacy-missing-endpoint", missingDependency, `[{"op":"move","id":"left","x":45,"y":20}]`),
+			5, "CONFLICT", false)
+		apply(deleted, 5, "TOMBSTONED", false)
+		unsupported := batch("legacy-delete", after.Tokens, `[{"op":"delete","id":"left"}]`)
+		apply(unsupported, 3, "UNSUPPORTED_PROFILE", false)
+		updateOnly := func() { send("SCENE_UPDATE", snapshot()) }
+		scenario.Store(&updateOnly)
+		apply(batch("legacy-unsynced", after.Tokens, `[{"op":"move","id":"left","x":45,"y":20}]`), 3, "UNSYNCED", false)
+		incomplete := func() {
+			send("SCENE_INIT", `[{"id":"missing-image","type":"image","index":"a0","fileId":"no-file","version":1,"versionNonce":9}]`)
+		}
+		scenario.Store(&incomplete)
+		apply(batch("legacy-no-resource", nil, `[{"op":"rectangle","id":"safe","x":0,"y":0,"width":30,"height":30}]`),
+			3, "RESOURCE_UNAVAILABLE", false)
+		unknown := func() {
+			send("SCENE_INIT", `[{"id":"future","type":"future-element","index":"a0","version":1,"versionNonce":9}]`)
+		}
+		scenario.Store(&unknown)
+		apply(batch("legacy-unknown", nil, `[{"op":"rectangle","id":"safe","x":0,"y":0,"width":30,"height":30}]`),
+			3, "UNSUPPORTED_PROFILE", false)
+		badReferences := func() {
+			send("SCENE_INIT", `[{"id":"bad","type":"rectangle","index":"a0","version":1,"versionNonce":9,"boundElements":{}}]`)
+		}
+		scenario.Store(&badReferences)
+		apply(batch("legacy-malformed-closure", nil, `[{"op":"rectangle","id":"safe","x":0,"y":0,"width":30,"height":30}]`),
+			2, "INVALID_INPUT", false)
+		alone := writeInvite("legacy-apply-alone.invite", "#room=11111111222222223333,"+encodedKey, 0600)
+		noPeer := batch("legacy-no-peer", nil, `[{"op":"rectangle","id":"safe","x":0,"y":0,"width":30,"height":30}]`)
+		check(3, "UNSYNCED", "scene", "apply", "--legacy", "--server", relay.URL, "--invite-file", alone,
+			"--input", noPeer, "--confirm", "peer", "--attempt-dir", attempts, "--timeout", "650ms")
+		if incoming.Load() != 1 {
+			t.Fatal("a rejected edit sent a frame")
+		}
+		scenario.Store(&establish)
+
+		for _, outcome := range []string{"ignore", "echo", "old", "compete"} {
+			mode.Store(outcome)
+			id := "legacy-" + outcome
+			input := batch(id, after.Tokens, `[{"op":"move","id":"left","x":50,"y":20}]`)
+			previous := incoming.Load()
+			exit, code := 6, "UNCONFIRMED"
+			if outcome == "compete" {
+				exit, code = 5, "CONFLICT"
+			}
+			result := apply(input, exit, code, false)
+			if result.Request != id || !result.Attempted || incoming.Load() != previous+1 || result.Receipt.ID != "" {
+				t.Fatal("legacy timeout or conflict did not preserve request identification and send exactly once")
+			}
+			retry := apply(input, 6, "UNCONFIRMED", false)
+			if retry.Attempted || incoming.Load() != previous+1 {
+				t.Fatal("a blind retry sent another frame")
+			}
+		}
+
+		witnessOptions := socket.DefaultOptions()
+		witnessOptions.SetAutoConnect(false)
+		witnessOptions.SetReconnection(false)
+		witnessOptions.SetTransports(types.NewSet(transports.WebSocket))
+		witness := socket.NewManager(relay.URL, witnessOptions).Socket("/", witnessOptions)
+		witnessReady := make(chan struct{}, 1)
+		_ = witness.On("init-room", func(...any) { _ = witness.Emit("join-room", room) })
+		_ = witness.On("room-user-change", func(...any) {
+			select {
+			case witnessReady <- struct{}{}:
+			default:
+			}
+		})
+		witness.Connect()
+		defer witness.Disconnect()
+		select {
+		case <-witnessReady:
+		case <-ctx.Done():
+			t.Fatal("witness did not join")
+		}
+		sent := incoming.Load()
+		apply(batch("legacy-multiple-peers", after.Tokens, `[{"op":"move","id":"left","x":50,"y":20}]`),
+			3, "UNSUPPORTED_PROFILE", false)
+		if incoming.Load() != sent {
+			t.Fatal("legacy apply sent an edit without a single observed peer")
+		}
+	})
 
 	t.Run("http_storage_asset_readback", func(t *testing.T) {
 		var escaped atomic.Int32
