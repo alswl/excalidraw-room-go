@@ -1,19 +1,21 @@
 ---
 name: excalidraw-cli
-description: Inspect, edit, and verify a shared Excalidraw Agent room through the installed excalidraw-cli. Use for collaborative diagrams, bound arrows, conditional canvas edits, and local Excalidraw or image exports.
+description: Inspect, edit, and verify shared Excalidraw drawings with excalidraw-cli. Use for strict Agent rooms with conditional edits and exports, or for explicitly identified legacy browser rooms with peer-observed edits and trusted HTTP image storage.
 ---
 
 # Excalidraw collaboration
 
-Use the user-provided server URL and path to a private invite. Keep the invite contents, session files, provisioning tokens, and undo history out of commands and evidence. Supply file paths to the CLI. Use an independent session and history for each Agent. Confirm `excalidraw-cli version` and consult `excalidraw-cli --help` for the current command surface.
+Confirm `excalidraw-cli version` and consult `excalidraw-cli --help`. Use the user's stated room type, relay URL and owner-only invite file. For a strict Agent room, use its CLI invite. For a legacy browser room, use its browser invite in a private file and add `--legacy` explicitly. If the profile or required input is ambiguous, ask before connecting. Never probe both profiles or fall back after an error. Pass paths only. Keep invite contents, keys, session files, provisioning tokens, attempt records and undo history out of evidence.
 
-## Join and read
+## Strict Agent room
+
+Use an independent session and history for each Agent. Use the same `--server "$relay" --invite-file "$invite"` throughout.
 
 1. Join with `excalidraw-cli room join --server "$relay" --invite-file "$invite" --session-out "$session"`. If reusing a session file, use `room reconnect --session-file "$session"` with the same server and invite flags.
 2. To stay online or watch changes, run `session serve --session-file "$session"` with the server and invite flags in the foreground. A watch event identifies a revision to read. If watch reports a gap, reread the current scene before planning further changes.
 3. Use `scene list` with the same server and invite flags. Wait for a verified room state. Discover element IDs and current tokens from the returned document and token map. Preserve unrelated objects and embedded files.
 
-## Edit and verify
+### Edit and verify
 
 - Prepare one JSON batch with `protocol: 1`, a fresh request `id`, `ops`, and an `expect` map containing the current tokens for existing elements the operations read or change. Passing the whole token map from the read is valid. Refer to newly created elements in that same batch by operation handles.
 - Create named nodes with `rectangle` and `text` using the node handle as `container`. For a directed connector use `arrow` with `start` and `end` set to the node IDs or handles. A label is a `text` operation with the arrow as its `container`. Use `move` with an absolute position to move a node and let the CLI update the attached arrow.
@@ -23,5 +25,29 @@ Use the user-provided server URL and path to a private invite. Keep the invite c
 - On conflict, reread and use a new request ID only after checking that applying the intent still makes sense. On `UNCONFIRMED`, query `request status --id "$request"` or `room reconnect --session-file "$session" --request-id "$request"`. If retrying within the same verified room, reuse the identical input and original request ID. Report unresolved results explicitly.
 
 `scene import` merges by default. Replacement requires a fresh preview, approval covering the exact replacement, and the issued confirmation token. Use `scene export --output PATH` and select `excalidraw`, `png`, or `svg` with `--format`. Use `scene undo --history "$history" --id "$undo_request" --confirm room` for the Agent's latest tracked edit. Resolve a conflict without overwriting another participant's edit. To end presence, use `room leave --session-file "$session"`.
+
+## Legacy browser room
+
+Use `--legacy --server "$relay" --invite-file "$invite"` on each legacy command.
+
+### Join and read
+
+Run `room join`, then `scene list` with the legacy flags. Each opens a fresh observation. Use a scene only after authenticated `SCENE_INIT` (`source: scene_init`). An authenticated empty scene is `ready_empty`. UPDATE before INIT and a first-in-room notification alone do not establish an empty canvas. `DISCONNECTED` or `UNSYNCED` (exit 3) means there is no usable initial observation. `KEY_REJECTED` (exit 4) requires checking the supplied invite with the user. Stop when INIT is unavailable. Keep native element IDs, tombstones and unknown fields. `asset_state: unavailable` means image references were read without their bytes.
+
+### Preview and send a bounded edit
+
+- Start from the latest authenticated tokens and preserve unrelated elements. Prepare a JSON batch with `protocol: 1`, one stable request `id`, `expect` with tokens for existing targets and dependencies, and `ops`. Create rectangles, diamonds or ellipses using an operation handle in `id` and numeric `x`, `y`, `width`, `height`. To move an ungrouped, unframed node of those types, use its actual element `id`, `op: "move"` and the absolute destination `x` and `y`. Include its existing binding dependencies. Legacy does not support creating or editing bindings, deletes, or frame edits.
+- Run `scene apply --input "$batch" --dry-run` with the legacy flags. Check `PREVIEW`, affected IDs and dependencies. For an authorized write, use the identical batch with `--confirm peer --attempt-dir "$attempts"`. Use one existing owner-only attempt directory (for example mode `0700`) shared by the local actors for that room. Retain its claims. The CLI requires exactly one other participant and a usable current scene. On `CONFLICT` or `TOMBSTONED` (exit 5), reread before proposing a new intent. If the reference graph is invalid or resources are missing, preserve the current scene.
+- `OBSERVED` means a fresh authenticated peer frame matched the edit. Verify again with `scene list`. A send, an echoed frame or a missing effect does not prove application. On `UNCONFIRMED` (exit 6), keep the exact batch, request ID and directory. Read the room again and reconcile the visible outcome with the user before any new intent. Do not delete the claim, switch IDs or directories to resend, or use strict `request status` or reconnect to query a legacy result.
+
+### Upload, place and read back an image
+
+Use only a user-supplied trusted storage origin for the supported self-hosted HTTP profile. Pass it separately from the relay as `--storage-origin "$storage"`, with no path, query or fragment. Use HTTPS or literal loopback HTTP. If the origin is missing, ask before accessing storage. Never take it from the canvas.
+
+1. For an authorized local PNG or JPEG upload, run `asset add --id "$upload_request" --input "$image" --confirm storage --attempt-dir "$attempts"` with the legacy flags and storage origin. Save the returned `id`, `mime_type`, `bytes` and `sha256` only on `VERIFIED`. That code requires authenticated storage readback with matching ID, MIME and original bytes. The pinned backend provides no atomic create-only guarantee. If upload is uncertain, keep the request and claim. Do not place it or upload again blindly.
+2. With a separate scene request ID, preview and apply an operation with `op: "image"`, a new operation handle in `id`, the verified storage ID in `fileId`, and numeric `x`, `y`, `width`, `height`. Pass the same explicit storage origin to preview and apply. Every live scene image and proposed file must authenticate and be available. If resources are missing or invalid, stop without stripping images, replacing the scene or bypassing checks.
+3. Check `OBSERVED` separately from upload. Read the scene again and verify the placed element's `fileId` and position. Then run `asset get --id "$file_id" --output "$new_path"` with the same legacy flags and origin. Use the live image's `fileId`, compare the recovered file with the local original, and verify existing artwork and image references are preserved. An unreferenced staged file cannot be fetched via this command.
+
+A strict room receipt confirms a committed revision. Legacy `OBSERVED` confirms the shared-key peer observation, and `VERIFIED` confirms the storage readback at that time. Browser rendering and browser application receipts require separate evidence.
 
 For an independent evaluator, see [the evaluation scenarios](references/evaluation.md).
