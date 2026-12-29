@@ -59,14 +59,15 @@ type Conflict struct {
 func (Conflict) Error() string { return "CONFLICT" }
 
 type Change struct {
-	IDs          map[string]string            `json:"ids"`
-	Copies       map[string]map[string]string `json:"copies,omitempty"`
-	GroupIDs     map[string]string            `json:"group_ids,omitempty"`
-	FileIDs      map[string]string            `json:"file_ids,omitempty"`
-	Affected     []string                     `json:"affected"`
-	Dependencies map[string]string            `json:"dependencies,omitempty"`
-	ReplaceToken string                       `json:"replace_token,omitempty"`
-	BaseRevision uint64                       `json:"base_revision,omitempty"`
+	IDs              map[string]string            `json:"ids"`
+	Copies           map[string]map[string]string `json:"copies,omitempty"`
+	GroupIDs         map[string]string            `json:"group_ids,omitempty"`
+	FileIDs          map[string]string            `json:"file_ids,omitempty"`
+	Affected         []string                     `json:"affected"`
+	Dependencies     map[string]string            `json:"dependencies,omitempty"`
+	ReplaceToken     string                       `json:"replace_token,omitempty"`
+	BaseRevision     uint64                       `json:"base_revision,omitempty"`
+	translatedFrames map[string]bool
 }
 
 func put(e map[string]json.RawMessage, key string, value any) {

@@ -86,6 +86,9 @@ func (e *edit) transformGroup(op Operation, members []Element, selected map[stri
 		if !position(op.X, op.Y) {
 			return &Failure{"INVALID_INPUT"}
 		}
+		if slices.ContainsFunc(members, frameElement) {
+			return e.translateFrames(members, *op.X, *op.Y)
+		}
 		t.x, t.y = *op.X, *op.Y
 	case "group-resize":
 		if op.Scale == nil || *op.Scale <= 0 || *op.Scale > 100 {

@@ -13,14 +13,16 @@ type undoElement struct {
 }
 
 type UndoRecord struct {
-	Request     string
-	Digest      string
-	Revision    uint64
-	Proposal    string
-	Elements    []undoElement
-	BeforeOrder []string
-	AfterOrder  []string
-	Undone      string
+	Request               string
+	Digest                string
+	Revision              uint64
+	Proposal              string
+	Elements              []undoElement
+	BeforeOrder           []string
+	AfterOrder            []string
+	Undone                string
+	FrameMembers          map[string][]string `json:",omitempty"`
+	FrameMoveDependencies map[string]string   `json:",omitempty"`
 }
 
 // PendingUndo keeps the exact sealed submission until its receipt is known.
@@ -50,6 +52,19 @@ func newUndoRecord(invite Invite, batch Batch, revision uint64, change Change, b
 	record := UndoRecord{Request: batch.ID, Digest: intent, Revision: revision}
 	for _, id := range change.Affected {
 		record.Elements = append(record.Elements, undoElement{id, previous[id], tokens[id]})
+	}
+	if len(change.translatedFrames) != 0 {
+		record.FrameMembers = make(map[string][]string, len(change.translatedFrames))
+		for frame := range change.translatedFrames {
+			record.FrameMembers[frame] = nil
+		}
+		record.FrameMembers = translatedFrameMembers(after, record.FrameMembers)
+		record.FrameMoveDependencies = make(map[string]string)
+		for id := range change.Dependencies {
+			if !slices.Contains(change.Affected, id) {
+				record.FrameMoveDependencies[id] = tokens[id]
+			}
+		}
 	}
 	record.BeforeOrder, record.AfterOrder = undoOrder(before, after)
 	return record, nil
@@ -123,7 +138,17 @@ func (d Document) undo(request string, record UndoRecord) (Change, error) {
 	if len(record.AfterOrder) != 0 && !slices.Equal(elementIDs(elements), record.AfterOrder) {
 		return Change{}, &Failure{"CONFLICT"}
 	}
+	for frame, members := range translatedFrameMembers(elements, record.FrameMembers) {
+		if !slices.Equal(members, record.FrameMembers[frame]) {
+			return Change{}, &Failure{"CONFLICT"}
+		}
+	}
 	tokens := Tokens(elements)
+	for id, expected := range record.FrameMoveDependencies {
+		if tokens[id] != expected {
+			return Change{}, Conflict{id, expected, tokens[id]}
+		}
+	}
 	updates := make(map[string]Element, len(record.Elements))
 	affected := make([]string, 0, len(record.Elements))
 	for _, inverse := range record.Elements {
@@ -163,6 +188,26 @@ func (d Document) undo(request string, record UndoRecord) (Change, error) {
 	}
 	put(d, "elements", elements)
 	return Change{Affected: affected}, nil
+}
+
+func translatedFrameMembers(elements []Element, frames map[string][]string) map[string][]string {
+	if len(frames) == 0 {
+		return nil
+	}
+	members := make(map[string][]string, len(frames))
+	for frame := range frames {
+		members[frame] = nil
+	}
+	for _, element := range elements {
+		frame := field[string](element, "frameId")
+		if _, tracked := members[frame]; tracked && liveElement(element) {
+			members[frame] = append(members[frame], field[string](element, "id"))
+		}
+	}
+	for _, children := range members {
+		slices.Sort(children)
+	}
+	return members
 }
 
 func checkUndoFrameClosure(current, updates map[string]Element) error {

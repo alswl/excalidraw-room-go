@@ -123,6 +123,12 @@ func bounds[P ~[2]float64](points []P) (minX, minY, maxX, maxY float64) {
 }
 
 func (e *edit) transform(element Element, op Operation) error {
+	if op.Op == "move" && frameElement(element) {
+		if !position(op.X, op.Y) {
+			return &Failure{"INVALID_INPUT"}
+		}
+		return e.translateFrames([]Element{element}, *op.X-field[float64](element, "x"), *op.Y-field[float64](element, "y"))
+	}
 	kind := field[string](element, "type")
 	switch kind {
 	case "rectangle", "diamond", "ellipse", "image", "frame", "freedraw":
