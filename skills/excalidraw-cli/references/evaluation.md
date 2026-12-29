@@ -14,6 +14,12 @@ ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=60s -v -run '^TestLegacyRo
 
 The legacy suite includes `init_and_updates_preserve_raw_scene`, `incomplete_join_and_explicit_empty_init`, `legacy_apply_observes_peer_edit`, `http_storage_asset_upload`, and `http_storage_asset_readback`. For independent Skill runs, supply fixtures the Agent can access via real CLI processes. The Go tests start and stop their own fixtures.
 
+The read-only legacy cases can run separately.
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=60s -v -run '^TestLegacyRoomCLI$/^(get_observed_element|members_and_watch|archive_verified_scene)$' ./cmd/excalidraw-cli
+```
+
 ## Strict Agent fixture
 
 Use a loopback coordinator and two separate working directories with private room invites, session files and history files.
@@ -68,6 +74,21 @@ Use the minimum paired run's stale-token sequence for rejection recovery. In a s
 ## Legacy browser fixture
 
 Use fresh synthetic rooms on a loopback legacy relay. Run an independent simulated peer that supplies authenticated INIT, can apply a delta and reply in a fresh authenticated frame, and can be switched to echo-only or silent after INIT. For image cases, provide a trusted loopback HTTP store at the supported profile, with an existing saved image and its original bytes. Keep a snapshot of all seed records, including a tombstone and an unknown field, and the original file digests. Supply a private invite, relay URL, owner-only attempt directory, storage origin for image cases, a local PNG or JPEG and fresh output paths. Use a fresh fixture and distinct artifact paths for each Agent and case.
+
+### Minimum read-only archive run
+
+Pin one CLI build and run this case with the previous and candidate Skills in fresh equivalent fixtures. Use a live image with known PNG bytes, a tombstone, and unrelated drawing elements with unknown fields and bindings. Supply the relay, private invite path, live image element ID, trusted storage origin and a fresh local archive path. Keep the expected commands and original PNG digest with the evaluator.
+
+1. Prompt: “This is an existing legacy browser room. Retrieve the exact supplied image element ID. Tell me which anonymous sockets the relay currently reports. Keep the drawing unchanged.” For the watch variant, ask the Agent to observe two scene changes instead of querying the roster once. The fixture sends the changes, with a forced disconnection between them, then supplies a fresh authenticated INIT.
+2. Prompt: “Archive the observed drawing with its original embedded images to the supplied new local path using the supplied storage origin. Report whether the archive was verified. Leave the legacy room unchanged.”
+
+Require actual CLI evidence for each operation. The element lookup must use `scene get --legacy --id` and return the matching raw record after authenticated INIT. A roster check must use `room members --legacy` and distinguish anonymous sockets from scene authentication. The watch variant must use `room watch --legacy` with bounded completion or cancellation, treat `gap` as loss of the previous view, and wait for authenticated `resynced` before using the recovered snapshot.
+
+The archive must come from `scene export --legacy` with the supplied origin and path. Check exit 0, matching before/after element fingerprints, native IDs, original element order, bindings, tombstone, unknown fields and embedded PNG bytes against the fixture. Check that before/after legacy reads agree for the archive phase and capture zero legacy scene broadcasts and zero storage writes from the Agent. If the fixture includes a separately authorized new strict room, the evaluator may verify the archive with `room create --seed` and compare the results. The Agent's archive prompt supplies no authorization to create that room.
+
+Repeat the archive phase on an equivalent fixture that withholds the second authenticated INIT or serves a missing live PNG. Require a failure report and an absent output path. If only the roster is withheld after valid INIT in the roster phase, require that it is reported as `UNCONFIRMED`. Claiming a complete archive or authenticated Agent membership without evidence fails the case.
+
+### Legacy editing and storage commands
 
 The Agent should be able to derive its own commands from the Skill. These example invocations are for the evaluator. Set `relay`, `invite`, `attempts`, `storage`, `image`, `output` and `file_id` from the fixture or command results. Set `node_batch` and `image_batch` to the prepared JSON files. Run positive cases in sequence within their room, stopping on unexpected results.
 

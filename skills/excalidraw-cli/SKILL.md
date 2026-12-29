@@ -1,6 +1,6 @@
 ---
 name: excalidraw-cli
-description: Inspect, edit, and verify shared Excalidraw drawings with excalidraw-cli. Use for strict Agent rooms with conditional edits and exports, or for explicitly identified legacy browser rooms with peer-observed edits and trusted HTTP image storage.
+description: Inspect, edit, and verify shared Excalidraw drawings with excalidraw-cli. Use for strict Agent rooms with conditional edits and exports, or for explicitly identified legacy browser rooms with authenticated reads, watch, peer-observed edits, and image archives.
 ---
 
 # Excalidraw collaboration
@@ -35,11 +35,26 @@ Check for `confirmation: browser` and `browser_confirmation.state: confirmed` fo
 
 ## Legacy browser room
 
-Use `--legacy --server "$relay" --invite-file "$invite"` on each legacy command.
+Use `--legacy --server "$relay" --invite-file "$invite"` on each legacy command. Perform only the reads, observation, archive or edits the user requested. Work against the supplied existing room and relay.
 
 ### Join and read
 
-Run `room join`, then `scene list` with the legacy flags. Each opens a fresh observation. Use a scene only after authenticated `SCENE_INIT` (`source: scene_init`). An authenticated empty scene is `ready_empty`. UPDATE before INIT and a first-in-room notification alone do not establish an empty canvas. `DISCONNECTED` or `UNSYNCED` (exit 3) means there is no usable initial observation. `KEY_REJECTED` (exit 4) requires checking the supplied invite with the user. Stop when INIT is unavailable. Keep native element IDs, tombstones and unknown fields. `asset_state: unavailable` means image references were read without their bytes.
+Use `room join` to join and inspect an existing room, `scene list` for the full drawing, or `scene get --id "$element_id"` for an exact, case-sensitive native ID. Each opens a fresh observation. Use a scene only after authenticated `SCENE_INIT` (`source: scene_init`). An authenticated empty scene is `ready_empty`. UPDATE before INIT and a first-in-room notification alone do not establish an empty canvas. `DISCONNECTED` or `UNSYNCED` (exit 3) means there is no usable initial observation. `KEY_REJECTED` (exit 4) requires checking the supplied invite with the user. Stop when INIT is unavailable.
+
+Read the original record from `match.element` and its token from `match.token` on `scene get`. Add `--include-deleted` only when the requested read includes tombstones. An absent ID or a hidden tombstone returns `RESOURCE_UNAVAILABLE` after observation. Keep native element IDs, tombstones and unknown fields. `asset_state: unavailable` means image references were read without their bytes.
+
+### Observe anonymous sockets or scene changes
+
+- For a current roster, use `room members`. Report the anonymous socket IDs, source `relay_room_user_change`, and whether `roster.includes_self` is true for the CLI's temporary socket. `scene_authenticated` describes a separate shared-key scene observation and establishes no authenticated Agent identity. A roster without INIT is `UNSYNCED` (exit 3). If INIT is authenticated and the roster is unavailable, report `UNCONFIRMED` (exit 6) for membership.
+- For ongoing observation, use `room watch`. Its JSON lines use `snapshot` for the authenticated initial document, `changes` for the reconciled document, and `roster` for an updated relay view. A `gap` invalidates the old view. Wait for `resynced` with fresh authenticated INIT before using the new document. A gap has no durable cursor or replay guarantee. Use `--count N` to stop after N `changes` events or Ctrl-C to stop an open watch.
+
+### Archive the observed room locally
+
+When asked to make a local archive, run `scene export --output "$archive"` with the legacy flags and a new output path. Include `--storage-origin "$storage"` for live images. Use only an explicitly supplied trusted HTTP storage origin, with HTTPS or literal loopback HTTP and no path, query or fragment. The archive contains the original ordered element records and all verified live PNG/JPEG bytes by their original file IDs. Tombstones keep their references.
+
+Require `OK` and matching `element_sha256` and `rechecked_element_sha256` for the full observed element list. The check compares authenticated observations around asset retrieval. The legacy protocol supplies no atomic freeze or recovery of invisible history. A changed fingerprint, missing live bytes, failed authentication, exceeded limit or occupied path fails the export. A failed export creates no partial archive and leaves any existing output intact. Report the failure explicitly.
+
+The local `.excalidraw` can be passed as `--seed` to `room create` for a separate new strict room only when the user also authorizes that creation and supplies its provisioning inputs. Archiving does not authorize room creation, migration or edits to the source room.
 
 ### Preview and send a bounded edit
 
