@@ -86,6 +86,49 @@ func getLegacyAsset(endpoint, inviteFile, storage, id, output string) (response,
 	return result, nil
 }
 
+func exportLegacy(endpoint, inviteFile, output, storage string, timeout time.Duration) (response, error) {
+	result := response{"profile": "legacy", "observation_scope": "peer_observation", "format": "excalidraw"}
+	if _, err := os.Lstat(output); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			result["output_state"] = "occupied"
+			return result, &agentroom.Failure{Code: "CONFLICT"}
+		}
+		return result, err
+	}
+	if timeout == 0 {
+		timeout = 5 * time.Second
+	}
+	archive, err := agentroom.ArchiveLegacy(endpoint, inviteFile, storage, timeout)
+	if archive.Room != "" {
+		result["room"] = archive.Room
+	}
+	if archive.ElementDigest != "" {
+		result["element_sha256"] = archive.ElementDigest
+	}
+	if archive.RecheckedDigest != "" {
+		result["rechecked_element_sha256"] = archive.RecheckedDigest
+		if archive.ElementDigest != archive.RecheckedDigest {
+			result["archive_state"] = "scene_changed"
+		}
+	}
+	if err != nil {
+		return result, err
+	}
+	if err := writeNewArtifact(output, archive.Data); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			result["output_state"] = "occupied"
+			return result, &agentroom.Failure{Code: "CONFLICT"}
+		}
+		return result, err
+	}
+	result["code"] = "OK"
+	result["source"] = "scene_init"
+	result["files"] = archive.Files
+	result["bytes"] = len(archive.Data)
+	result["sha256"] = agentroom.AssetID(archive.Data)
+	return result, nil
+}
+
 func applyLegacy(endpoint, inviteFile, storage, input, attemptDir string, timeout time.Duration, dryRun bool) (response, error) {
 	data, err := readInput(input)
 	if err != nil {

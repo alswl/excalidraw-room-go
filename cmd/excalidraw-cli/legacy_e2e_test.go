@@ -145,6 +145,9 @@ func TestLegacyRoomCLI(t *testing.T) {
 		Roster             *agentroom.LegacyRoster     `json:"roster"`
 		RosterState        string                      `json:"roster_state"`
 		SceneAuthenticated bool                        `json:"scene_authenticated"`
+		ElementDigest      string                      `json:"element_sha256"`
+		RecheckedDigest    string                      `json:"rechecked_element_sha256"`
+		ArchiveState       string                      `json:"archive_state"`
 	}
 	run := func(args ...string) (legacyResult, int) {
 		t.Helper()
@@ -1047,6 +1050,208 @@ func TestLegacyRoomCLI(t *testing.T) {
 			t.Fatal("unobserved fixture edit unexpectedly changed the peer's canvas")
 		}
 
+	})
+
+	t.Run("archive_verified_scene", func(t *testing.T) {
+		var applicationWrites atomic.Int32
+		_ = peer.On("client-broadcast", func(...any) { applicationWrites.Add(1) })
+		defer peer.RemoveAllListeners("client-broadcast")
+		beforeRelayWrites := relayWrites.Load()
+		const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAAAAACcgYFdAAAAEUlEQVR4nGNg4GVgF2HgkwYAAQ4AUk1OUloAAAAASUVORK5CYII="
+		original, err := base64.StdEncoding.DecodeString(pngBase64)
+		if err != nil || len(original) != 74 {
+			t.Fatal("invalid synthetic archive image")
+		}
+		const scene = `[{"id":"native.image","index":"a0","type":"image","version":1,"versionNonce":11,
+			"status":"saved","fileId":"archive-png","x":10,"y":20,"width":60,"height":90},
+			{"id":"native-node","index":"a1","type":"rectangle","version":2,"versionNonce":12,
+			"boundElements":[{"id":"native-label","type":"text","future":true}],"future":{"exact":9007199254740993}},
+			{"id":"native-label","index":"a2","type":"text","version":1,"versionNonce":13,"containerId":"native-node","text":"Original label"},
+			{"id":"native-deleted","index":"a3","type":"image","version":3,"versionNonce":14,"isDeleted":true,
+			"fileId":"historical-missing","future":{"keep":true}},
+			{"id":"native-copy","index":"a4","type":"image","version":1,"versionNonce":15,"fileId":"archive-png"},
+			{"id":"native-jpeg","index":"a5","type":"image","version":1,"versionNonce":16,"fileId":"archive-jpeg"}]`
+		init := func() { send("SCENE_INIT", scene) }
+		scenario.Store(&init)
+		changed := func() { send("SCENE_INIT", strings.Replace(scene, `"x":10`, `"x":12`, 1)) }
+		var jpg bytes.Buffer
+		if err := jpeg.Encode(&jpg, image.NewGray(image.Rect(0, 0, 2, 3)), nil); err != nil {
+			t.Fatal(err)
+		}
+		jpegWire := legacyHTTPFile(t, aead, `{"id":"archive-jpeg","mimeType":"image/jpeg","created":54321}`,
+			"data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(jpg.Bytes()))
+		wire := legacyHTTPFile(t, aead, `{"id":"archive-png","mimeType":"image/png","created":12345,"lastRetrieved":12346,
+			"future":{"exact":9007199254740993},"dataUrl":"https://example.invalid/alias"}`,
+			"data:image/png;base64,"+pngBase64)
+		unreadable := bytes.Clone(wire)
+		unreadable[len(unreadable)-1] ^= 1
+		var mode atomic.Value
+		mode.Store("stable")
+		var gets atomic.Int32
+		storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gets.Add(1)
+			if r.Method != http.MethodGet ||
+				(r.URL.Path != "/api/v2/files/archive-png" && r.URL.Path != "/api/v2/files/archive-jpeg") ||
+				r.Header.Get("Authorization") != "" || r.URL.RawQuery != "" {
+				t.Error("unexpected archive storage request")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if r.URL.Path == "/api/v2/files/archive-jpeg" {
+				_, _ = w.Write(jpegWire)
+				return
+			}
+			switch mode.Load().(string) {
+			case "missing":
+				w.WriteHeader(http.StatusNotFound)
+				return
+			case "unreadable":
+				_, _ = w.Write(unreadable)
+				return
+			case "over-limit":
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			case "changed":
+				scenario.Store(&changed)
+			}
+			_, _ = w.Write(wire)
+		}))
+		defer storage.Close()
+		first := check(0, "OK", observe(invite, "2s")...)
+		second := check(0, "OK", observe(invite, "2s")...)
+		if !reflect.DeepEqual(first.Document, second.Document) || !reflect.DeepEqual(first.Tokens, second.Tokens) {
+			t.Fatal("archive fixture observations differ")
+		}
+		asset := filepath.Join(dir, "archive-png")
+		got := check(0, "OK", "asset", "get", "--legacy", "--server", relay.URL, "--invite-file", invite,
+			"--storage-origin", storage.URL, "--id", "archive-png", "--output", asset)
+		if got.Bytes != len(original) || !bytes.Equal(fileBytes(t, asset), original) {
+			t.Fatal("archive fixture bytes changed")
+		}
+		export := func(exit int, code, credential, origin, output string) legacyResult {
+			t.Helper()
+			args := []string{"scene", "export", "--legacy", "--server", relay.URL, "--invite-file", credential,
+				"--output", output, "--timeout", "2s"}
+			if origin != "" {
+				args = append(args, "--storage-origin", origin)
+			}
+			return check(exit, code, args...)
+		}
+		output := filepath.Join(dir, "legacy-archive.excalidraw")
+		beforeGets := gets.Load()
+		archived := export(0, "OK", invite, storage.URL, output)
+		archiveBytes := fileBytes(t, output)
+		doc, err := agentroom.ReadDocument(archiveBytes)
+		if err != nil || archived.Digest != agentroom.AssetID(archiveBytes) || gets.Load()-beforeGets != 2 ||
+			archived.ElementDigest != agentroom.AssetID(first.Document["elements"]) ||
+			archived.ElementDigest != archived.RecheckedDigest ||
+			!reflect.DeepEqual(first.Document["elements"], doc["elements"]) {
+			t.Fatal("archive did not preserve ordered elements or fetch each live file once")
+		}
+		var files map[string]agentroom.Element
+		if err := json.Unmarshal(doc["files"], &files); err != nil || len(files) != 2 ||
+			string(files["archive-png"]["created"]) != "12345" || string(files["archive-png"]["lastRetrieved"]) != "12346" ||
+			string(files["archive-png"]["future"]) != `{"exact":9007199254740993}` || files["archive-png"]["dataUrl"] != nil {
+			t.Fatal("archive lost authenticated file metadata or accepted a data URL alias")
+		}
+		pngRead, err := doc.Asset("archive-png")
+		if err != nil || !bytes.Equal(pngRead, original) {
+			t.Fatal("archive changed the PNG bytes")
+		}
+		jpegRead, err := doc.Asset("archive-jpeg")
+		if err != nil || !bytes.Equal(jpegRead, jpg.Bytes()) {
+			t.Fatal("archive changed the JPEG bytes")
+		}
+
+		operator := writeInvite("archive-operator", strings.Repeat("V", 43), 0600)
+		strictApp := server.New(config.Config{AgentRoomCreateToken: strings.Repeat("V", 43), StaticDir: t.TempDir()})
+		defer func() { _ = strictApp.Close() }()
+		strict := httptest.NewServer(strictApp.Handler)
+		defer strict.Close()
+		strictInvite := filepath.Join(dir, "archive-strict.invite")
+		check(0, "OK", "room", "create", "--server", strict.URL, "--create-token-file", operator,
+			"--invite-out", strictInvite, "--seed", output)
+		readBack := check(0, "OK", "scene", "list", "--server", strict.URL, "--invite-file", strictInvite)
+		if readBack.Revision != 1 || !reflect.DeepEqual(readBack.Document, doc) {
+			t.Fatal("strict seed did not preserve the complete archive")
+		}
+		strictPNG := filepath.Join(dir, "strict-archive-png")
+		check(0, "OK", "asset", "get", "--server", strict.URL, "--invite-file", strictInvite,
+			"--id", "archive-png", "--output", strictPNG)
+		if !bytes.Equal(fileBytes(t, strictPNG), original) {
+			t.Fatal("strict room did not retain the original PNG")
+		}
+
+		assertAbsent := func(path string) {
+			t.Helper()
+			matches, err := filepath.Glob(filepath.Join(dir, ".agent-export-*"))
+			if err != nil || len(matches) != 0 {
+				t.Fatal("archive left a partial artifact")
+			}
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("failed archive published an output")
+			}
+		}
+		for _, failure := range []struct {
+			mode, code string
+			exit       int
+		}{
+			{"missing", "RESOURCE_UNAVAILABLE", 3},
+			{"unreadable", "KEY_REJECTED", 4},
+			{"over-limit", "LIMIT_EXCEEDED", 7},
+			{"changed", "CONFLICT", 5},
+		} {
+			scenario.Store(&init)
+			mode.Store(failure.mode)
+			path := filepath.Join(dir, "archive-"+failure.mode+".excalidraw")
+			got := export(failure.exit, failure.code, invite, storage.URL, path)
+			if failure.mode == "changed" && (got.ArchiveState != "scene_changed" ||
+				got.ElementDigest != archived.ElementDigest || got.RecheckedDigest == "" || got.ElementDigest == got.RecheckedDigest) {
+				t.Fatal("archive did not identify the mismatching scene fingerprints")
+			}
+			assertAbsent(path)
+		}
+		scenario.Store(&init)
+		mode.Store("stable")
+		noOrigin := filepath.Join(dir, "archive-no-origin.excalidraw")
+		export(3, "UNSUPPORTED_PROFILE", invite, "", noOrigin)
+		assertAbsent(noOrigin)
+		noFileID := func() { send("SCENE_INIT", `[{"id":"no-file","type":"image","version":1,"versionNonce":16}]`) }
+		scenario.Store(&noFileID)
+		beforeGets = gets.Load()
+		missingID := filepath.Join(dir, "archive-no-file-id.excalidraw")
+		export(3, "RESOURCE_UNAVAILABLE", invite, storage.URL, missingID)
+		assertAbsent(missingID)
+		if gets.Load() != beforeGets {
+			t.Fatal("an absent image reference reached storage")
+		}
+		large := func() {
+			send("SCENE_INIT", `[{"id":"large-native","type":"rectangle","version":1,"versionNonce":17,"future":"`+
+				strings.Repeat("x", agentroom.MaxBody)+`"}]`)
+		}
+		scenario.Store(&large)
+		oversized := filepath.Join(dir, "archive-too-big-for-seed.excalidraw")
+		export(7, "LIMIT_EXCEEDED", invite, "", oversized)
+		assertAbsent(oversized)
+		scenario.Store(&init)
+		wrong := bytes.Clone(key)
+		wrong[0] ^= 1
+		wrongInvite := writeInvite("archive-wrong-key.invite", "#room="+room+","+base64.RawURLEncoding.EncodeToString(wrong), 0600)
+		badKey := filepath.Join(dir, "archive-wrong-key.excalidraw")
+		export(4, "KEY_REJECTED", wrongInvite, storage.URL, badKey)
+		assertAbsent(badKey)
+		beforeGets = gets.Load()
+		export(5, "CONFLICT", invite, storage.URL, output)
+		if gets.Load() != beforeGets || !bytes.Equal(fileBytes(t, output), archiveBytes) {
+			t.Fatal("existing output did not block archive overwrite")
+		}
+		after := check(0, "OK", observe(invite, "2s")...)
+		if !reflect.DeepEqual(first.Document, after.Document) || !reflect.DeepEqual(first.Tokens, after.Tokens) ||
+			applicationWrites.Load() != 0 || relayWrites.Load() != beforeRelayWrites {
+			t.Fatal("archive changed the original room or used a write")
+		}
+		t.Logf("archive and strict seed retained native elements, PNG %d bytes, JPEG %d bytes; legacy application writes=%d",
+			len(pngRead), len(jpegRead), applicationWrites.Load())
 	})
 
 	t.Run("http_storage_asset_readback", func(t *testing.T) {

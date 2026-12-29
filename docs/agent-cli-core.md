@@ -84,6 +84,23 @@ The reader supports the pinned version-2 file envelope with version-1 big-endian
 
 A missing reference or storage object returns `RESOURCE_UNAVAILABLE`. Failed file authentication returns `KEY_REJECTED`. An authenticated metadata ID mismatch returns `CONFLICT`. Malformed framing, unsafe IDs, bad data URLs and MIME mismatches return `INVALID_INPUT`. Bounds failures return `LIMIT_EXCEEDED`, and unsupported envelopes, raster formats and redirects return `UNSUPPORTED_PROFILE`. The command requires explicit storage configuration. Regular legacy scene reads remain peer observations with image references and missing-byte indicators. Retrieving an asset is independent of browser rendering and neither path rewrites the room.
 
+### Archive a legacy room with its live images
+
+```sh
+excalidraw-cli scene export --legacy --server "$relay" --invite-file "$legacy_invite" \
+  --storage-origin "$storage_origin" --output archive.excalidraw
+```
+
+This read-only archive preserves the observed element order, native IDs, bindings, tombstones and unknown JSON fields. For each distinct live image `fileId`, explicitly supply the trusted HTTP storage origin. The CLI authenticates the stored envelope, checks the file ID and raster MIME, and embeds the original PNG or JPEG bytes along with authenticated file metadata. It uses the verified data URL and canonical file fields from the envelope. Tombstones retain their references and need no image download. Omit the storage origin for scenes without live images. The legacy export supports `excalidraw` format.
+
+The CLI acquires authenticated INIT observations before and after preparing the files. It publishes only when the ordered element records agree. The response includes both element fingerprints. A changed scene returns `CONFLICT` with `archive_state: scene_changed`. Missing live image bytes, failed authentication, limits, and an occupied output path also stop publication. Output uses an owner-only file and exclusive publication. The archive must fit the encrypted strict room creation request so it can be used with the existing `room create --seed` command in a separate new strict room. The default five-second timeout applies to each observation and to the bounded storage phase.
+
+Matching observations describe the sampled scene. The legacy protocol provides no atomic freeze across scene and file reads, and the archive cannot recover history that peers did not supply. Use a separately authorized handoff for any migration or writes to a room.
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=45s -v -run '^TestLegacyRoomCLI$/^archive_verified_scene$' ./cmd/excalidraw-cli
+```
+
 ### Upload and place an image in a legacy room
 
 ```sh

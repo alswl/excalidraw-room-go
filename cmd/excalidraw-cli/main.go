@@ -93,6 +93,7 @@ excalidraw-cli scene apply --legacy --server URL --invite-file PATH --input PATH
 excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID --confirm room [--session-file PATH]
 excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID [--replace] [--dry-run | --confirm TOKEN]
 excalidraw-cli scene export --server URL --invite-file PATH --output PATH [--format excalidraw|png|svg]
+excalidraw-cli scene export --legacy --server URL --invite-file PATH --output PATH [--format excalidraw] [--storage-origin URL] [--timeout DURATION]
 excalidraw-cli asset add --server URL --invite-file PATH --id REQUEST --input PATH [--dry-run | --confirm room]
 excalidraw-cli asset add --legacy --server URL --invite-file PATH --storage-origin URL --id REQUEST --input PATH --confirm storage --attempt-dir DIR
 excalidraw-cli asset get --server URL --invite-file PATH --id FILE --output PATH
@@ -127,11 +128,11 @@ func run(args []string) (response, error) {
 	var timeout time.Duration
 	var target, sessionFile string
 	if command == "room join" || command == "room members" || command == "room watch" || command == "scene list" ||
-		command == "scene get" || command == "scene apply" || command == "asset get" || command == "asset add" {
+		command == "scene get" || command == "scene apply" || command == "scene export" || command == "asset get" || command == "asset add" {
 		options.BoolVar(&legacy, "legacy", false, "")
 	}
 	if command == "room join" || command == "room members" || command == "room watch" || command == "scene list" ||
-		command == "scene get" || command == "scene apply" || command == "request status" {
+		command == "scene get" || command == "scene apply" || command == "scene export" || command == "request status" {
 		options.DurationVar(&timeout, "timeout", 0, "")
 	}
 	if command == "scene apply" || command == "request status" {
@@ -281,8 +282,21 @@ func run(args []string) (response, error) {
 	case "scene export":
 		output := options.String("output", "", "")
 		format := options.String("format", "excalidraw", "")
+		storage := options.String("storage-origin", "", "")
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *output == "" ||
 			!slices.Contains([]string{"excalidraw", "png", "svg"}, *format) {
+			return invalid()
+		}
+		if legacy {
+			if *format != "excalidraw" {
+				return response{"profile": "legacy"}, &agentroom.Failure{Code: "UNSUPPORTED_PROFILE"}
+			}
+			if timeout == 0 && flagProvided(options, "timeout") {
+				return invalid()
+			}
+			return exportLegacy(*endpoint, *invitePath, *output, *storage, timeout)
+		}
+		if flagProvided(options, "storage-origin") || flagProvided(options, "timeout") {
 			return invalid()
 		}
 		return sceneExport(*endpoint, *invitePath, *output, *format)

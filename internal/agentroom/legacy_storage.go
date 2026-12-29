@@ -58,9 +58,20 @@ func ReadLegacyAsset(relay, inviteFile, origin, id string) ([]byte, string, erro
 }
 
 func fetchLegacyAsset(ctx context.Context, storage *Client, aead cipher.AEAD, id string) ([]byte, string, error) {
+	file, err := fetchLegacyAssetRecord(ctx, storage, aead, id)
+	return file.data, file.raster.MIME, err
+}
+
+type legacyAssetRecord struct {
+	data     []byte
+	raster   assetRecord
+	metadata Element
+}
+
+func fetchLegacyAssetRecord(ctx context.Context, storage *Client, aead cipher.AEAD, id string) (legacyAssetRecord, error) {
 	body, err := getLegacyAssetEnvelope(ctx, storage, id)
 	if err != nil {
-		return nil, "", err
+		return legacyAssetRecord{}, err
 	}
 	return decodeLegacyAsset(body, aead, id)
 }
@@ -123,63 +134,62 @@ func getLegacyAssetEnvelope(ctx context.Context, storage *Client, id string) ([]
 	return body, nil
 }
 
-func decodeLegacyAsset(body []byte, aead cipher.AEAD, id string) ([]byte, string, error) {
+func decodeLegacyAsset(body []byte, aead cipher.AEAD, id string) (legacyAssetRecord, error) {
 	chunks, err := splitLegacyAsset(body, 3)
 	if err != nil {
-		return nil, "", err
+		return legacyAssetRecord{}, err
 	}
 	if len(chunks[0]) > 1024 {
-		return nil, "", &Failure{"LIMIT_EXCEEDED"}
+		return legacyAssetRecord{}, &Failure{"LIMIT_EXCEEDED"}
 	}
 	encoding, err := decodeLegacyAssetMetadata(chunks[0])
 	if err != nil {
-		return nil, "", err
+		return legacyAssetRecord{}, err
 	}
 	if field[int](encoding, "version") != 2 || field[string](encoding, "compression") != "pako@1" ||
 		field[string](encoding, "encryption") != "AES-GCM" {
-		return nil, "", &Failure{"UNSUPPORTED_PROFILE"}
+		return legacyAssetRecord{}, &Failure{"UNSUPPORTED_PROFILE"}
 	}
 	if len(chunks[1]) != aead.NonceSize() || len(chunks[2]) < aead.Overhead() {
-		return nil, "", &Failure{"INVALID_INPUT"}
+		return legacyAssetRecord{}, &Failure{"INVALID_INPUT"}
 	}
 	compressed, err := aead.Open(nil, chunks[1], chunks[2], nil)
 	if err != nil {
-		return nil, "", &Failure{"KEY_REJECTED"}
+		return legacyAssetRecord{}, &Failure{"KEY_REJECTED"}
 	}
 	plain, err := inflateLegacyAsset(compressed)
 	if err != nil {
-		return nil, "", err
+		return legacyAssetRecord{}, err
 	}
 	contents, err := splitLegacyAsset(plain, 2)
 	if err != nil {
-		return nil, "", err
+		return legacyAssetRecord{}, err
 	}
 	if len(contents[0]) > legacyAssetMetaMax || len(contents[1]) > legacyAssetURLMax {
-		return nil, "", &Failure{"LIMIT_EXCEEDED"}
+		return legacyAssetRecord{}, &Failure{"LIMIT_EXCEEDED"}
 	}
 	metadata, err := decodeLegacyAssetMetadata(contents[0])
 	if err != nil {
-		return nil, "", err
+		return legacyAssetRecord{}, err
 	}
 	file := assetRecord{ID: field[string](metadata, "id"), MIME: field[string](metadata, "mimeType"), URL: string(contents[1])}
 	if file.ID == "" || file.MIME == "" {
-		return nil, "", &Failure{"INVALID_INPUT"}
+		return legacyAssetRecord{}, &Failure{"INVALID_INPUT"}
 	}
 	if file.ID != id {
-		return nil, "", &Failure{"CONFLICT"}
+		return legacyAssetRecord{}, &Failure{"CONFLICT"}
 	}
 	if file.MIME != "image/png" && file.MIME != "image/jpeg" {
-		return nil, "", &Failure{"UNSUPPORTED_PROFILE"}
+		return legacyAssetRecord{}, &Failure{"UNSUPPORTED_PROFILE"}
 	}
 	data, err := file.bytes()
 	if err != nil {
-		return nil, "", err
+		return legacyAssetRecord{}, err
 	}
-	mime, err := assetRasterMIME(data, file.MIME, legacyAssetMaxSide, legacyAssetMaxPixels)
-	if err != nil {
-		return nil, "", err
+	if _, err := assetRasterMIME(data, file.MIME, legacyAssetMaxSide, legacyAssetMaxPixels); err != nil {
+		return legacyAssetRecord{}, err
 	}
-	return data, mime, nil
+	return legacyAssetRecord{data, file, metadata}, nil
 }
 
 func decodeLegacyAssetMetadata(data []byte) (Element, error) {
