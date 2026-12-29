@@ -124,7 +124,7 @@ func (c *Coordinator) Room(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusNotFound, "UNCONFIRMED")
 			return
 		}
-		writeJSON(w, http.StatusOK, result)
+		writeReceipt(w, http.StatusOK, result)
 	case r.Method == http.MethodGet && !receipt:
 		c.mu.Lock()
 		root := room.root
@@ -152,6 +152,13 @@ func (c *Coordinator) commit(w http.ResponseWriter, r *http.Request, room *room)
 		fail(w, status, code)
 		return
 	}
+	writeReceipt(w, status, result)
+}
+
+func writeReceipt(w http.ResponseWriter, status int, result Receipt) {
+	w.Header().Set(proposalHeader, result.Proposal)
+	// Keep the coordinator's existing receipt JSON compatible with older CLI builds.
+	result.Proposal = ""
 	writeJSON(w, status, result)
 }
 
@@ -173,9 +180,9 @@ func (c *Coordinator) record(room *room, change Commit) (Receipt, int, string) {
 	if len(room.receipts) >= maxReceipts {
 		return Receipt{}, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED"
 	}
-	result := Receipt{change.ID, change.Digest, change.Epoch, change.Revision}
+	result := Receipt{change.ID, change.Digest, change.Epoch, change.Revision, change.proposal()}
 	room.root = change.Root
 	room.receipts[change.ID] = result
 	room.presence.emit("scene", "", change.Revision)
-	return result, http.StatusOK, ""
+	return result, http.StatusCreated, ""
 }

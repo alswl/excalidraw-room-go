@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	Path     = "/agent/v1/rooms"
-	MaxBody  = 1 << 20
-	Protocol = 1
+	Path           = "/agent/v1/rooms"
+	MaxBody        = 1 << 20
+	Protocol       = 1
+	proposalHeader = "X-Agent-Applied-Proposal"
 )
 
 var (
@@ -64,6 +65,12 @@ type Receipt struct {
 	Digest   string `json:"digest"`
 	Epoch    string `json:"epoch"`
 	Revision uint64 `json:"revision"`
+	Proposal string `json:"proposal,omitempty"`
+}
+
+func (c Commit) proposal() string {
+	sum := sha256.Sum256(c.Sealed)
+	return hex.EncodeToString(sum[:])
 }
 
 type Failure struct {

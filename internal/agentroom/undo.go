@@ -16,10 +16,24 @@ type UndoRecord struct {
 	Request     string
 	Digest      string
 	Revision    uint64
+	Proposal    string
 	Elements    []undoElement
 	BeforeOrder []string
 	AfterOrder  []string
 	Undone      string
+}
+
+// PendingUndo keeps the exact sealed submission until its receipt is known.
+// Retrying the same bytes cannot replace the inverse of an in-flight write.
+type PendingUndo struct {
+	Commit Commit
+	Record UndoRecord
+	Change Change
+}
+
+type UndoHistory struct {
+	Confirmed *UndoRecord  `json:"Confirmed,omitempty"`
+	Pending   *PendingUndo `json:"Pending,omitempty"`
 }
 
 func newUndoRecord(invite Invite, batch Batch, revision uint64, change Change, before []Element, doc Document) (UndoRecord, error) {
@@ -58,7 +72,8 @@ func indexElements(elements []Element) map[string]Element {
 }
 
 func (record UndoRecord) Matches(receipt Receipt) bool {
-	return receipt.ID == record.Request && receipt.Digest == record.Digest && receipt.Revision == record.Revision
+	return record.Proposal != "" && receipt.Proposal == record.Proposal &&
+		receipt.ID == record.Request && receipt.Digest == record.Digest && receipt.Revision == record.Revision
 }
 
 func (i Invite) CheckUndoReplay(record UndoRecord, batch Batch) error {
@@ -179,29 +194,36 @@ func checkUndoFrameClosure(current, updates map[string]Element) error {
 	return nil
 }
 
-func (i Invite) SealUndo(record UndoRecord) ([]byte, error) {
+func (i Invite) SealUndo(history UndoHistory) ([]byte, error) {
 	aead, err := i.aead()
 	if err != nil {
 		return nil, err
 	}
-	plain, err := json.Marshal(record)
+	plain, err := json.Marshal(history)
 	if err != nil {
 		return nil, err
 	}
 	return aead.Seal(nil, nil, plain, i.undoContext()), nil
 }
 
-func (i Invite) OpenUndo(data []byte) (UndoRecord, error) {
-	var record UndoRecord
+func (i Invite) OpenUndo(data []byte) (UndoHistory, error) {
+	var history UndoHistory
 	aead, err := i.aead()
 	if err != nil {
-		return record, err
+		return history, err
 	}
 	plain, err := aead.Open(nil, nil, data, i.undoContext())
-	if err != nil || json.Unmarshal(plain, &record) != nil {
-		return UndoRecord{}, &Failure{"ACCESS_DENIED"}
+	if err != nil || json.Unmarshal(plain, &history) != nil {
+		return UndoHistory{}, &Failure{"ACCESS_DENIED"}
 	}
-	return record, nil
+	if history.Confirmed == nil && history.Pending == nil {
+		// Keep older journals readable, but Matches rejects version-only evidence.
+		var record UndoRecord
+		if json.Unmarshal(plain, &record) == nil && record.Request != "" {
+			history.Confirmed = &record
+		}
+	}
+	return history, nil
 }
 
 func (i Invite) undoContext() []byte {

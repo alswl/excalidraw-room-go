@@ -2,6 +2,7 @@ package agentroom
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -37,10 +38,16 @@ func NewClient(endpoint string) (*Client, error) {
 }
 
 func (c *Client) call(method, path, token string, input, output any) error {
-	return c.callWith(method, path, token, input, output, nil)
+	return c.callWith(method, path, token, input, output, nil, nil)
 }
 
-func (c *Client) callWith(method, path, token string, input, output any, headers map[string]string) error {
+type responseMeta struct {
+	status   int
+	proposal string
+	missing  bool
+}
+
+func (c *Client) callWith(method, path, token string, input, output any, headers map[string]string, meta *responseMeta) error {
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
@@ -66,6 +73,10 @@ func (c *Client) callWith(method, path, token string, input, output any, headers
 		return uncertain(method)
 	}
 	defer res.Body.Close()
+	if meta != nil {
+		meta.status = res.StatusCode
+		meta.proposal = res.Header.Get(proposalHeader)
+	}
 	limited := io.LimitReader(res.Body, MaxBody+1)
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
@@ -77,7 +88,13 @@ func (c *Client) callWith(method, path, token string, input, output any, headers
 		return &Failure{"ACCESS_DENIED"}
 	case http.StatusNotFound:
 		if strings.Contains(path, "/requests/") {
-			return &Failure{"UNCONFIRMED"}
+			var failure Failure
+			if Decode(limited, &failure) == nil && failure.Code == "UNCONFIRMED" {
+				if meta != nil {
+					meta.missing = true
+				}
+				return &failure
+			}
 		}
 		return &Failure{"UNSUPPORTED_PROFILE"}
 	case http.StatusRequestEntityTooLarge:
@@ -139,30 +156,54 @@ func (c *Client) Read(invite Invite) (Root, Document, error) {
 }
 
 func (c *Client) Status(invite Invite, id string) (Receipt, error) {
-	if !requestPattern.MatchString(id) {
-		return Receipt{}, &Failure{"INVALID_INPUT"}
-	}
-	var receipt Receipt
-	err := c.call(http.MethodGet, "/"+invite.Room+"/requests/"+id, invite.Token, nil, &receipt)
-	if err == nil && (receipt.Epoch != invite.Epoch || receipt.ID != id || receipt.Revision < 2) {
+	receipt, found, err := c.LookupReceipt(invite, id)
+	if err == nil && !found {
 		return Receipt{}, &Failure{"UNCONFIRMED"}
 	}
 	return receipt, err
+}
+
+// LookupReceipt distinguishes a definite missing ledger entry from a failed lookup.
+func (c *Client) LookupReceipt(invite Invite, id string) (Receipt, bool, error) {
+	if !requestPattern.MatchString(id) {
+		return Receipt{}, false, &Failure{"INVALID_INPUT"}
+	}
+	var receipt Receipt
+	var meta responseMeta
+	err := c.callWith(http.MethodGet, "/"+invite.Room+"/requests/"+id, invite.Token, nil, &receipt, nil, &meta)
+	if meta.missing {
+		return Receipt{}, false, nil
+	}
+	if err != nil {
+		return Receipt{}, false, err
+	}
+	if !validReceipt(receipt, invite.Epoch, id, meta.proposal) {
+		return Receipt{}, false, &Failure{"UNCONFIRMED"}
+	}
+	receipt.Proposal = meta.proposal
+	return receipt, true, nil
+}
+
+func validReceipt(receipt Receipt, epoch, id, proposal string) bool {
+	data, err := hex.DecodeString(proposal)
+	return receipt.Epoch == epoch && receipt.ID == id && receipt.Revision >= 2 && err == nil && len(data) == 32
 }
 
 func (c *Client) Apply(invite Invite, batch Batch, preview bool) (Receipt, Change, bool, error) {
 	return c.apply(invite, batch, preview, nil)
 }
 
-func (c *Client) ApplyTracked(invite Invite, batch Batch, save func(UndoRecord) error) (Receipt, Change, bool, error) {
+func (c *Client) ApplyTracked(invite Invite, batch Batch, save func(PendingUndo) error) (Receipt, Change, bool, error) {
 	return c.apply(invite, batch, false, save)
 }
 
-func (c *Client) apply(invite Invite, batch Batch, preview bool, save func(UndoRecord) error) (Receipt, Change, bool, error) {
+func (c *Client) apply(invite Invite, batch Batch, preview bool, save func(PendingUndo) error) (Receipt, Change, bool, error) {
 	if err := batch.Validate(); err != nil {
 		return Receipt{}, Change{}, false, err
 	}
-	return c.mutate(invite, batch.ID, batch, preview, func(revision uint64, doc Document) (Change, error) {
+	var record UndoRecord
+	plan := func(revision uint64, doc Document) (Change, error) {
+		record = UndoRecord{}
 		if save == nil {
 			return doc.Apply(invite.Room, batch)
 		}
@@ -174,15 +215,24 @@ func (c *Client) apply(invite Invite, batch Batch, preview bool, save func(UndoR
 		if err != nil || len(change.Affected) == 0 {
 			return change, err
 		}
-		record, err := newUndoRecord(invite, batch, revision+1, change, before, doc)
-		if err != nil {
-			return Change{}, err
+		record, err = newUndoRecord(invite, batch, revision+1, change, before, doc)
+		return change, err
+	}
+	prepare := func(input Commit, change Change) error {
+		if len(record.Elements) == 0 {
+			return nil
 		}
-		return change, save(record)
-	})
+		record.Proposal = input.proposal()
+		return save(PendingUndo{Commit: input, Record: record, Change: change})
+	}
+	return c.mutatePrepared(invite, batch.ID, batch, preview, plan, prepare)
 }
 
 func (c *Client) mutate(invite Invite, id string, intent any, preview bool, plan func(uint64, Document) (Change, error)) (Receipt, Change, bool, error) {
+	return c.mutatePrepared(invite, id, intent, preview, plan, nil)
+}
+
+func (c *Client) mutatePrepared(invite Invite, id string, intent any, preview bool, plan func(uint64, Document) (Change, error), prepare func(Commit, Change) error) (Receipt, Change, bool, error) {
 	if !requestPattern.MatchString(id) {
 		return Receipt{}, Change{}, false, &Failure{"INVALID_INPUT"}
 	}
@@ -195,7 +245,7 @@ func (c *Client) mutate(invite Invite, id string, intent any, preview bool, plan
 		}
 	}
 	for attempt := 0; ; attempt++ {
-		receipt, change, repeated, err := c.mutateHead(invite, id, digest, preview, plan)
+		receipt, change, repeated, err := c.mutateHead(invite, id, digest, preview, plan, prepare)
 		var failure *Failure
 		if preview || attempt == 2 || !errors.As(err, &failure) || failure.Code != "HEAD_MOVED" {
 			return receipt, change, repeated, err
@@ -205,22 +255,21 @@ func (c *Client) mutate(invite Invite, id string, intent any, preview bool, plan
 	}
 }
 
-func (c *Client) mutateHead(invite Invite, id, digest string, preview bool, plan func(uint64, Document) (Change, error)) (Receipt, Change, bool, error) {
+func (c *Client) mutateHead(invite Invite, id, digest string, preview bool, plan func(uint64, Document) (Change, error), prepare func(Commit, Change) error) (Receipt, Change, bool, error) {
 	root, doc, err := c.Read(invite)
 	if err != nil {
 		return Receipt{}, Change{}, false, err
 	}
 	if !preview {
-		receipt, err := c.Status(invite, id)
-		if err == nil {
+		receipt, found, err := c.LookupReceipt(invite, id)
+		if err != nil {
+			return Receipt{}, Change{}, false, err
+		}
+		if found {
 			if receipt.Digest != digest {
 				return Receipt{}, Change{}, false, &Failure{"REQUEST_ID_REUSED"}
 			}
 			return receipt, Change{}, true, nil
-		}
-		var failure *Failure
-		if !errors.As(err, &failure) || failure.Code != "UNCONFIRMED" {
-			return Receipt{}, Change{}, false, err
 		}
 	}
 	change, err := plan(root.Revision, doc)
@@ -235,15 +284,37 @@ func (c *Client) mutateHead(invite Invite, id, digest string, preview bool, plan
 	if err != nil {
 		return Receipt{}, Change{}, false, err
 	}
-	var receipt Receipt
 	input := Commit{id, digest, next}
-	err = c.call(http.MethodPut, "/"+invite.Room, invite.Token, input, &receipt)
+	if prepare != nil {
+		if err := prepare(input, change); err != nil {
+			return Receipt{}, change, false, err
+		}
+	}
+	receipt, repeated, err := c.submit(invite, input)
+	return receipt, change, repeated, err
+}
+
+func (c *Client) ResumeTracked(invite Invite, pending PendingUndo) (Receipt, bool, error) {
+	if _, _, err := c.Read(invite); err != nil {
+		return Receipt{}, false, err
+	}
+	return c.submit(invite, pending.Commit)
+}
+
+func (c *Client) submit(invite Invite, input Commit) (Receipt, bool, error) {
+	var receipt Receipt
+	var meta responseMeta
+	err := c.callWith(http.MethodPut, "/"+invite.Room, invite.Token, input, &receipt, nil, &meta)
 	if err != nil {
-		return Receipt{}, change, false, err
+		return Receipt{}, false, err
 	}
-	if receipt.ID != input.ID || receipt.Digest != input.Digest ||
-		receipt.Epoch != invite.Epoch || receipt.Revision < 2 || receipt.Revision > next.Revision {
-		return Receipt{}, change, false, &Failure{"UNCONFIRMED"}
+	if !validReceipt(receipt, invite.Epoch, input.ID, meta.proposal) || receipt.Digest != input.Digest ||
+		receipt.Revision > input.Revision {
+		return Receipt{}, false, &Failure{"UNCONFIRMED"}
 	}
-	return receipt, change, receipt.Revision != next.Revision, nil
+	if meta.status == http.StatusCreated && (receipt.Revision != input.Revision || meta.proposal != input.proposal()) {
+		return Receipt{}, false, &Failure{"UNCONFIRMED"}
+	}
+	receipt.Proposal = meta.proposal
+	return receipt, meta.status == http.StatusOK, nil
 }

@@ -32,6 +32,6 @@ func (c *Client) presence(method string, i Invite, s *Session, suffix string) (P
 		headers["X-Agent-Session"] = s.Token
 	}
 	var result Presence
-	err := c.callWith(method, path, i.Token, nil, &result, headers)
+	err := c.callWith(method, path, i.Token, nil, &result, headers, nil)
 	return result, err
 }
