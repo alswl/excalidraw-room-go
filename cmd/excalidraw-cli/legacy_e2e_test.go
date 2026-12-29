@@ -465,6 +465,236 @@ func TestLegacyRoomCLI(t *testing.T) {
 			sceneWrites.Load(), relayWrites.Load()-beforeWrites)
 	})
 
+	t.Run("legacy_draw_observes_bindings_and_labels", func(t *testing.T) {
+		const originalScene = `[{"id":"existing-node","type":"rectangle","index":"a0","x":0,"y":20,"width":80,"height":40,
+			"version":1,"versionNonce":91,"future":{"exact":9007199254740993}},
+			{"id":"untouched","type":"diamond","index":"a1","x":10,"y":110,"width":50,"height":25,"version":2,"versionNonce":92},
+			{"id":"deleted","type":"rectangle","index":"a2","isDeleted":true,"version":3,"versionNonce":93},
+			{"id":"original-image","type":"image","index":"a3","x":10,"y":250,"width":20,"height":30,
+			"version":1,"versionNonce":94,"status":"saved","fileId":"draw-png","future":{"keep":true}}]`
+		const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAAAAACcgYFdAAAAEUlEQVR4nGNg4GVgF2HgkwYAAQ4AUk1OUloAAAAASUVORK5CYII="
+		pngBytes, err := base64.StdEncoding.DecodeString(png)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire := legacyHTTPFile(t, aead, `{"id":"draw-png","mimeType":"image/png","created":1}`, "data:image/png;base64,"+png)
+		storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/api/v2/files/draw-png" {
+				t.Error("unexpected drawing storage request")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write(wire)
+		}))
+		defer storage.Close()
+
+		var scene []agentroom.Element
+		if err := json.Unmarshal([]byte(originalScene), &scene); err != nil {
+			t.Fatal(err)
+		}
+		var sceneMu sync.Mutex
+		snapshot := func() string {
+			sceneMu.Lock()
+			defer sceneMu.Unlock()
+			data, _ := json.Marshal(scene)
+			return string(data)
+		}
+		establish := func() { send("SCENE_INIT", snapshot()) }
+		scenario.Store(&establish)
+		before := check(0, "OK", observe(invite, "3s")...)
+		const ops = `[
+			{"op":"rectangle","id":"node","x":220,"y":20,"width":80,"height":40},
+			{"op":"rectangle","id":"next","x":420,"y":20,"width":80,"height":40},
+			{"op":"arrow","id":"edge","start":"existing-node","end":"node"},
+			{"op":"arrow","id":"second-edge","start":"node","end":"next"},
+			{"op":"arrow","id":"free-edge","x":20,"y":170,"points":[[0,0],[70,10]]},
+			{"op":"text","id":"node-label","container":"node","text":"New node"},
+			{"op":"text","id":"edge-label","container":"edge","text":"First edge"},
+			{"op":"text","id":"free-label","x":20,"y":200,"text":"Standalone"}]`
+		batch := func(id string, expect map[string]string, operations string) string {
+			t.Helper()
+			path := filepath.Join(dir, id+".json")
+			tokens, _ := json.Marshal(expect)
+			data := `{"protocol":1,"id":"` + id + `","expect":` + string(tokens) + `,"ops":` + operations + `}`
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}
+
+		attempts := filepath.Join(dir, "draw-attempts")
+		if err := os.Mkdir(attempts, 0700); err != nil {
+			t.Fatal(err)
+		}
+		apply := func(exit int, code, timeout, input string, preview bool) legacyResult {
+			t.Helper()
+			args := []string{"scene", "apply", "--legacy", "--server", relay.URL, "--invite-file", invite,
+				"--storage-origin", storage.URL, "--input", input, "--timeout", timeout}
+			if preview {
+				args = append(args, "--dry-run")
+			} else {
+				args = append(args, "--confirm", "peer", "--attempt-dir", attempts)
+			}
+			return check(exit, code, args...)
+		}
+
+		var mode atomic.Value
+		mode.Store("apply")
+		var frames atomic.Int32
+		_ = peer.On("client-broadcast", func(args ...any) {
+			frames.Add(1)
+			if len(args) != 2 {
+				t.Error("expected two wire attachments")
+				return
+			}
+			sealed, sealedOK := args[0].(*types.BytesBuffer)
+			iv, ivOK := args[1].(*types.BytesBuffer)
+			if !sealedOK || !ivOK || iv.Len() != aead.NonceSize() {
+				t.Error("expected the legacy binary envelope")
+				return
+			}
+			plain, err := aead.Open(nil, iv.Bytes(), sealed.Bytes(), nil)
+			var frame struct {
+				Type    string
+				Payload struct{ Elements []agentroom.Element }
+			}
+			if err != nil || json.Unmarshal(plain, &frame) != nil || frame.Type != "SCENE_UPDATE" ||
+				len(frame.Payload.Elements) != 9 {
+				t.Error("expected one authenticated update with the complete changed set")
+				return
+			}
+			switch mode.Load().(string) {
+			case "ignore":
+				return
+			case "missing-label":
+				frame.Payload.Elements = slices.DeleteFunc(frame.Payload.Elements, func(e agentroom.Element) bool {
+					return elementString(e, "text") == "First edge"
+				})
+			case "missing-reverse":
+				for _, element := range frame.Payload.Elements {
+					if elementString(element, "id") == "existing-node" {
+						delete(element, "boundElements")
+					}
+				}
+			case "wrong-label":
+				for _, element := range frame.Payload.Elements {
+					if elementString(element, "text") == "First edge" {
+						element["containerId"] = json.RawMessage("null")
+					}
+				}
+			case "apply":
+				sceneMu.Lock()
+				for _, element := range frame.Payload.Elements {
+					id := elementString(element, "id")
+					switch id {
+					case "original-image", "deleted", "untouched":
+						t.Error("an unchanged original record was included in the update")
+					}
+					i := slices.IndexFunc(scene, func(e agentroom.Element) bool { return elementString(e, "id") == id })
+					if i < 0 {
+						scene = append(scene, element)
+					} else {
+						scene[i] = element
+					}
+				}
+				sceneMu.Unlock()
+				send("SCENE_UPDATE", snapshot())
+				return
+			}
+			data, _ := json.Marshal(frame.Payload.Elements)
+			send("SCENE_UPDATE", string(data))
+		})
+		defer peer.RemoveAllListeners("client-broadcast")
+
+		input := batch("legacy-draw", before.Tokens, ops)
+		preview := apply(0, "PREVIEW", "3s", input, true)
+		claims, err := os.ReadDir(attempts)
+		if err != nil || len(claims) != 0 || frames.Load() != 0 {
+			t.Fatal("drawing preview sent or reserved an edit")
+		}
+		apply(5, "CONFLICT", "3s", batch("draw-missing-token", nil, ops), false)
+		apply(2, "INVALID_INPUT", "3s", batch("draw-half-bound", nil, `[{"op":"arrow","id":"half","start":"existing-node"}]`), false)
+		apply(2, "INVALID_INPUT", "3s", batch("draw-bent", nil, `[{"op":"arrow","id":"bend","x":0,"y":0,"points":[[0,0],[1,1],[4,0]]}]`), false)
+		apply(3, "UNSUPPORTED_PROFILE", "3s", batch("draw-styled", nil, `[{"op":"text","id":"styled","x":0,"y":0,"text":"Label","angle":1}]`), false)
+		if frames.Load() != 0 {
+			t.Fatal("a rejected batch sent a drawing frame")
+		}
+		for i, outcome := range []string{"missing-label", "missing-reverse", "wrong-label", "ignore"} {
+			mode.Store(outcome)
+			request := "draw-" + outcome
+			unconfirmed := batch(request, before.Tokens, ops)
+			result := apply(6, "UNCONFIRMED", "800ms", unconfirmed, false)
+			if !result.Attempted || result.Request != request || frames.Load() != int32(i+1) {
+				t.Fatal("partial or missing evidence did not preserve the single attempt")
+			}
+			retry := apply(6, "UNCONFIRMED", "3s", unconfirmed, false)
+			if retry.Attempted || frames.Load() != int32(i+1) {
+				t.Fatal("an unconfirmed attempt sent a second drawing frame")
+			}
+		}
+		mode.Store("apply")
+		observed := apply(0, "OBSERVED", "3s", input, false)
+		if !reflect.DeepEqual(preview.Change, observed.Change) || observed.Scope != "peer_observation" ||
+			!observed.Attempted || frames.Load() != 5 || observed.Receipt.ID != "" || observed.Revision != 0 {
+			t.Fatal("draw did not produce the planned single-batch observation")
+		}
+
+		after := check(0, "OK", observe(invite, "3s")...)
+		old, got := byID(t, before.Document), byID(t, after.Document)
+		for _, id := range []string{"untouched", "deleted", "original-image"} {
+			if !reflect.DeepEqual(got[id], old[id]) || before.Tokens[id] != after.Tokens[id] {
+				t.Fatalf("drawing changed unrelated record %s", id)
+			}
+		}
+		ids := observed.Change.IDs
+		node, edge, second := ids["node"], ids["edge"], ids["second-edge"]
+		var points [][2]float64
+		if err := json.Unmarshal(got[edge]["points"], &points); err != nil || len(points) != 2 ||
+			points[0] != [2]float64{} || points[1][0] <= 0 || points[1][1] != 0 {
+			t.Fatal("draw did not preserve the straight route from left to right")
+		}
+		if elementString(got["existing-node"], "index") != "a0" || string(got["existing-node"]["version"]) != "2" ||
+			!bytes.Equal(got["existing-node"]["future"], old["existing-node"]["future"]) ||
+			bindingTarget(got[edge], "startBinding") != "existing-node" || bindingTarget(got[edge], "endBinding") != node ||
+			bindingTarget(got[second], "startBinding") != node || bindingTarget(got[second], "endBinding") != ids["next"] ||
+			!referenceExists(got["existing-node"], edge, "arrow") || !referenceExists(got[node], edge, "arrow") ||
+			!referenceExists(got[node], second, "arrow") || !referenceExists(got[ids["next"]], second, "arrow") {
+			t.Fatal("draw lost directed endpoints, reverse bindings, or the original target fields")
+		}
+		for _, label := range []struct{ handle, container, text string }{
+			{"node-label", node, "New node"}, {"edge-label", edge, "First edge"}, {"free-label", "", "Standalone"},
+		} {
+			id := ids[label.handle]
+			if elementString(got[id], "text") != label.text || elementString(got[id], "containerId") != label.container ||
+				(label.container != "" && !referenceExists(got[label.container], id, "text")) {
+				t.Fatalf("draw lost text or reciprocal container link for %s", label.handle)
+			}
+		}
+		elements, err := after.Document.Elements()
+		if err != nil {
+			t.Fatal(err)
+		}
+		order := make([]string, 0, len(elements))
+		for _, element := range elements {
+			order = append(order, elementString(element, "id"))
+		}
+		wantOrder := []string{"existing-node", "untouched", "deleted", "original-image", node, ids["next"],
+			edge, second, ids["free-edge"], ids["node-label"], ids["edge-label"], ids["free-label"]}
+		if !slices.Equal(order, wantOrder) {
+			t.Fatalf("unexpected layer order %v", order)
+		}
+		output := filepath.Join(dir, "draw-original.png")
+		asset := check(0, "OK", "asset", "get", "--legacy", "--server", relay.URL, "--invite-file", invite,
+			"--storage-origin", storage.URL, "--id", "draw-png", "--output", output)
+		if !bytes.Equal(pngBytes, fileBytes(t, output)) || asset.Digest != agentroom.AssetID(pngBytes) {
+			t.Fatal("drawing did not preserve original PNG bytes")
+		}
+		apply(5, "CONFLICT", "3s", batch("draw-stale-token", before.Tokens, ops), false)
+		if frames.Load() != 5 {
+			t.Fatal("the stale request sent a drawing frame")
+		}
+	})
+
 	t.Run("legacy_apply_observes_peer_edit", func(t *testing.T) {
 		var scene []agentroom.Element
 		if err := json.Unmarshal([]byte(`[

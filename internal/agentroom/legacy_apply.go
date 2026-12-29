@@ -260,6 +260,20 @@ func validateLegacyOperations(batch Batch) error {
 		switch op.Op {
 		case "rectangle", "diamond", "ellipse":
 			allowed.Width, allowed.Height = op.Width, op.Height
+		case "arrow":
+			if op.Start != "" || op.End != "" {
+				if op.Start == "" || op.End == "" || op.X != nil || op.Y != nil {
+					return &Failure{"INVALID_INPUT"}
+				}
+				allowed.Start, allowed.End = op.Start, op.End
+			} else {
+				allowed.Points = op.Points
+			}
+		case "text":
+			if op.Container != "" && (op.X != nil || op.Y != nil) {
+				return &Failure{"INVALID_INPUT"}
+			}
+			allowed.Text, allowed.Container = op.Text, op.Container
 		case "image":
 			if !legacyRoomPattern.MatchString(op.FileID) {
 				return &Failure{"INVALID_INPUT"}
@@ -346,6 +360,9 @@ func planLegacyPatch(ctx context.Context, storage *Client, aead cipher.AEAD, roo
 	if err != nil {
 		return patch, err
 	}
+	if err := validateLegacyDrawTargets(batch, change, next); err != nil {
+		return patch, err
+	}
 	affected := make(map[string]bool, len(change.Affected))
 	for _, id := range change.Affected {
 		affected[id] = true
@@ -370,6 +387,49 @@ func planLegacyPatch(ctx context.Context, storage *Client, aead cipher.AEAD, roo
 	}
 	patch.change = change
 	return patch, nil
+}
+
+func validateLegacyDrawTargets(batch Batch, change Change, elements []Element) error {
+	index := indexElements(elements)
+	plainNode := func(element Element) bool {
+		return node(element) && bindable(element) &&
+			position(field[*float64](element, "x"), field[*float64](element, "y"))
+	}
+	plainTarget := func(element Element) bool {
+		return field[string](element, "frameId") == "" && len(field[[]string](element, "groupIds")) == 0
+	}
+	for _, op := range batch.Ops {
+		created := index[change.IDs[op.ID]]
+		switch {
+		case op.Op == "arrow" && op.Start != "":
+			for _, key := range bindingKeys {
+				node := index[boundID(created, key)]
+				if !plainTarget(node) || !plainNode(node) {
+					return &Failure{"UNSUPPORTED_PROFILE"}
+				}
+			}
+		case op.Op == "text" && op.Container != "":
+			container := index[field[string](created, "containerId")]
+			if !plainTarget(container) {
+				return &Failure{"UNSUPPORTED_PROFILE"}
+			}
+			if plainNode(container) {
+				continue
+			}
+			if !straightArrow(container) || field[bool](container, "startIsSpecial") || field[bool](container, "endIsSpecial") ||
+				!position(field[*float64](container, "x"), field[*float64](container, "y")) {
+				return &Failure{"UNSUPPORTED_PROFILE"}
+			}
+			points, err := arrowWorldPoints(container)
+			if err != nil {
+				return err
+			}
+			if _, ok := unit(subtract(points[1], points[0])); !ok {
+				return &Failure{"INVALID_INPUT"}
+			}
+		}
+	}
+	return nil
 }
 
 func verifiedLegacyFiles(ctx context.Context, storage *Client, aead cipher.AEAD, ids map[string]bool) (mapFiles, error) {
@@ -466,7 +526,7 @@ func (p legacyPatch) matches(elements []Element) (bool, error) {
 		if legacyNewer(expected, actual) {
 			return false, Conflict{id, digest(expected), digest(actual)}
 		}
-		if !legacyKnownReferences(actual) || !matchesLegacyEffect(expected, actual) {
+		if !legacyKnownReferences(actual) || !matchesLegacyEffect(expected, actual, p.base[id] == nil) {
 			matched = false
 		}
 	}
@@ -479,12 +539,23 @@ func (p legacyPatch) matches(elements []Element) (bool, error) {
 	return matched, nil
 }
 
-func matchesLegacyEffect(expected, actual Element) bool {
+func matchesLegacyEffect(expected, actual Element, created bool) bool {
+	same := func(key string) bool {
+		return bytes.Equal(expected[key], actual[key]) ||
+			reflect.DeepEqual(field[any](expected, key), field[any](actual, key))
+	}
 	for _, key := range []string{"type", "version", "versionNonce", "index", "x", "y", "width", "height",
 		"angle", "points", "frameId", "containerId", "text", "fileId", "status", "scale", "crop"} {
-		if !bytes.Equal(expected[key], actual[key]) &&
-			!reflect.DeepEqual(field[any](expected, key), field[any](actual, key)) {
+		if !same(key) {
 			return false
+		}
+	}
+	if created {
+		for _, key := range []string{"elbowed", "startArrowhead", "endArrowhead", "originalText", "fontFamily",
+			"fontSize", "lineHeight", "textAlign", "verticalAlign", "autoResize"} {
+			if !same(key) {
+				return false
+			}
 		}
 	}
 	if liveElement(expected) != liveElement(actual) ||
