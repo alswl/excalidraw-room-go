@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/alswl/excalidraw-room-go/internal/agentroom"
 	"github.com/zishang520/engine.io/v2/transports"
 	"github.com/zishang520/engine.io/v2/types"
 	socketio "github.com/zishang520/socket.io/v2/socket"
@@ -28,13 +29,15 @@ var roomMu sync.Mutex
 //   - cors: { origin: CORS_ORIGIN || "*", allowedHeaders: ["Content-Type", "Authorization"], credentials: true }
 //
 // The returned server is an http.Handler served at /socket.io/.
-func setupSocketIO(corsOrigin string, maxHTTPBufferSize int) *socketio.Server {
+func setupSocketIO(corsOrigin string, maxHTTPBufferSize int, coordinator *agentroom.Coordinator) *socketio.Server {
 	opts := socketio.DefaultServerOptions()
 	opts.SetPath("/socket.io")
 	opts.SetServeClient(false)
 	opts.SetTransports(types.NewSet(transports.WEBSOCKET, transports.POLLING))
 	opts.SetAllowUpgrades(true)
 	opts.SetAllowEIO3(true)
+	// With this adapter and recovery disabled, implicit socket rooms use
+	// 24-character generated IDs. Only explicit joins can claim a strict ID.
 	// socket.io defaults maxHttpBufferSize to 1MB; a full-scene broadcast on a
 	// busy canvas exceeds that and the server drops the sender's connection
 	// (excalidraw-collaboration#73). Raise it so large scenes are relayed.
@@ -52,7 +55,7 @@ func setupSocketIO(corsOrigin string, maxHTTPBufferSize int) *socketio.Server {
 		if !ok {
 			return
 		}
-		handleSocketConnection(io, s)
+		handleSocketConnection(io, s, coordinator)
 	})
 
 	return io
@@ -60,17 +63,42 @@ func setupSocketIO(corsOrigin string, maxHTTPBufferSize int) *socketio.Server {
 
 // handleSocketConnection wires up all the per-socket event handlers, matching
 // the original server's connection handler.
-func handleSocketConnection(io *socketio.Server, s *socketio.Socket) {
+func handleSocketConnection(io *socketio.Server, s *socketio.Socket, coordinator *agentroom.Coordinator) {
+	// Membership claims outlive disconnecting, while the adapter still holds
+	// the socket. roomMu protects the per-socket membership and closing state.
+	var joined map[string]struct{}
+	closing := false
 	// io.to(`${socket.id}`).emit("init-room")
 	s.Emit("init-room")
 
 	s.On("join-room", func(args ...any) {
-		roomID, ok := args[0].(string)
-		if !ok {
+		if len(args) == 0 {
 			return
 		}
+		roomID, ok := args[0].(string)
+		if !ok || !coordinator.BeginLegacyUse(roomID) {
+			return
+		}
+		retained := false
+		defer func() {
+			if !retained {
+				coordinator.EndLegacyUse(roomID)
+			}
+		}()
 		roomMu.Lock()
 		defer roomMu.Unlock()
+		if closing {
+			return
+		}
+		if coordinator != nil {
+			if joined == nil {
+				joined = make(map[string]struct{})
+			}
+			if _, present := joined[roomID]; !present {
+				joined[roomID] = struct{}{}
+				retained = true
+			}
+		}
 
 		s.Join(socketio.Room(roomID))
 
@@ -94,29 +122,29 @@ func handleSocketConnection(io *socketio.Server, s *socketio.Socket) {
 		})
 	})
 
-	s.On("server-broadcast", func(args ...any) {
-		roomID, data, iv, ok := parseBroadcastArgs(args)
-		if !ok {
-			return
+	broadcast := func(volatile bool) func(...any) {
+		return func(args ...any) {
+			roomID, data, iv, ok := parseBroadcastArgs(args)
+			if !ok || !coordinator.BeginLegacyUse(roomID) {
+				return
+			}
+			defer coordinator.EndLegacyUse(roomID)
+			if volatile {
+				s.Volatile().Broadcast().To(socketio.Room(roomID)).Emit("client-broadcast", data, iv)
+			} else {
+				s.Broadcast().To(socketio.Room(roomID)).Emit("client-broadcast", data, iv)
+			}
 		}
-		// socket.broadcast.to(roomID).emit("client-broadcast", encryptedData, iv)
-		s.Broadcast().To(socketio.Room(roomID)).Emit("client-broadcast", data, iv)
-	})
-
-	s.On("server-volatile-broadcast", func(args ...any) {
-		roomID, data, iv, ok := parseBroadcastArgs(args)
-		if !ok {
-			return
-		}
-		// socket.volatile.broadcast.to(roomID).emit("client-broadcast", encryptedData, iv)
-		s.Volatile().Broadcast().To(socketio.Room(roomID)).Emit("client-broadcast", data, iv)
-	})
+	}
+	s.On("server-broadcast", broadcast(false))
+	s.On("server-volatile-broadcast", broadcast(true))
 
 	s.On("user-follow", func(args ...any) {
 		payload, ok := parseFollowPayload(args)
-		if !ok {
+		if !ok || !coordinator.BeginLegacyUse(payload.UserToFollow.SocketID) {
 			return
 		}
+		defer coordinator.EndLegacyUse(payload.UserToFollow.SocketID)
 		roomMu.Lock()
 		defer roomMu.Unlock()
 
@@ -138,8 +166,9 @@ func handleSocketConnection(io *socketio.Server, s *socketio.Socket) {
 	})
 
 	s.On("disconnecting", func(_ ...any) {
+		var unfollow []string
 		roomMu.Lock()
-		defer roomMu.Unlock()
+		closing = true
 
 		for _, room := range s.Rooms().Keys() {
 			roomName := string(room)
@@ -159,11 +188,26 @@ func handleSocketConnection(io *socketio.Server, s *socketio.Socket) {
 				}
 
 				if isFollowRoom && len(others) == 0 {
-					// io.to(followedSocketId).emit("broadcast-unfollow")
-					followedID := strings.TrimPrefix(roomName, followRoomPrefix)
-					io.To(socketio.Room(followedID)).Emit("broadcast-unfollow")
+					unfollow = append(unfollow, strings.TrimPrefix(roomName, followRoomPrefix))
 				}
 			})
+		}
+		roomMu.Unlock()
+		for _, id := range unfollow {
+			if coordinator.BeginLegacyUse(id) {
+				io.To(socketio.Room(id)).Emit("broadcast-unfollow")
+				coordinator.EndLegacyUse(id)
+			}
+		}
+	})
+
+	s.On("disconnect", func(_ ...any) {
+		roomMu.Lock()
+		memberships := joined
+		joined = nil
+		roomMu.Unlock()
+		for id := range memberships {
+			coordinator.EndLegacyUse(id)
 		}
 	})
 }

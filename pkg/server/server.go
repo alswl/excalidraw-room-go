@@ -22,8 +22,9 @@ func New(cfg config.Config) *Server {
 	router := chi.NewRouter()
 	router.Use(requestID, requestLogger, recovery)
 
+	var coordinator *agentroom.Coordinator
 	if cfg.AgentRoomCreateToken != "" {
-		coordinator := agentroom.NewCoordinator(cfg.AgentRoomCreateToken)
+		coordinator = agentroom.NewCoordinator(cfg.AgentRoomCreateToken)
 		router.Post(agentroom.Path, coordinator.Create)
 		router.Get(agentroom.Path+"/{room}", coordinator.Room)
 		router.Put(agentroom.Path+"/{room}", coordinator.Room)
@@ -41,7 +42,7 @@ func New(cfg config.Config) *Server {
 	if maxBuf <= 0 {
 		maxBuf = config.DefaultMaxHTTPBufferSize
 	}
-	io := setupSocketIO(cfg.CORSOrigin, maxBuf)
+	io := setupSocketIO(cfg.CORSOrigin, maxBuf, coordinator)
 	sioHandler := io.ServeHandler(nil)
 	router.Handle("/socket.io/*", sioHandler)
 	router.Handle("/socket.io", sioHandler)

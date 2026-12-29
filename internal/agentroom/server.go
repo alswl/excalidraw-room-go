@@ -30,11 +30,45 @@ type Coordinator struct {
 	provision    [32]byte
 	mu           sync.Mutex
 	rooms        map[string]*room
+	legacyUses   map[string]int
 	outcomeBytes int
 }
 
 func NewCoordinator(token string) *Coordinator {
-	return &Coordinator{provision: sha256.Sum256([]byte(token)), rooms: make(map[string]*room)}
+	return &Coordinator{
+		provision:  sha256.Sum256([]byte(token)),
+		rooms:      make(map[string]*room),
+		legacyUses: make(map[string]int),
+	}
+}
+
+// BeginLegacyUse admits a membership or in-flight relay event for a room ID
+// that a strict room could claim. Each admission must be ended after use.
+// A nil coordinator is the default, legacy-only server.
+func (c *Coordinator) BeginLegacyUse(id string) bool {
+	if c == nil || !roomIDPattern.MatchString(id) {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, strict := c.rooms[id]; strict {
+		return false
+	}
+	c.legacyUses[id]++
+	return true
+}
+
+func (c *Coordinator) EndLegacyUse(id string) {
+	if c == nil || !roomIDPattern.MatchString(id) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.legacyUses[id] <= 1 {
+		delete(c.legacyUses, id)
+	} else {
+		c.legacyUses[id]--
+	}
 }
 
 func authorize(r *http.Request, expected [32]byte) bool {
@@ -90,8 +124,9 @@ func (c *Coordinator) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	_, exists := c.rooms[newRoom.Room]
+	occupied := exists || c.legacyUses[newRoom.Room] > 0
 	full := len(c.rooms) >= maxRooms
-	if !exists && !full {
+	if !occupied && !full {
 		c.rooms[newRoom.Room] = &room{
 			token: sha256.Sum256([]byte(newRoom.Token)), root: newRoom.Root,
 			receipts: make(map[string]receiptOutcome),
@@ -99,7 +134,7 @@ func (c *Coordinator) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Unlock()
 	switch {
-	case exists:
+	case occupied:
 		fail(w, http.StatusConflict, "CONFLICT")
 	case full:
 		fail(w, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED")
