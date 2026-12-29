@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/zishang520/engine.io-client-go/engine"
@@ -17,32 +18,41 @@ import (
 	socketparser "github.com/zishang520/socket.io-go-parser/v2/parser"
 )
 
-const legacyFrameLimit = 5 << 20
+const (
+	legacyFrameLimit   = 5 << 20
+	legacyWindowBytes  = 16 << 20
+	legacyWindowFrames = 256
+	legacyWatchWindow  = time.Minute
+	legacyWatchBytes   = 64 << 20
+	legacyWatchFrames  = 4096
+)
 
 // The stock Engine.IO WebSocket transport reads complete messages before any
 // size check. Keep its socket and wire parser, and bound the WebSocket read at
 // the connection. All deadlines are scoped to this observation.
 type legacyWebSocketBuilder struct {
-	ctx    context.Context
-	report func(string)
+	ctx       context.Context
+	report    func(string)
+	streaming bool
 }
 
 func (legacyWebSocketBuilder) Name() string { return "websocket" }
 
 func (b legacyWebSocketBuilder) New(s engine.Socket, opts engine.SocketOptionsInterface) engine.Transport {
 	ctx, cancel := context.WithCancel(b.ctx)
-	t := &legacyWebSocket{Transport: engine.NewTransport(s, opts), ctx: ctx, cancel: cancel, report: b.report}
+	t := &legacyWebSocket{Transport: engine.NewTransport(s, opts), ctx: ctx, cancel: cancel, report: b.report, streaming: b.streaming}
 	t.Prototype(t)
 	return t
 }
 
 type legacyWebSocket struct {
 	engine.Transport
-	ctx    context.Context
-	cancel context.CancelFunc
-	report func(string)
-	conn   atomic.Pointer[websocket.Conn]
-	write  sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelFunc
+	report    func(string)
+	streaming bool
+	conn      atomic.Pointer[websocket.Conn]
+	write     sync.Mutex
 }
 
 func (*legacyWebSocket) Name() string { return "websocket" }
@@ -76,15 +86,24 @@ func (t *legacyWebSocket) DoOpen() {
 		}
 		conn.SetReadLimit(legacyFrameLimit)
 		t.OnOpen()
-		total := 0
-		for frames := 0; frames < 256; frames++ {
+		frameLimit, byteLimit := legacyWindowFrames, legacyWindowBytes
+		if t.streaming {
+			frameLimit, byteLimit = legacyWatchFrames, legacyWatchBytes
+		}
+		window := time.Now().Add(legacyWatchWindow)
+		for frames, total := 0, 0; t.streaming || frames < frameLimit; {
 			kind, data, err := conn.ReadMessage()
 			if err != nil {
 				t.failed(err)
 				return
 			}
+			if t.streaming && !time.Now().Before(window) {
+				window = time.Now().Add(legacyWatchWindow)
+				frames, total = 0, 0
+			}
+			frames++
 			total += len(data)
-			if total > 16<<20 {
+			if frames > frameLimit || total > byteLimit {
 				break
 			}
 			buffer := types.NewBytesBuffer(data)
@@ -117,7 +136,11 @@ func (t *legacyWebSocket) Write(packets []*packet.Packet) {
 	t.SetWritable(false)
 	go func() {
 		if err := t.writePackets(packets); err != nil {
-			t.failed(err)
+			if t.streaming && t.ctx.Err() == nil {
+				t.report("DISCONNECTED")
+			} else {
+				t.failed(err)
+			}
 			return
 		}
 		t.SetWritable(true)
@@ -133,6 +156,9 @@ func (t *legacyWebSocket) writePackets(packets []*packet.Packet) error {
 		return net.ErrClosed
 	}
 	deadline, _ := t.ctx.Deadline()
+	if t.streaming && deadline.IsZero() {
+		deadline = time.Now().Add(5 * time.Second)
+	}
 	if err := conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}

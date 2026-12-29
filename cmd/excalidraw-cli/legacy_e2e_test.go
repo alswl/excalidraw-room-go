@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/zlib"
 	"context"
@@ -17,6 +18,7 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -50,7 +52,9 @@ func TestLegacyRoomCLI(t *testing.T) {
 	app := server.New(config.Config{StaticDir: dir, MaxHTTPBufferSize: 6 << 20})
 	defer func() { _ = app.Close() }()
 	var relayWrites atomic.Int32
-	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var trackWatchSocket atomic.Bool
+	watchSockets := make(chan net.Conn, 4)
+	relay := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.RequestURI, encodedKey) || r.Header.Get("Authorization") != "" {
 			t.Error("legacy invitation secret reached the relay HTTP request")
 		}
@@ -59,6 +63,16 @@ func TestLegacyRoomCLI(t *testing.T) {
 		}
 		app.Handler.ServeHTTP(w, r)
 	}))
+	relay.Config.ConnState = func(conn net.Conn, state http.ConnState) {
+		if state == http.StateHijacked && trackWatchSocket.Load() {
+			select {
+			case watchSockets <- conn:
+			default:
+				t.Error("too many unexpected watcher connections")
+			}
+		}
+	}
+	relay.Start()
 	defer relay.Close()
 
 	opts := socket.DefaultOptions()
@@ -110,24 +124,27 @@ func TestLegacyRoomCLI(t *testing.T) {
 	invite := writeInvite("legacy.invite", "#room="+room+","+encodedKey, 0600)
 	type legacyResult struct {
 		testResult
-		Profile      string                      `json:"profile"`
-		Source       string                      `json:"source"`
-		Scope        string                      `json:"observation_scope"`
-		First        bool                        `json:"first_in_room"`
-		Updates      int                         `json:"observed_updates"`
-		Buffered     int                         `json:"buffered_updates"`
-		AssetState   string                      `json:"asset_state"`
-		Missing      []string                    `json:"missing_file_ids"`
-		MissingRefs  []string                    `json:"images_without_file_id"`
-		ID           string                      `json:"id"`
-		Request      string                      `json:"request_id"`
-		Peer         string                      `json:"roster_peer"`
-		Attempted    bool                        `json:"attempted"`
-		Stored       string                      `json:"storage_state"`
-		MIME         string                      `json:"mime_type"`
-		Digest       string                      `json:"sha256"`
-		Bytes        int                         `json:"bytes"`
-		ElementMatch *agentroom.LegacyInspection `json:"match"`
+		Profile            string                      `json:"profile"`
+		Source             string                      `json:"source"`
+		Scope              string                      `json:"observation_scope"`
+		First              bool                        `json:"first_in_room"`
+		Updates            int                         `json:"observed_updates"`
+		Buffered           int                         `json:"buffered_updates"`
+		AssetState         string                      `json:"asset_state"`
+		Missing            []string                    `json:"missing_file_ids"`
+		MissingRefs        []string                    `json:"images_without_file_id"`
+		ID                 string                      `json:"id"`
+		Request            string                      `json:"request_id"`
+		Peer               string                      `json:"roster_peer"`
+		Attempted          bool                        `json:"attempted"`
+		Stored             string                      `json:"storage_state"`
+		MIME               string                      `json:"mime_type"`
+		Digest             string                      `json:"sha256"`
+		Bytes              int                         `json:"bytes"`
+		ElementMatch       *agentroom.LegacyInspection `json:"match"`
+		Roster             *agentroom.LegacyRoster     `json:"roster"`
+		RosterState        string                      `json:"roster_state"`
+		SceneAuthenticated bool                        `json:"scene_authenticated"`
 	}
 	run := func(args ...string) (legacyResult, int) {
 		t.Helper()
@@ -172,6 +189,191 @@ func TestLegacyRoomCLI(t *testing.T) {
 	observe := func(path, wait string, updates ...string) []string {
 		return append([]string{"scene", "list", "--legacy", "--server", relay.URL, "--invite-file", path, "--timeout", wait}, updates...)
 	}
+
+	t.Run("members_and_watch", func(t *testing.T) {
+		var sceneWrites atomic.Int32
+		_ = peer.On("client-broadcast", func(...any) { sceneWrites.Add(1) })
+		defer peer.RemoveAllListeners("client-broadcast")
+		beforeWrites := relayWrites.Load()
+		legacyRoom := func(command, path, timeout string, extra ...string) []string {
+			return append([]string{"room", command, "--legacy", "--server", relay.URL,
+				"--invite-file", path, "--timeout", timeout}, extra...)
+		}
+		base := check(0, "OK", observe(invite, "2s")...)
+		members := check(0, "OK", legacyRoom("members", invite, "2s")...)
+		if members.Roster == nil || members.Roster.Source != "relay_room_user_change" ||
+			members.Roster.Identity != "anonymous_socket" || !members.Roster.IncludesSelf ||
+			len(members.Roster.Sockets) != 2 || !slices.Contains(members.Roster.Sockets, peer.Id()) ||
+			!members.SceneAuthenticated || members.Source != "scene_init" || members.Document != nil {
+			t.Fatal("roster and scene authentication were not kept separate")
+		}
+		updateOnly := func() { send("SCENE_UPDATE", `[{"id":"partial","type":"ellipse","version":1,"versionNonce":7}]`) }
+		scenario.Store(&updateOnly)
+		unsynced := check(3, "UNSYNCED", legacyRoom("members", invite, "500ms")...)
+		if unsynced.RosterState != "observed" || unsynced.SceneAuthenticated || unsynced.State != "awaiting_initial" {
+			t.Fatal("an anonymous roster incorrectly authenticated the scene")
+		}
+		soloInvite := writeInvite("watch-solo.invite", "#room=aaaaabbbbbcccccddddd,"+encodedKey, 0600)
+		solo := check(3, "UNSYNCED", legacyRoom("members", soloInvite, "500ms")...)
+		if solo.Roster == nil || !solo.Roster.IncludesSelf || len(solo.Roster.Sockets) != 1 || solo.SceneAuthenticated {
+			t.Fatal("first-in-room and a self-only roster did not remain unsynced")
+		}
+		check(3, "UNSYNCED", legacyRoom("watch", invite, "500ms", "--count", "1")...)
+		scenario.Store(&original)
+		wrong := bytes.Clone(key)
+		wrong[0] ^= 1
+		wrongInvite := writeInvite("watch-wrong.invite", "#room="+room+","+base64.RawURLEncoding.EncodeToString(wrong), 0600)
+		check(4, "KEY_REJECTED", legacyRoom("members", wrongInvite, "2s")...)
+		check(4, "KEY_REJECTED", legacyRoom("watch", wrongInvite, "2s", "--count", "1")...)
+
+		type watchLine struct {
+			agentroom.LegacyWatchEvent
+			Protocol int    `json:"protocol"`
+			Code     string `json:"code"`
+		}
+		startWatch := func(args []string) (*exec.Cmd, func(string) watchLine) {
+			t.Helper()
+			cmd := exec.CommandContext(ctx, bin, args...)
+			out, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd.Stderr = os.Stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+			t.Logf("excalidraw-cli %v", args)
+			lines := make(chan string, 12)
+			go func() {
+				defer close(lines)
+				scanner := bufio.NewScanner(out)
+				scanner.Buffer(make([]byte, 4096), 6<<20)
+				for scanner.Scan() {
+					select {
+					case lines <- scanner.Text():
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+			return cmd, func(want string) watchLine {
+				t.Helper()
+				for {
+					select {
+					case line, ok := <-lines:
+						if !ok || strings.Contains(line, encodedKey) {
+							t.Fatal("watch ended early or exposed the key")
+						}
+						t.Log(line)
+						var event watchLine
+						if json.Unmarshal([]byte(line), &event) != nil || event.Protocol != 1 {
+							t.Fatal("invalid JSON watch event")
+						}
+						if event.Event == want {
+							return event
+						}
+						if event.Event != "roster" {
+							t.Fatalf("unexpected watch event %q, want %q", event.Event, want)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatalf("timed out waiting for %s", want)
+					}
+				}
+			}
+		}
+		joinedBefore := joins.Load()
+		trackWatchSocket.Store(true)
+		cmd, next := startWatch(legacyRoom("watch", invite, "2s", "--count", "3"))
+		snapshot := next("snapshot")
+		var firstSocket net.Conn
+		select {
+		case firstSocket = <-watchSockets:
+		case <-ctx.Done():
+			t.Fatal("watch socket was not captured")
+		}
+		if snapshot.Source != "scene_init" || !reflect.DeepEqual(snapshot.Document, base.Document) {
+			t.Fatal("watch did not start with the original authenticated scene")
+		}
+		update := func(version, x int) {
+			send("SCENE_UPDATE", fmt.Sprintf(`[{"id":"shape-original","type":"rectangle","version":%d,"versionNonce":42,"x":%d}]`, version, x))
+		}
+		update(2, 20)
+		changes := next("changes")
+		if string(byID(t, changes.Document)["shape-original"]["x"]) != "20" || joins.Load() != joinedBefore+1 {
+			t.Fatal("watch did not merge the change on its existing socket")
+		}
+		rejoined := make(chan struct{}, 1)
+		rejoinScenario := func() {
+			updateOnly()
+			select {
+			case rejoined <- struct{}{}:
+			default:
+			}
+		}
+		scenario.Store(&rejoinScenario)
+		if err := firstSocket.Close(); err != nil {
+			t.Fatal(err)
+		}
+		gap := next("gap")
+		if !gap.Gap || gap.Document != nil || gap.Roster != nil {
+			t.Fatal("gap reused stale scene or roster state")
+		}
+		select {
+		case <-rejoined:
+		case <-ctx.Done():
+			t.Fatal("watch did not reconnect")
+		}
+		trackWatchSocket.Store(false)
+		select {
+		case <-watchSockets:
+		case <-ctx.Done():
+			t.Fatal("reconnected watch socket was not captured")
+		}
+		time.Sleep(70 * time.Millisecond)
+		send("SCENE_INIT", `[{"id":"shape-original","type":"rectangle","version":3,"versionNonce":42,"x":30}]`)
+		resynced := next("resynced")
+		resumed := byID(t, resynced.Document)
+		if resynced.Source != "scene_init" || len(resumed) != 1 || string(resumed["shape-original"]["x"]) != "30" ||
+			joins.Load() != joinedBefore+2 {
+			t.Fatal("reconnect retained an early update or reused the old base")
+		}
+		update(4, 40)
+		if string(byID(t, next("changes").Document)["shape-original"]["x"]) != "40" {
+			t.Fatal("first change after reconnect was not merged")
+		}
+		update(5, 50)
+		if string(byID(t, next("changes").Document)["shape-original"]["x"]) != "50" {
+			t.Fatal("watch did not stay on the recovered socket")
+		}
+		terminal := next("")
+		if terminal.Code != "OK" || terminal.State != "watch_complete" {
+			t.Fatal("count did not complete the watch")
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		t.Log("watch count exit=0")
+		scenario.Store(&original)
+		cancelled, nextCancelled := startWatch(legacyRoom("watch", invite, "2s"))
+		nextCancelled("snapshot")
+		if err := cancelled.Process.Signal(os.Interrupt); err != nil {
+			t.Fatal(err)
+		}
+		if event := nextCancelled(""); event.Code != "OK" || event.State != "watch_stopped" {
+			t.Fatal("SIGINT did not stop the watch")
+		}
+		if err := cancelled.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		t.Log("watch SIGINT exit=0")
+		after := check(0, "OK", observe(invite, "2s")...)
+		if !reflect.DeepEqual(base.Document, after.Document) || !reflect.DeepEqual(base.Tokens, after.Tokens) ||
+			sceneWrites.Load() != 0 || relayWrites.Load() != beforeWrites {
+			t.Fatal("membership or watch changed the original scene or sent writes")
+		}
+		t.Logf("application broadcasts=%d, HTTP writes=%d; original scene and tokens preserved", sceneWrites.Load(), relayWrites.Load()-beforeWrites)
+	})
 
 	t.Run("get_observed_element", func(t *testing.T) {
 		var sceneWrites atomic.Int32

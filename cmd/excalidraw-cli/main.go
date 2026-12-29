@@ -76,9 +76,11 @@ excalidraw-cli room create --server URL --create-token-file PATH --invite-out PA
 excalidraw-cli room join --server URL --invite-file PATH [--session-out PATH]
 excalidraw-cli room join --legacy --server URL --invite-file PATH [--timeout DURATION]
 excalidraw-cli room status|members --server URL --invite-file PATH
+excalidraw-cli room members --legacy --server URL --invite-file PATH [--timeout DURATION]
 excalidraw-cli room reconnect --server URL --invite-file PATH --session-file PATH [--request-id ID [--request-scope room|actor]]
 excalidraw-cli room leave --server URL --invite-file PATH --session-file PATH
 excalidraw-cli room watch --server URL --invite-file PATH --session-file PATH [--count N]
+excalidraw-cli room watch --legacy --server URL --invite-file PATH [--timeout DURATION] [--count N]
 excalidraw-cli session serve --server URL --invite-file PATH --session-file PATH [--count N]
 excalidraw-cli scene list --server URL --invite-file PATH
 excalidraw-cli scene list --legacy --server URL --invite-file PATH [--timeout DURATION] [--updates N]
@@ -124,10 +126,12 @@ func run(args []string) (response, error) {
 	var legacy bool
 	var timeout time.Duration
 	var target, sessionFile string
-	if command == "room join" || command == "scene list" || command == "scene get" || command == "scene apply" || command == "asset get" || command == "asset add" {
+	if command == "room join" || command == "room members" || command == "room watch" || command == "scene list" ||
+		command == "scene get" || command == "scene apply" || command == "asset get" || command == "asset add" {
 		options.BoolVar(&legacy, "legacy", false, "")
 	}
-	if command == "room join" || command == "scene list" || command == "scene get" || command == "scene apply" || command == "request status" {
+	if command == "room join" || command == "room members" || command == "room watch" || command == "scene list" ||
+		command == "scene get" || command == "scene apply" || command == "request status" {
 		options.DurationVar(&timeout, "timeout", 0, "")
 	}
 	if command == "scene apply" || command == "request status" {
@@ -219,6 +223,15 @@ func run(args []string) (response, error) {
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 {
 			return invalid()
 		}
+		if legacy {
+			if timeout == 0 && flagProvided(options, "timeout") {
+				return invalid()
+			}
+			return legacyMembers(*endpoint, *invitePath, timeout)
+		}
+		if flagProvided(options, "timeout") {
+			return invalid()
+		}
 		return sessionCommand(*endpoint, *invitePath, "", "members", "", 0, false)
 	case "room reconnect", "room leave", "room watch", "session serve":
 		session := options.String("session-file", "", "")
@@ -229,7 +242,17 @@ func run(args []string) (response, error) {
 		if command == "session serve" {
 			action = "watch"
 		}
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *session == "" || *count < 0 ||
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *count < 0 {
+			return invalid()
+		}
+		if legacy {
+			if flagProvided(options, "session-file") || flagProvided(options, "request-id") ||
+				flagProvided(options, "request-scope") || (timeout == 0 && flagProvided(options, "timeout")) {
+				return invalid()
+			}
+			return watchLegacyRoom(*endpoint, *invitePath, timeout, *count)
+		}
+		if *session == "" || flagProvided(options, "timeout") ||
 			(*request != "" && action != "reconnect") || (*count > 0 && action != "watch") ||
 			(*requestScope != "room" && (*requestScope != "actor" || *request == "")) {
 			return invalid()

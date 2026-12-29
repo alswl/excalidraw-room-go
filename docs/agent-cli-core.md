@@ -38,13 +38,22 @@ Legacy reads use no strict epoch, commit revision, local session journal or brow
 
 ### Legacy roster and subscription boundary
 
-The relay's `room-user-change` roster identifies sockets in the current relay view. An authenticated scene frame establishes shared-key possession by a sender, while the legacy broadcast gives the observer no authenticated mapping from that sender to a roster socket or an Agent identity. A future roster view can report anonymous relay sockets with their source and connection state. Durable membership and strict browser confirmation require their own evidence.
+Use an existing browser room with a peer that can supply an authenticated INIT.
 
-A future subscription should expose disconnection and gaps, discard stale connection-local state, and rejoin with a fresh authenticated INIT before accepting updates again. The legacy relay supplies no durable cursor or replay guarantee. If fresh INIT is missing, remain unsynced. The loopback fixtures below cover transport roster changes and authenticated observation separately.
+```sh
+excalidraw-cli room members --legacy --server "$relay" --invite-file "$legacy_invite" --timeout 5s
+excalidraw-cli room watch --legacy --server "$relay" --invite-file "$legacy_invite" --count 3
+```
+
+`room members` waits for a relay roster and an authenticated scene INIT. The `roster` identifies its source as `relay_room_user_change` and its identity scope as `anonymous_socket`. It reports the observed socket IDs and whether the command's temporary socket appears in the list. `scene_authenticated` describes the independent scene observation. A shared-key frame provides no authenticated mapping from its sender to a relay socket or Agent identity. A roster without authenticated INIT returns `UNSYNCED` (exit 3). An authenticated INIT without a roster returns `roster_state: unavailable` and `UNCONFIRMED` (exit 6). A failed frame authentication returns `KEY_REJECTED` (exit 4).
+
+`room watch` keeps one read-only socket per connection and emits JSON lines. `snapshot` carries the authenticated initial document. `changes` carries the full reconciled document after an accepted change. `roster` carries an updated relay view when available. The command discards UPDATE before INIT. A disconnect emits `gap: true` with no retained scene or roster. The command tries up to three reconnects for that gap and emits `resynced` only after a fresh authenticated INIT on the new socket. The new snapshot replaces the previous view. The relay provides no durable cursor or replay guarantee. Authentication errors and protocol limits terminate the watch.
+
+Omit `--count` for continuous observation. A positive count stops after that many `changes` events. Ctrl-C ends the watch and closes the socket. `--timeout` defaults to five seconds and bounds initialization on each connection. The watch limits each WebSocket frame to 5 MiB and each one-minute connection window to 4,096 frames or 64 MiB. One-shot reads retain their original observation budgets. The loopback tests cover anonymous roster, cold start, socket interruption, fresh INIT, multiple updates and cancellation without sending a scene write.
 
 ```sh
 ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -v -run '^TestSocketIO(Rooms|Disconnect)$' ./pkg/server
-ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -v -run '^TestLegacyRoomCLI$/^get_observed_element$' ./cmd/excalidraw-cli
+ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -v -run '^TestLegacyRoomCLI$/^(get_observed_element|members_and_watch)$' ./cmd/excalidraw-cli
 ```
 
 ### Preview and observe a legacy edit

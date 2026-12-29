@@ -167,6 +167,10 @@ type legacyConnection struct {
 
 func openLegacyConnection(endpoint, room string, timeout time.Duration, roster bool) *legacyConnection {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return startLegacyConnection(ctx, cancel, endpoint, room, timeout, roster, false)
+}
+
+func startLegacyConnection(ctx context.Context, cancel context.CancelFunc, endpoint, room string, timeout time.Duration, roster, streaming bool) *legacyConnection {
 	connection := &legacyConnection{ctx: ctx, cancel: cancel}
 	failures := make(chan string, 1)
 	report := func(code string) {
@@ -189,7 +193,7 @@ func openLegacyConnection(endpoint, room string, timeout time.Duration, roster b
 	opts.SetReconnection(false)
 	opts.SetUpgrade(false)
 	opts.SetTimeout(timeout + time.Second)
-	opts.SetTransports(types.NewSet[engine.TransportCtor](&legacyWebSocketBuilder{ctx, report}))
+	opts.SetTransports(types.NewSet[engine.TransportCtor](&legacyWebSocketBuilder{ctx, report, streaming}))
 	opts.SetParser(legacyOrderedParser{Parser: socketparser.NewParser(), event: onEvent, roster: roster})
 	s := socket.NewManager(endpoint, opts).Socket("/", opts)
 	_ = s.On("init-room", func(...any) {
@@ -308,28 +312,39 @@ type legacyScene struct {
 }
 
 func (s *legacyScene) merge(elements []Element) error {
+	_, err := s.mergeChanged(elements)
+	return err
+}
+
+func (s *legacyScene) mergeChanged(elements []Element) (bool, error) {
 	next := slices.Clone(s.elements)
 	offsets := maps.Clone(s.offsets)
+	changed := false
 	for _, incoming := range elements {
 		id := field[string](incoming, "id")
 		if i, found := offsets[id]; found {
 			if legacyNewer(next[i], incoming) {
 				next[i] = incoming
+				changed = true
 			}
 			continue
 		}
 		if len(next) >= maxElements {
-			return &Failure{"LIMIT_EXCEEDED"}
+			return false, &Failure{"LIMIT_EXCEEDED"}
 		}
 		offsets[id] = len(next)
 		next = append(next, incoming)
+		changed = true
+	}
+	if !changed {
+		return false, nil
 	}
 	data, err := json.Marshal(next)
 	if err != nil || len(data) > legacyFrameLimit {
-		return &Failure{"LIMIT_EXCEEDED"}
+		return false, &Failure{"LIMIT_EXCEEDED"}
 	}
 	s.elements, s.offsets = next, offsets
-	return nil
+	return changed, nil
 }
 
 func legacyNewer(current, incoming Element) bool {
