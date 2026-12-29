@@ -106,15 +106,35 @@ The opt-in coordinator serves the following endpoints under `/agent/v1/rooms/{ro
 
 | Method and suffix | Authorization and contract |
 | --- | --- |
-| `POST` | Provision operator. Send `epoch`, `ttl_seconds` (1–900), and at least one of `read` or `attest`. The private response carries the opaque token, epoch and expiry. Issuing again for that target rotates the token and fences the previous bearer. |
+| `POST` | Provision operator. Send `epoch`, `ttl_seconds` (1–900), and at least one of `read` or `attest`. Set `write: true` with `read: true` to opt into conditional writes. The private response carries the opaque token, epoch and expiry. Issuing again for that target rotates the token and fences the previous bearer. |
 | `DELETE` | Provision operator. Send `epoch` to revoke the target's active credential. Retained reports remain historical evidence. |
-| `GET /head` | Target with `read`. Returns the encrypted root and the original commit metadata for that exact head. The initial root has no commit record. |
+| `GET /head` | Target with `read`. Returns the encrypted root and original Agent commit metadata when the exact head came from an Agent. The initial root and browser-origin heads omit Agent commit metadata. |
 | `PUT /applications/{request}` | Target with `attest`. Submit `commit` (`id`, `digest`, `epoch`, `revision`, `proposal`) and `sealed` (base64). The first report must match the current committed head. Only the identical report can be replayed while retained. |
 | `GET /applications/{request}` | Shared Agent room bearer or the named target with `attest`. Returns the stored opaque report. Missing or expired reports return HTTP 404 with `UNCONFIRMED`. |
 
 The report uses the same random-nonce AES-GCM envelope as the strict root. The UTF-8 associated data is `agent-room/v1/{room}/{epoch}/{revision}/browser-apply/{target}/{id}/{digest}/{proposal}`, where `proposal` is the SHA-256 of the committed encrypted root bytes. The sealed JSON contains `scene: "applied"` and `assets: "ready" | "none" | "unavailable"`. The target must authenticate the root, apply the committed snapshot, read its canvas back and check required resources before producing a report. The coordinator authenticates the admitted bearer and checks the visible commit tuple. The reader authenticates the sealed result and requires `ready` for requests that need assets. Shared-key possession and transport acknowledgment alone supply neither target authorization nor application evidence.
 
-The Go `WaitBrowserApplication` helper reads the separate application ledger within the caller's deadline, capped at 30 seconds. Missing evidence remains `UNCONFIRMED` alongside the known room commit. This slice permits eight active target grants and 64 retained application reports per room, with reports retained for up to 15 minutes from the original commit. A target keeps the first report unchanged during that window. A new report for an advanced head remains unresolved. Instances retain this state in memory. The CLI supports [named target selection and read-only status recovery](agent-cli-core.md#confirm-an-edit-at-a-named-browser-target). The browser adapter, scoped browser CAS writes and later-head equivalence still require integration. Synthetic target tests validate the protocol and resource readback path. Real browser painting and persistence require separate evidence.
+The Go `WaitBrowserApplication` helper reads the separate application ledger within the caller's deadline, capped at 30 seconds. Missing evidence remains `UNCONFIRMED` alongside the known room commit. The coordinator permits eight active target grants and 64 retained application reports per room, with reports retained for up to 15 minutes from the original commit. A target keeps the first report unchanged during that window. A new report for an advanced head remains unresolved. Instances retain this state in memory. The CLI supports [named target selection and read-only status recovery](agent-cli-core.md#confirm-an-edit-at-a-named-browser-target) for Agent commits.
+
+#### Conditional writes by an admitted browser target
+
+The following routes also use `/agent/v1/rooms/{room}/browser/{target}`. They require the named target bearer with operator-granted `write` and `read` scopes. Responses use `Cache-Control: no-store`. Keep the bearer and head ticket out of URLs and evidence.
+
+| Method and suffix | Contract |
+| --- | --- |
+| `GET /writes/head` | Returns `root` (the existing encrypted root), `ticket`, and `expires_at`. The ticket is bound to the current head and credential, and lasts at most one minute. Rotation and revocation invalidate it for a new write. |
+| `PUT /writes` | Submit `ticket`, `base_revision`, `base_proposal` (SHA-256 of the encrypted base root bytes), and `commit` (strict `id`, `digest`, `epoch`, `revision`, `sealed` and encrypted `outcome`). The new revision must be exactly one above the base. The request has the existing 1 MiB JSON limit. A fresh commit returns 201. Repeating the same committed candidate returns 200 with the original receipt and outcome. |
+| `GET /writes/requests/{request}` | Returns the target's saved `target`, `receipt` and encrypted `outcome`. Unknown results are HTTP 404 `UNCONFIRMED`. A renewed writer for the same target can query its original outcome. |
+
+Authenticate and decrypt the retrieved root before deriving a candidate. The Go `PrepareBrowserWrite` helper does so, applies Core preconditions and preserves the raw document and embedded resources. Its intent digest and allocated IDs include the writer namespace. The outcome uses the strict encrypted outcome format with `/browser-writer/{target}` appended to the associated data. Use `VerifyBrowserWriteReceipt` to reconcile an exact submit response and `OpenBrowserWriteReceipt` to authenticate a status result. The coordinator verifies the bearer, ticket, base tuple and CAS, and treats ciphertext as opaque. The ticket establishes possession of the authenticated head response. The admitted target remains responsible for decryption, projection and scene validation.
+
+A stale base returns `HEAD_MOVED`. Reread and revalidate the original intent before deriving a new candidate. An expired head ticket returns `SESSION_EXPIRED`. An epoch, base hash or ticket mismatch returns `UNSYNCED`. Invalid authorization returns `ACCESS_DENIED`. A different candidate under an already committed request returns `REQUEST_ID_REUSED`; use the read-only status endpoint to recover its outcome. The same request ID can be used independently by different targets and by the existing Agent interface. The service keeps up to 64 browser commits per room until the in-memory epoch ends, alongside the existing Agent receipt slots and within the shared encrypted outcome byte budget. Unapplied or rejected candidates leave the scene untouched.
+
+Browser-origin commit results have a separate target-scoped ledger. The existing browser application receipt endpoint still attests Agent commits. Connecting browser-origin commits to observer application receipts, later-head equivalence, browser painting, persistence, and old room migration remain integration work. The following test uses a synthetic target and a real CLI reader.
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=45s -v -run '^TestBrowserWriteCLI$' ./cmd/excalidraw-cli
+```
 
 ### Results and safety boundary
 

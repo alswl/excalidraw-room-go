@@ -39,6 +39,9 @@ func New(cfg config.Config) *Server {
 		router.Get(browser+"/head", coordinator.BrowserHead)
 		router.Get(browser+"/applications/{request}", coordinator.BrowserApplication)
 		router.Put(browser+"/applications/{request}", coordinator.BrowserApplication)
+		router.Get(browser+"/writes/head", coordinator.BrowserWriteHead)
+		router.Put(browser+"/writes", coordinator.BrowserWrite)
+		router.Get(browser+"/writes/requests/{request}", coordinator.BrowserWriteStatus)
 	}
 	setupHTTP(router, cfg.StaticDir)
 

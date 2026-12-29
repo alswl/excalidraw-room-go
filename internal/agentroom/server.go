@@ -199,9 +199,7 @@ func (c *Coordinator) commit(w http.ResponseWriter, r *http.Request, room *room)
 	if !decodeBody(w, r, &change) {
 		return
 	}
-	digest, err := hex.DecodeString(change.Digest)
-	if err != nil || len(digest) != 32 || !requestPattern.MatchString(change.ID) || len(change.Sealed) < 28 ||
-		(len(change.Outcome) != 0 && len(change.Outcome) < 28) {
+	if !change.valid() {
 		fail(w, http.StatusBadRequest, "INVALID_INPUT")
 		return
 	}
@@ -211,6 +209,12 @@ func (c *Coordinator) commit(w http.ResponseWriter, r *http.Request, room *room)
 		return
 	}
 	writeReceipt(w, r, status, result)
+}
+
+func (c Commit) valid() bool {
+	digest, err := hex.DecodeString(c.Digest)
+	return err == nil && len(digest) == 32 && requestPattern.MatchString(c.ID) && len(c.Sealed) >= 28 &&
+		(len(c.Outcome) == 0 || len(c.Outcome) >= 28)
 }
 
 func writeReceipt(w http.ResponseWriter, r *http.Request, status int, result receiptOutcome) {
@@ -235,20 +239,37 @@ func (c *Coordinator) record(room *room, change Commit) (receiptOutcome, int, st
 		}
 		return prior, http.StatusOK, ""
 	}
+	return c.advanceRoom(room, change, "", "")
+}
+
+// advanceRoom is the shared CAS for both strict write profiles. The caller
+// holds c.mu and has already checked epoch, admission and request replay.
+func (c *Coordinator) advanceRoom(room *room, change Commit, target, baseProposal string) (receiptOutcome, int, string) {
 	if change.Revision != room.root.Revision+1 {
 		return receiptOutcome{}, http.StatusConflict, "HEAD_MOVED"
 	}
-	if len(room.receipts) >= maxReceipts || len(change.Outcome) > maxOutcomeBytes-c.outcomeBytes {
+	full := len(room.receipts) >= maxReceipts
+	if target != "" {
+		full = len(room.browsers.writes) >= maxBrowserWrites
+	}
+	if full || len(change.Outcome) > maxOutcomeBytes-c.outcomeBytes {
 		return receiptOutcome{}, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED"
 	}
 	result := receiptOutcome{
 		Receipt: Receipt{ID: change.ID, Digest: change.Digest, Epoch: change.Epoch,
 			Revision: change.Revision, Proposal: change.proposal()},
-		Outcome: change.Outcome,
+		Outcome: change.Outcome, baseProposal: baseProposal,
 	}
 	room.root = change.Root
 	room.headID, room.headAt = change.ID, time.Now()
-	room.receipts[change.ID] = result
+	if target == "" {
+		room.receipts[change.ID] = result
+	} else {
+		if room.browsers.writes == nil {
+			room.browsers.writes = make(map[browserApplicationKey]receiptOutcome)
+		}
+		room.browsers.writes[browserApplicationKey{target, change.ID}] = result
+	}
 	c.outcomeBytes += len(change.Outcome)
 	room.presence.emit("scene", "", change.Revision)
 	return result, http.StatusCreated, ""

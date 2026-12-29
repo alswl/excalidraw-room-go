@@ -25,11 +25,14 @@ type browserGrant struct {
 	expires time.Time
 	read    bool
 	attest  bool
+	write   bool
+	head    browserHeadProof
 }
 
 type browserState struct {
 	grants   map[string]browserGrant
 	receipts map[browserApplicationKey]storedBrowserEvidence
+	writes   map[browserApplicationKey]receiptOutcome
 }
 
 type browserApplicationKey struct {
@@ -46,6 +49,7 @@ type browserGrantInput struct {
 	TTLSeconds int    `json:"ttl_seconds,omitempty"`
 	Read       bool   `json:"read,omitempty"`
 	Attest     bool   `json:"attest,omitempty"`
+	Write      bool   `json:"write,omitempty"`
 }
 
 type browserCredential struct {
@@ -84,7 +88,7 @@ func (c *Coordinator) ManageBrowser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodDelete {
-		if input.TTLSeconds != 0 || input.Read || input.Attest {
+		if input.TTLSeconds != 0 || input.Read || input.Attest || input.Write {
 			fail(w, http.StatusBadRequest, "INVALID_INPUT")
 			return
 		}
@@ -95,13 +99,14 @@ func (c *Coordinator) ManageBrowser(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if input.TTLSeconds < 1 || input.TTLSeconds > int(browserCredentialTTL/time.Second) || (!input.Read && !input.Attest) {
+	if input.TTLSeconds < 1 || input.TTLSeconds > int(browserCredentialTTL/time.Second) ||
+		(!input.Read && !input.Attest) || (input.Write && !input.Read) {
 		fail(w, http.StatusBadRequest, "INVALID_INPUT")
 		return
 	}
 	token := base64.RawURLEncoding.EncodeToString(randBytes(32))
 	grant := browserGrant{epoch: input.Epoch, token: sha256.Sum256([]byte(token)),
-		read: input.Read, attest: input.Attest}
+		read: input.Read, attest: input.Attest, write: input.Write}
 	expires, status, code := c.issueBrowser(id, target, grant, time.Duration(input.TTLSeconds)*time.Second)
 	if code != "" {
 		fail(w, status, code)
@@ -150,15 +155,19 @@ func (c *Coordinator) revokeBrowser(id, target, epoch string) bool {
 // browserAllowed is called with the room state locked. It does not accept the
 // room bearer or provision bearer in place of the issued target credential.
 func browserAllowed(r *http.Request, room *room, target string, attest bool, now time.Time) bool {
+	grant, ok := browserAuthorization(r, room, target, now)
+	if attest {
+		return ok && grant.attest
+	}
+	return ok && grant.read
+}
+
+func browserAuthorization(r *http.Request, room *room, target string, now time.Time) (browserGrant, bool) {
 	if room == nil {
-		return false
+		return browserGrant{}, false
 	}
 	grant, ok := room.browsers.grants[target]
-	scope := grant.read
-	if attest {
-		scope = grant.attest
-	}
-	return ok && scope && grant.epoch == room.root.Epoch && now.Before(grant.expires) && authorize(r, grant.token)
+	return grant, ok && grant.epoch == room.root.Epoch && now.Before(grant.expires) && authorize(r, grant.token)
 }
 
 func (c *Coordinator) BrowserHead(w http.ResponseWriter, r *http.Request) {
@@ -170,7 +179,7 @@ func (c *Coordinator) BrowserHead(w http.ResponseWriter, r *http.Request) {
 	var snapshot BrowserSnapshot
 	if allowed {
 		snapshot.Root = room.root
-		if head, present := room.receipts[room.headID]; present {
+		if head, present := room.receipts[room.headID]; present && head.Revision == room.root.Revision {
 			snapshot.Commit = &head.Receipt
 		}
 	}
@@ -256,7 +265,7 @@ func (c *Coordinator) recordBrowserApplication(r *http.Request, id string, key b
 		return BrowserEvidence{}, http.StatusConflict, "CONFLICT"
 	}
 	expires := room.headAt.Add(browserEvidenceTTL)
-	if room.headID != key.request || !now.Before(expires) {
+	if saved.Revision != room.root.Revision || room.headID != key.request || !now.Before(expires) {
 		return BrowserEvidence{}, http.StatusConflict, "UNCONFIRMED"
 	}
 	if len(receipts) >= maxBrowserReceipts {
