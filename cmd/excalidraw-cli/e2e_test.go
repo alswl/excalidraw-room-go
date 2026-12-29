@@ -40,11 +40,8 @@ type testResult struct {
 	Image    agentroom.ImageResult `json:"image"`
 }
 
-func TestAgentRoomCLI(t *testing.T) {
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "excalidraw-cli")
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+func buildTestCLI(t *testing.T, ctx context.Context, bin string) string {
+	t.Helper()
 	build := []string{"build", "-buildvcs=false", "-o", bin}
 	stampedCommit := "unknown"
 	if output, err := exec.CommandContext(ctx, "git", "rev-parse", "HEAD").Output(); err == nil {
@@ -55,6 +52,16 @@ func TestAgentRoomCLI(t *testing.T) {
 	if output, err := exec.CommandContext(ctx, "go", build...).CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v\n%s", err, output)
 	}
+
+	return stampedCommit
+}
+
+func TestAgentRoomCLI(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "excalidraw-cli")
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	stampedCommit := buildTestCLI(t, ctx, bin)
 
 	createToken := strings.Repeat("T", 43)
 	app := server.New(config.Config{AgentRoomCreateToken: createToken, StaticDir: dir})

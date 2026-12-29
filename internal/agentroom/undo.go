@@ -109,26 +109,31 @@ func (d Document) undo(request string, record UndoRecord) (Change, error) {
 		return Change{}, &Failure{"CONFLICT"}
 	}
 	tokens := Tokens(elements)
+	updates := make(map[string]Element, len(record.Elements))
 	affected := make([]string, 0, len(record.Elements))
 	for _, inverse := range record.Elements {
 		token := tokens[inverse.ID]
 		if token == "" || token != inverse.After {
 			return Change{}, Conflict{inverse.ID, inverse.After, token}
 		}
-		element := current[inverse.ID]
+		var element Element
 		if inverse.Before == nil {
+			element = maps.Clone(current[inverse.ID])
 			put(element, "isDeleted", true)
 		} else {
-			previous := maps.Clone(inverse.Before)
-			put(previous, "version", field[int](element, "version"))
-			current[inverse.ID] = previous
-			element = previous
+			element = maps.Clone(inverse.Before)
+			put(element, "version", field[int](current[inverse.ID], "version"))
 		}
 		if err := advanceElement(element, request); err != nil {
 			return Change{}, err
 		}
+		updates[inverse.ID] = element
 		affected = append(affected, inverse.ID)
 	}
+	if err := checkUndoFrameClosure(current, updates); err != nil {
+		return Change{}, err
+	}
+	maps.Copy(current, updates)
 	order := elementIDs(elements)
 	if len(record.AfterOrder) != 0 {
 		order = slices.Clone(record.BeforeOrder)
@@ -143,6 +148,35 @@ func (d Document) undo(request string, record UndoRecord) (Change, error) {
 	}
 	put(d, "elements", elements)
 	return Change{Affected: affected}, nil
+}
+
+func checkUndoFrameClosure(current, updates map[string]Element) error {
+	// Frame membership lives on the child. Adding a member can leave the
+	// parent's token unchanged, so examine incoming references as well.
+	projected := func(id string) Element {
+		if element, ok := updates[id]; ok {
+			return element
+		}
+		return current[id]
+	}
+	for id := range current {
+		member := projected(id)
+		parentID := field[string](member, "frameId")
+		if parentID == "" || field[bool](member, "isDeleted") ||
+			(updates[id] == nil && updates[parentID] == nil) {
+			continue
+		}
+		seen := map[string]bool{id: true}
+		for parentID != "" {
+			parent := projected(parentID)
+			if seen[parentID] || field[string](parent, "type") != "frame" || field[bool](parent, "isDeleted") {
+				return &Failure{"CONFLICT"}
+			}
+			seen[parentID] = true
+			parentID = field[string](parent, "frameId")
+		}
+	}
+	return nil
 }
 
 func (i Invite) SealUndo(record UndoRecord) ([]byte, error) {
