@@ -76,7 +76,7 @@ excalidraw-cli scene list --server URL --invite-file PATH
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--dry-run | --confirm room [--history PATH]]
 excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID --confirm room
 excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID [--replace] [--dry-run | --confirm TOKEN]
-excalidraw-cli scene export --server URL --invite-file PATH --output PATH [--format excalidraw]
+excalidraw-cli scene export --server URL --invite-file PATH --output PATH [--format excalidraw|png|svg]
 excalidraw-cli request status --server URL --invite-file PATH --id ID`
 
 func run(args []string) (response, error) {
@@ -154,10 +154,11 @@ func run(args []string) (response, error) {
 	case "scene export":
 		output := options.String("output", "", "")
 		format := options.String("format", "excalidraw", "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *output == "" || *format != "excalidraw" {
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *output == "" ||
+			!slices.Contains([]string{"excalidraw", "png", "svg"}, *format) {
 			return invalid()
 		}
-		return sceneExport(*endpoint, *invitePath, *output)
+		return sceneExport(*endpoint, *invitePath, *output, *format)
 	case "scene apply":
 		input := options.String("input", "", "")
 		dryRun := options.Bool("dry-run", false, "")

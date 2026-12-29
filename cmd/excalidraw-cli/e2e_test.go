@@ -26,17 +26,18 @@ import (
 )
 
 type testResult struct {
-	Commit   string             `json:"commit"`
-	Code     string             `json:"code"`
-	State    string             `json:"state"`
-	Revision uint64             `json:"revision"`
-	Repeated bool               `json:"repeated"`
-	Receipt  agentroom.Receipt  `json:"receipt"`
-	Change   agentroom.Change   `json:"change"`
-	Tokens   map[string]string  `json:"tokens"`
-	Document agentroom.Document `json:"document"`
-	Member   string             `json:"member"`
-	Presence agentroom.Presence `json:"presence"`
+	Commit   string                `json:"commit"`
+	Code     string                `json:"code"`
+	State    string                `json:"state"`
+	Revision uint64                `json:"revision"`
+	Repeated bool                  `json:"repeated"`
+	Receipt  agentroom.Receipt     `json:"receipt"`
+	Change   agentroom.Change      `json:"change"`
+	Tokens   map[string]string     `json:"tokens"`
+	Document agentroom.Document    `json:"document"`
+	Member   string                `json:"member"`
+	Presence agentroom.Presence    `json:"presence"`
+	Image    agentroom.ImageResult `json:"image"`
 }
 
 func TestAgentRoomCLI(t *testing.T) {
@@ -270,6 +271,7 @@ func TestAgentRoomCLI(t *testing.T) {
 	verifyMovedArrow(t, aBeforeMove.Document, bFinal.Document, source, target)
 	exerciseEditing(t, run, batch, read, a, b, bFinal, source, target)
 	exerciseAssets(t, run, write, batch, read, a, b, dir)
+	exerciseRender(t, run, dir, tokenPath)
 	exerciseSessions(t, ctx, run, batch, read, bin, svc.URL, a, b, dir, &dropBefore, &dropReceipt, &dropWatch, &gate)
 	fresh := server.New(config.Config{AgentRoomCreateToken: createToken, StaticDir: dir})
 	defer func() { _ = fresh.Close() }()

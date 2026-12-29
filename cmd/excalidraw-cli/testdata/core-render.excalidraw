@@ -1,0 +1,101 @@
+{
+  "type": "excalidraw",
+  "version": 2,
+  "appState": {
+    "viewBackgroundColor": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "label",
+      "type": "text",
+      "x": 16,
+      "y": 6,
+      "width": 160,
+      "height": 18,
+      "strokeColor": "#1e1e1e",
+      "fontSize": 20,
+      "text": "CORE & SAFE <A>"
+    },
+    {
+      "id": "node-a",
+      "type": "rectangle",
+      "x": 16,
+      "y": 36,
+      "width": 55,
+      "height": 46,
+      "backgroundColor": "#2255aa",
+      "strokeColor": "#16336b",
+      "strokeWidth": 2,
+      "boundElements": [
+        {
+          "id": "arrow",
+          "type": "arrow"
+        }
+      ]
+    },
+    {
+      "id": "node-b",
+      "type": "ellipse",
+      "x": 136,
+      "y": 36,
+      "width": 55,
+      "height": 46,
+      "backgroundColor": "#339955",
+      "strokeColor": "#204428",
+      "strokeWidth": 2,
+      "boundElements": [
+        {
+          "id": "arrow",
+          "type": "arrow"
+        }
+      ]
+    },
+    {
+      "id": "arrow",
+      "type": "arrow",
+      "x": 76,
+      "y": 59,
+      "width": 54,
+      "height": 0,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          54,
+          0
+        ]
+      ],
+      "endArrowhead": "arrow",
+      "strokeColor": "#1e1e1e",
+      "strokeWidth": 3,
+      "startBinding": {
+        "elementId": "node-a"
+      },
+      "endBinding": {
+        "elementId": "node-b"
+      }
+    },
+    {
+      "id": "sample-image",
+      "type": "image",
+      "x": 32,
+      "y": 104,
+      "width": 50,
+      "height": 30,
+      "fileId": "owned-checker",
+      "scale": [
+        1,
+        1
+      ]
+    }
+  ],
+  "files": {
+    "owned-checker": {
+      "id": "owned-checker",
+      "mimeType": "image/png",
+      "dataURL": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP4r+L+/64KAxADWQAzAAbVtG6sjQAAAABJRU5ErkJggg=="
+    }
+  }
+}

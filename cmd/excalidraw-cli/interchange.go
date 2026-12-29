@@ -25,7 +25,7 @@ func sceneImport(endpoint, invitePath, inputPath string, input agentroom.Import,
 	return mutationResult(input.ID, preview, receipt, change, repeated, err)
 }
 
-func sceneExport(endpoint, invitePath, output string) (response, error) {
+func sceneExport(endpoint, invitePath, output, format string) (response, error) {
 	client, invite, err := openRoom(endpoint, invitePath)
 	if err != nil {
 		return nil, err
@@ -34,12 +34,25 @@ func sceneExport(endpoint, invitePath, output string) (response, error) {
 	if err != nil {
 		return nil, err
 	}
+	result := response{"code": "OK", "revision": root.Revision, "format": format}
+	var data []byte
+	if format == "excalidraw" {
+		data, err = json.Marshal(doc)
+		data = append(data, '\n')
+	} else {
+		var info agentroom.ImageResult
+		data, info, err = agentroom.Render(doc, format)
+		result["image"] = info
+	}
+	if err != nil {
+		return nil, err
+	}
 	temp, err := os.CreateTemp(filepath.Dir(output), ".agent-export-*")
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = os.Remove(temp.Name()) }()
-	writeErr := json.NewEncoder(temp).Encode(doc)
+	_, writeErr := temp.Write(data)
 	closeErr := temp.Close()
 	if writeErr != nil {
 		return nil, writeErr
@@ -52,5 +65,5 @@ func sceneExport(endpoint, invitePath, output string) (response, error) {
 	if err := os.Link(temp.Name(), output); err != nil {
 		return nil, err
 	}
-	return response{"code": "OK", "revision": root.Revision, "format": "excalidraw"}, nil
+	return result, nil
 }
