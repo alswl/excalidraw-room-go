@@ -32,7 +32,7 @@ func TestBrowserAdmissionRetention(t *testing.T) {
 	expired := active.browsers.grants["target-0"]
 	expired.expires = time.Now().Add(-time.Second)
 	active.browsers.grants["target-0"] = expired
-	key := browserApplicationKey{"target-0", "edit"}
+	key := browserApplicationKey{target: "target-0", request: "edit"}
 	if _, status, code := coordinator.recordBrowserApplication(req, id, key, BrowserEvidence{}); status != http.StatusUnauthorized || code != "ACCESS_DENIED" {
 		t.Fatalf("expired bearer: HTTP %d %s", status, code)
 	}
@@ -46,13 +46,13 @@ func TestBrowserAdmissionRetention(t *testing.T) {
 	active.receipts = map[string]receiptOutcome{"edit": {Receipt: receipt}}
 	active.browsers.receipts = make(map[browserApplicationKey]storedBrowserEvidence)
 	for index := range maxBrowserReceipts {
-		prior := browserApplicationKey{"prior", strconv.Itoa(index)}
+		prior := browserApplicationKey{target: "prior", request: strconv.Itoa(index)}
 		active.browsers.receipts[prior] = storedBrowserEvidence{expires: time.Now().Add(time.Minute)}
 	}
 	if _, status, _ := coordinator.recordBrowserApplication(req, id, key, evidence); status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("evidence quota: HTTP %d", status)
 	}
-	prior := browserApplicationKey{"prior", "0"}
+	prior := browserApplicationKey{target: "prior", request: "0"}
 	active.browsers.receipts[prior] = storedBrowserEvidence{expires: time.Now().Add(-time.Second)}
 	if _, status, _ := coordinator.recordBrowserApplication(req, id, key, evidence); status != http.StatusCreated {
 		t.Fatalf("expired evidence did not free its slot: HTTP %d", status)

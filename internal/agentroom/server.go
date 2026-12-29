@@ -21,13 +21,14 @@ const (
 )
 
 type room struct {
-	token    [32]byte
-	root     Root
-	receipts map[string]receiptOutcome
-	presence presence
-	headID   string
-	headAt   time.Time
-	browsers browserState
+	token      [32]byte
+	root       Root
+	receipts   map[string]receiptOutcome
+	presence   presence
+	headID     string
+	headWriter string
+	headAt     time.Time
+	browsers   browserState
 }
 
 type Coordinator struct {
@@ -261,14 +262,14 @@ func (c *Coordinator) advanceRoom(room *room, change Commit, target, baseProposa
 		Outcome: change.Outcome, baseProposal: baseProposal,
 	}
 	room.root = change.Root
-	room.headID, room.headAt = change.ID, time.Now()
+	room.headID, room.headWriter, room.headAt = change.ID, target, time.Now()
 	if target == "" {
 		room.receipts[change.ID] = result
 	} else {
 		if room.browsers.writes == nil {
-			room.browsers.writes = make(map[browserApplicationKey]receiptOutcome)
+			room.browsers.writes = make(map[browserWriterRequest]receiptOutcome)
 		}
-		room.browsers.writes[browserApplicationKey{target, change.ID}] = result
+		room.browsers.writes[browserWriterRequest{target, change.ID}] = result
 	}
 	c.outcomeBytes += len(change.Outcome)
 	room.presence.emit("scene", "", change.Revision)

@@ -115,7 +115,7 @@ func (c *Coordinator) recordBrowserWrite(r *http.Request, id, target string, can
 		change.Revision != candidate.BaseRevision+1 || err != nil || len(baseHash) != 32 {
 		return receiptOutcome{}, http.StatusBadRequest, "INVALID_INPUT"
 	}
-	key := browserApplicationKey{target, change.ID}
+	key := browserWriterRequest{target, change.ID}
 	if prior, exists := room.browsers.writes[key]; exists {
 		if prior.Digest != change.Digest || prior.Revision != change.Revision || prior.Proposal != change.proposal() ||
 			prior.baseProposal != candidate.BaseProposal || !bytes.Equal(prior.Outcome, change.Outcome) {
@@ -151,7 +151,7 @@ func (c *Coordinator) BrowserWriteStatus(w http.ResponseWriter, r *http.Request)
 	var result receiptOutcome
 	var found bool
 	if allowed && grant.write {
-		result, found = room.browsers.writes[browserApplicationKey{target, request}]
+		result, found = room.browsers.writes[browserWriterRequest{target, request}]
 	}
 	c.mu.Unlock()
 	if !allowed || !grant.write {

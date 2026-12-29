@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -38,6 +42,26 @@ func TestBrowserWriteCLI(t *testing.T) {
 	}
 	invite := core.NewInvite()
 	seed, err := agentroom.ReadDocument(fileBytes(t, "testdata/core-render.excalidraw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const runtimeFile = "runtime-pixel"
+	pixel := image.NewRGBA(image.Rect(0, 0, 2, 1))
+	pixel.SetRGBA(1, 0, color.RGBA{R: 37, G: 110, B: 203, A: 255})
+	var raster bytes.Buffer
+	if err := png.Encode(&raster, pixel); err != nil {
+		t.Fatal(err)
+	}
+	var files map[string]json.RawMessage
+	if err := json.Unmarshal(seed["files"], &files); err != nil {
+		t.Fatal(err)
+	}
+	files[runtimeFile], err = json.Marshal(map[string]string{"id": runtimeFile, "mimeType": "image/png",
+		"dataURL": "data:image/png;base64," + base64.StdEncoding.EncodeToString(raster.Bytes())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed["files"], err = json.Marshal(files)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +107,7 @@ func TestBrowserWriteCLI(t *testing.T) {
 	initial := cliRoom("scene", "list")
 	x, y := 420.0, 160.0
 	batch := agentroom.Batch{Protocol: 1, ID: "shared", Ops: []agentroom.Operation{
-		{Op: "image", ID: "image", FileID: "owned-checker", X: &x, Y: &y, Width: 80, Height: 50},
+		{Op: "image", ID: "image", FileID: runtimeFile, X: &x, Y: &y, Width: 80, Height: 50},
 	}}
 	agent := cliRoom("scene", "apply", "--confirm", "room", "--input", write("agent.json", batch))
 	if agent.Code != "COMMITTED" || agent.Receipt.Revision != 2 {
@@ -166,6 +190,20 @@ func TestBrowserWriteCLI(t *testing.T) {
 	targets := []string{"display-a", "display-b"}
 	tokens := []string{issue(invite, targets[0], true), issue(invite, targets[1], true)}
 	reader := issue(invite, "read-only", false)
+	lateObserver := issue(invite, "late-observer", false)
+	observer := "read-only"
+	observationHead := func(target string) string { return path(invite.Room, target) + "/observations/head" }
+	observationPath := func(target, writer string) string {
+		return path(invite.Room, target) + "/observations/" + writer + "/requests/" + batch.ID
+	}
+	agentApplicationPath := path(invite.Room, observer) + "/applications/" + batch.ID
+	agentObserved, err := invite.SealBrowserApplication(observer, agent.Receipt,
+		agentroom.BrowserResult{Scene: "applied", Assets: "ready"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("Agent commit has no browser-origin observation head", send(http.MethodGet, observationHead(observer), reader, nil), 404, "UNCONFIRMED", nil)
+	check("original Agent application endpoint", send(http.MethodPut, agentApplicationPath, reader, agentObserved), 201, "", nil)
 	check("read-only write-head", send(http.MethodGet, path(invite.Room, "read-only")+"/writes/head", reader, nil), 401, "ACCESS_DENIED", nil)
 	check("shared bearer write-head", send(http.MethodGet, path(invite.Room, targets[0])+"/writes/head", invite.Token, nil), 401, "ACCESS_DENIED", nil)
 	check("write without read scope", send(http.MethodPost, path(invite.Room, "invalid"), operator, map[string]any{
@@ -236,6 +274,111 @@ func TestBrowserWriteCLI(t *testing.T) {
 		t.Fatal("browser commit receipt or target-scoped image ID is invalid")
 	}
 	written := change.IDs["image"]
+	winnerPath := observationPath(observer, targets[winner])
+	reportFor := func(writer, observer string, commit agentroom.Receipt, assets string) agentroom.BrowserObservationEvidence {
+		t.Helper()
+		result, err := invite.SealBrowserObservation(writer, observer, commit, agentroom.BrowserResult{Scene: "applied", Assets: assets})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	firstReport := reportFor(targets[winner], observer, accepted.Receipt, "ready")
+	check("observer must read exact head first", send(http.MethodPut, winnerPath, reader, firstReport), 409, "UNSYNCED", nil)
+	check("writer cannot observe its own commit", send(http.MethodGet, observationHead(targets[winner]), tokens[winner], nil), 401, "ACCESS_DENIED", nil)
+	check("Agent bearer cannot obtain scoped observation head", send(http.MethodGet, observationHead(observer), invite.Token, nil), 401, "ACCESS_DENIED", nil)
+	observe := func(token, writer string, expected agentroom.Receipt, imageID string) {
+		t.Helper()
+		var snapshot agentroom.BrowserObservationSnapshot
+		check("observer reads head from "+writer, send(http.MethodGet, observationHead(observer), token, nil), 200, "", &snapshot)
+		if snapshot.Writer != writer || snapshot.Commit.ID != expected.ID || snapshot.Commit.Revision != expected.Revision ||
+			snapshot.Commit.Proposal != expected.Proposal {
+			t.Fatal("observer received the wrong writer or commit")
+		}
+		canvas, err := invite.OpenBrowserObservationHead(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		originalElements, err := seed.Elements()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Canonical JSON compares the original records regardless of formatting.
+		before, _ := json.Marshal(originalElements)
+		elements, err := canvas.Elements()
+		if err != nil || len(elements) <= len(originalElements) {
+			t.Fatal("observer did not find the new drawing state")
+		}
+		after, _ := json.Marshal(elements[:len(originalElements)])
+		if !bytes.Equal(before, after) {
+			t.Fatal("observer found changes to the original drawing")
+		}
+		found := false
+		for _, element := range elements[len(originalElements):] {
+			if string(element["id"]) == `"`+imageID+`"` && string(element["fileId"]) == `"`+runtimeFile+`"` &&
+				string(element["x"]) == "420" && string(element["y"]) == "160" {
+				found = true
+			}
+		}
+		asset, err := canvas.Asset(runtimeFile)
+		if !found || err != nil || !bytes.Equal(raster.Bytes(), asset) {
+			t.Fatal("observer could not verify the placed image and asset bytes")
+		}
+		original, err := seed.Asset("owned-checker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		retained, err := canvas.Asset("owned-checker")
+		if err != nil || !bytes.Equal(original, retained) {
+			t.Fatal("observer found changes to the original image bytes")
+		}
+		t.Logf("observer checked original drawing, placed image, and synthetic PNG sha256=%s", agentroom.AssetID(asset))
+	}
+	observe(reader, targets[winner], accepted.Receipt, written)
+	check("wrong observer bearer", send(http.MethodPut, winnerPath, lateObserver, firstReport), 401, "ACCESS_DENIED", nil)
+	check("Agent bearer cannot attest browser write", send(http.MethodPut, winnerPath, invite.Token, firstReport), 401, "ACCESS_DENIED", nil)
+	check("writer bearer cannot attest for observer", send(http.MethodPut, winnerPath, tokens[winner], firstReport), 401, "ACCESS_DENIED", nil)
+	for _, alter := range []func(*agentroom.BrowserObservationEvidence){
+		func(e *agentroom.BrowserObservationEvidence) { e.Observer = "late-observer" },
+		func(e *agentroom.BrowserObservationEvidence) { e.Writer = targets[loser] },
+		func(e *agentroom.BrowserObservationEvidence) { e.Commit.ID = "different" },
+		func(e *agentroom.BrowserObservationEvidence) { e.Commit.Epoch = strings.Repeat("0", 20) },
+		func(e *agentroom.BrowserObservationEvidence) { e.Commit.Revision++ },
+		func(e *agentroom.BrowserObservationEvidence) { e.Commit.Proposal = strings.Repeat("0", 64) },
+	} {
+		wrong := firstReport
+		alter(&wrong)
+		check("mismatched application tuple", send(http.MethodPut, winnerPath, reader, wrong), 409, "CONFLICT", nil)
+	}
+	check("Agent commit with same request cannot be attested as browser-origin",
+		send(http.MethodPut, winnerPath, reader, reportFor(targets[winner], observer, agent.Receipt, "ready")), 409, "CONFLICT", nil)
+	check("browser-origin report stored", send(http.MethodPut, winnerPath, reader, firstReport), 201, "", nil)
+	check("exact report replay", send(http.MethodPut, winnerPath, reader, firstReport), 200, "", nil)
+	check("other writer cannot read observer result", send(http.MethodGet, winnerPath, tokens[loser], nil), 401, "ACCESS_DENIED", nil)
+	readObservation := func(route, token, writer string, expected agentroom.Receipt, assets string) agentroom.BrowserObservationEvidence {
+		t.Helper()
+		var evidence agentroom.BrowserObservationEvidence
+		check("query application from "+writer, send(http.MethodGet, route, token, nil), 200, "", &evidence)
+		result, err := invite.VerifyBrowserObservation(writer, observer, expected, evidence, true)
+		if result.Assets != assets || (assets == "ready" && err != nil) || (assets != "ready" && err == nil) {
+			t.Fatalf("unexpected verification result for %s: %v", writer, err)
+		}
+		return evidence
+	}
+	authenticated := readObservation(winnerPath, tokens[winner], targets[winner], accepted.Receipt, "ready")
+	tampered := authenticated
+	tampered.Writer = targets[loser]
+	if _, err := invite.VerifyBrowserObservation(targets[loser], observer, accepted.Receipt, tampered, true); err == nil {
+		t.Fatal("ciphertext verified under the wrong writer")
+	}
+	tampered = authenticated
+	tampered.Observer = "late-observer"
+	if _, err := invite.VerifyBrowserObservation(targets[winner], "late-observer", accepted.Receipt, tampered, true); err == nil {
+		t.Fatal("ciphertext verified under the wrong observer")
+	}
+	if _, err := invite.VerifyBrowserApplication(observer, accepted.Receipt, authenticated.BrowserEvidence, true); err == nil {
+		t.Fatal("browser-origin ciphertext verified in the Agent evidence namespace")
+	}
 	mismatch := accepted
 	mismatch.Target = targets[loser]
 	if _, err := invite.OpenBrowserWriteReceipt(targets[loser], batch.ID, mismatch); err == nil {
@@ -280,6 +423,29 @@ func TestBrowserWriteCLI(t *testing.T) {
 	if err != nil || change.IDs["image"] == "" || change.IDs["image"] == written || secondCommit.Receipt.Revision != 4 {
 		t.Fatal("revalidated writer did not use its own request namespace")
 	}
+	old := reportFor(targets[winner], "late-observer", accepted.Receipt, "ready")
+	check("first report for advanced head remains unresolved", send(http.MethodPut,
+		observationPath("late-observer", targets[winner]), lateObserver, old), 409, "UNCONFIRMED", nil)
+	observe(reader, targets[loser], secondCommit.Receipt, change.IDs["image"])
+	secondPath := observationPath(observer, targets[loser])
+	secondReport := reportFor(targets[loser], observer, secondCommit.Receipt, "unavailable")
+	check("store independent second writer report", send(http.MethodPut, secondPath, reader, secondReport), 201, "", nil)
+	swapped := firstReport
+	swapped.Writer = targets[loser]
+	check("same request ID cannot substitute the other writer's commit", send(http.MethodPut, secondPath, reader, swapped), 409, "CONFLICT", nil)
+	readObservation(secondPath, reader, targets[loser], secondCommit.Receipt, "unavailable")
+	readObservation(winnerPath, invite.Token, targets[winner], accepted.Receipt, "ready")
+	var previousAgent agentroom.BrowserEvidence
+	check("Agent ledger remains separate", send(http.MethodGet, agentApplicationPath, invite.Token, nil), 200, "", &previousAgent)
+	if _, err := invite.VerifyBrowserApplication(observer, agent.Receipt, previousAgent, true); err != nil {
+		t.Fatal("old Agent evidence changed")
+	}
+	check("operator revokes observer", send(http.MethodDelete, path(invite.Room, observer), operator,
+		map[string]string{"epoch": invite.Epoch}), 204, "", nil)
+	check("revoked observer cannot read or write evidence", send(http.MethodGet, secondPath, reader, nil), 401, "ACCESS_DENIED", nil)
+	check("revoked observer cannot replay evidence", send(http.MethodPut, secondPath, reader, secondReport), 401, "ACCESS_DENIED", nil)
+	newObserver := issue(invite, observer, false)
+	readObservation(secondPath, newObserver, targets[loser], secondCommit.Receipt, "unavailable")
 
 	next := batch
 	next.ID = "rotate"

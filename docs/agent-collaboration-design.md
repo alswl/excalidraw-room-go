@@ -130,7 +130,21 @@ Authenticate and decrypt the retrieved root before deriving a candidate. The Go 
 
 A stale base returns `HEAD_MOVED`. Reread and revalidate the original intent before deriving a new candidate. An expired head ticket returns `SESSION_EXPIRED`. An epoch, base hash or ticket mismatch returns `UNSYNCED`. Invalid authorization returns `ACCESS_DENIED`. A different candidate under an already committed request returns `REQUEST_ID_REUSED`; use the read-only status endpoint to recover its outcome. The same request ID can be used independently by different targets and by the existing Agent interface. The service keeps up to 64 browser commits per room until the in-memory epoch ends, alongside the existing Agent receipt slots and within the shared encrypted outcome byte budget. Unapplied or rejected candidates leave the scene untouched.
 
-Browser-origin commit results have a separate target-scoped ledger. The existing browser application receipt endpoint still attests Agent commits. Connecting browser-origin commits to observer application receipts, later-head equivalence, browser painting, persistence, and old room migration remain integration work. The following test uses a synthetic target and a real CLI reader.
+Browser-origin commit results have a separate target-scoped ledger. The existing browser application receipt endpoint continues to attest Agent commits.
+
+#### Application evidence for a browser-origin commit
+
+The following routes use `/agent/v1/rooms/{room}/browser/{observer}`, where the observer and writer must be different named targets. The existing Agent endpoints and JSON shapes remain available.
+
+| Method and suffix | Contract |
+| --- | --- |
+| `GET /observations/head` | Observer bearer with `read` and `attest`. Returns the explicit `writer`, encrypted `root`, and original `commit` metadata of the exact current browser-origin head. An Agent or initial head returns HTTP 404 `UNCONFIRMED`. |
+| `PUT /observations/{writer}/requests/{request}` | The named observer with `read` and `attest`. Submit `writer`, `observer`, the exact `commit` tuple and the `sealed` report. A first report requires a read of that head under the active observer grant and the head must still match. It returns 201. An identical retained report returns 200. |
+| `GET /observations/{writer}/requests/{request}` | The named observer with `attest`, the named writer with `write`, or the shared Agent room bearer. Returns the stored report for the explicit writer, observer and request. Missing or expired evidence returns HTTP 404 `UNCONFIRMED`. |
+
+Use `OpenBrowserObservationHead` to check the advertised commit against the encrypted root and authenticate the snapshot. Apply the scene, read back the committed result and verify the required resource bytes before using `SealBrowserObservation`. The observer uses the existing encrypted result format, appending `/browser-origin/{writer}` to the Agent application associated-data format above with the actual observer as `{target}`. The shared prefix binds the room, epoch, revision, observer, request ID, intent digest and proposal hash. `VerifyBrowserObservation` checks the writer and observer as well as the original commit and asset requirement. The coordinator verifies scopes, provenance and the exact head tuple. Projection and resource verification are the admitted observer's responsibility.
+
+The first report for an advanced head remains unresolved. A retained report can be queried as historical evidence for its original revision. The Agent and browser-origin paths share the same per-room application report limit and retention window. Revocation blocks further access with the old observer bearer. Renewal allows querying retained evidence for the same identity, and a fresh head read is required for a new report. Browser rendering, later-head equivalence, persistence and migration remain separate. The following loopback test uses synthetic writers and an observer with a real CLI reader.
 
 ```sh
 ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=45s -v -run '^TestBrowserWriteCLI$' ./cmd/excalidraw-cli

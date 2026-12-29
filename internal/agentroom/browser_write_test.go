@@ -45,9 +45,9 @@ func TestBrowserWriteProofExpiryAndQuota(t *testing.T) {
 		t.Fatal("expired proof was not refreshed")
 	}
 	candidate.Ticket = refreshed.Ticket
-	state.browsers.writes = make(map[browserApplicationKey]receiptOutcome)
+	state.browsers.writes = make(map[browserWriterRequest]receiptOutcome)
 	for index := range maxBrowserWrites {
-		state.browsers.writes[browserApplicationKey{"other", strconv.Itoa(index)}] = receiptOutcome{}
+		state.browsers.writes[browserWriterRequest{"other", strconv.Itoa(index)}] = receiptOutcome{}
 	}
 	if _, status, code := coordinator.recordBrowserWrite(req, roomID, target, candidate); status != http.StatusRequestEntityTooLarge || code != "LIMIT_EXCEEDED" {
 		t.Fatalf("receipt quota: HTTP %d %s", status, code)

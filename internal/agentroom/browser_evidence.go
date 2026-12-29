@@ -49,6 +49,10 @@ func (i Invite) SealBrowserApplication(target string, commit Receipt, result Bro
 	if !ok || !result.valid() {
 		return BrowserEvidence{}, &Failure{"INVALID_INPUT"}
 	}
+	return i.sealBrowserResult(context, commit, result)
+}
+
+func (i Invite) sealBrowserResult(context []byte, commit Receipt, result BrowserResult) (BrowserEvidence, error) {
 	aead, err := i.aead()
 	if err != nil {
 		return BrowserEvidence{}, err
@@ -68,11 +72,15 @@ func (i Invite) VerifyBrowserApplication(target string, expected Receipt, eviden
 	if !ok || !sameBrowserCommit(expected, evidence.Commit) || len(evidence.Sealed) > maxBrowserEnvelope {
 		return BrowserResult{}, &Failure{"UNCONFIRMED"}
 	}
+	return i.verifyBrowserResult(context, evidence.Sealed, needsAssets)
+}
+
+func (i Invite) verifyBrowserResult(context, sealed []byte, needsAssets bool) (BrowserResult, error) {
 	aead, err := i.aead()
 	if err != nil {
 		return BrowserResult{}, err
 	}
-	data, err := aead.Open(nil, nil, evidence.Sealed, context)
+	data, err := aead.Open(nil, nil, sealed, context)
 	var result BrowserResult
 	if err != nil || Decode(bytes.NewReader(data), &result) != nil || !result.valid() {
 		return BrowserResult{}, &Failure{"UNCONFIRMED"}
