@@ -26,16 +26,24 @@ type Batch struct {
 }
 
 type Operation struct {
-	Op        string   `json:"op"`
-	ID        string   `json:"id"`
-	X         *float64 `json:"x,omitempty"`
-	Y         *float64 `json:"y,omitempty"`
-	Width     float64  `json:"width,omitempty"`
-	Height    float64  `json:"height,omitempty"`
-	Text      *string  `json:"text,omitempty"`
-	Start     string   `json:"start,omitempty"`
-	End       string   `json:"end,omitempty"`
-	Container string   `json:"container,omitempty"`
+	Op        string      `json:"op"`
+	ID        string      `json:"id"`
+	X         *float64    `json:"x,omitempty"`
+	Y         *float64    `json:"y,omitempty"`
+	Width     float64     `json:"width,omitempty"`
+	Height    float64     `json:"height,omitempty"`
+	Text      *string     `json:"text,omitempty"`
+	Start     string      `json:"start,omitempty"`
+	End       string      `json:"end,omitempty"`
+	Container string      `json:"container,omitempty"`
+	Angle     *float64    `json:"angle,omitempty"`
+	Points    [][]float64 `json:"points,omitempty"`
+	Pressures []float64   `json:"pressures,omitempty"`
+	FileID    string      `json:"fileId,omitempty"`
+	Members   []string    `json:"members,omitempty"`
+	Frame     string      `json:"frame,omitempty"`
+	Direction string      `json:"direction,omitempty"`
+	Style     *Style      `json:"style,omitempty"`
 }
 
 type Conflict struct {
@@ -131,6 +139,7 @@ type edit struct {
 	tokens   map[string]string
 	change   Change
 	changed  map[string]bool
+	files    map[string]json.RawMessage
 }
 
 func (d Document) Apply(room string, b Batch) (Change, error) {
@@ -145,6 +154,9 @@ func (d Document) Apply(room string, b Batch) (Change, error) {
 		batch: b, elements: elements, index: make(map[string]Element),
 		tokens: Tokens(elements), changed: make(map[string]bool),
 		change: Change{IDs: make(map[string]string)},
+	}
+	if files, ok := d["files"]; ok && json.Unmarshal(files, &e.files) != nil {
+		return Change{}, &Failure{"INVALID_INPUT"}
 	}
 	for _, element := range elements {
 		e.index[field[string](element, "id")] = element
@@ -195,10 +207,16 @@ func (e *edit) mark(element Element) {
 
 func (e *edit) apply(room string, op Operation) error {
 	switch op.Op {
-	case "move", "set-text":
+	case "move", "resize", "rotate", "set-text", "style", "lock", "unlock", "set-frame":
 		return e.modify(op)
-	case "rectangle", "text", "arrow":
+	case "rectangle", "diamond", "ellipse", "text", "line", "polyline", "arrow", "freedraw", "image", "frame":
 		return e.create(room, op)
+	case "group", "ungroup":
+		return e.group(room, op)
+	case "layer":
+		return e.layer(op)
+	case "delete":
+		return e.delete(op.ID)
 	default:
 		return &Failure{"INVALID_INPUT"}
 	}
@@ -216,7 +234,7 @@ func (e *edit) create(room string, op Operation) error {
 	if !requestPattern.MatchString(op.ID) || e.change.IDs[op.ID] != "" || e.index[op.ID] != nil {
 		return &Failure{"INVALID_INPUT"}
 	}
-	hash := sha256.Sum256([]byte(room + "/" + e.batch.ID + "/" + op.ID))
+	hash := e.elementHash(room, op.ID)
 	id := hex.EncodeToString(hash[:10])
 	if e.index[id] != nil {
 		return Conflict{id, "", e.tokens[id]}
@@ -241,14 +259,10 @@ func (e *edit) create(room string, op Operation) error {
 	put(element, "roundness", nil)
 	put(element, "boundElements", []reference{})
 	switch op.Op {
-	case "rectangle":
-		if !position(op.X, op.Y) || op.Width <= 0 || op.Height <= 0 || op.Width > 1e6 || op.Height > 1e6 {
-			return &Failure{"INVALID_INPUT"}
+	case "rectangle", "diamond", "ellipse", "image", "frame", "line", "polyline", "freedraw":
+		if err := e.createShape(element, op); err != nil {
+			return err
 		}
-		put(element, "x", *op.X)
-		put(element, "y", *op.Y)
-		put(element, "width", op.Width)
-		put(element, "height", op.Height)
 	case "text":
 		if !validText(op.Text) || (op.Container == "" && !position(op.X, op.Y)) {
 			return &Failure{"INVALID_INPUT"}
@@ -267,6 +281,9 @@ func (e *edit) create(room string, op Operation) error {
 				return &Failure{"INVALID_INPUT"}
 			}
 			put(element, "containerId", field[string](container, "id"))
+			if frame, ok := container["frameId"]; ok {
+				element["frameId"] = frame
+			}
 			centerText(element, container)
 			if err := appendRef(container, reference{id, "text"}); err != nil {
 				return err
@@ -274,6 +291,12 @@ func (e *edit) create(room string, op Operation) error {
 			e.mark(container)
 		}
 	case "arrow":
+		if op.Start == "" && op.End == "" {
+			if err := e.createShape(element, op); err != nil {
+				return err
+			}
+			break
+		}
 		start, err := e.checked(op.Start)
 		if err != nil {
 			return err
@@ -283,7 +306,7 @@ func (e *edit) create(room string, op Operation) error {
 			return err
 		}
 		if field[string](start, "id") == field[string](end, "id") ||
-			!bindable(start) || !bindable(end) {
+			!bindable(start) || !bindable(end) || field[bool](start, "locked") || field[bool](end, "locked") {
 			return &Failure{"INVALID_INPUT"}
 		}
 		arrowGeometry(element, start, end)
@@ -307,6 +330,10 @@ func (e *edit) create(room string, op Operation) error {
 	return nil
 }
 
+func (e *edit) elementHash(room, handle string) [32]byte {
+	return sha256.Sum256([]byte(room + "/" + e.batch.ID + "/" + handle))
+}
+
 type reference struct {
 	ID   string `json:"id"`
 	Type string `json:"type"`
@@ -325,9 +352,8 @@ func appendRef(element Element, ref reference) error {
 func bindable(element Element) bool {
 	width, height := field[float64](element, "width"), field[float64](element, "height")
 	x, y := field[float64](element, "x"), field[float64](element, "y")
-	return field[string](element, "type") == "rectangle" && !field[bool](element, "locked") &&
-		field[float64](element, "angle") == 0 && width > 0 && width <= 1e6 && height > 0 && height <= 1e6 &&
-		position(&x, &y)
+	return node(element) && dimensions(width, height) && position(&x, &y) &&
+		math.Abs(field[float64](element, "angle")) <= 2*math.Pi
 }
 
 func isContainer(element Element) bool {
@@ -351,8 +377,17 @@ func center(e Element) (float64, float64) {
 
 func anchor(node Element, dx, dy float64) (float64, float64) {
 	x, y := center(node)
-	scale := 1 / math.Max(math.Abs(dx)/(field[float64](node, "width")/2+4),
-		math.Abs(dy)/(field[float64](node, "height")/2+4))
+	sine, cosine := math.Sincos(field[float64](node, "angle"))
+	horizontal := math.Abs(dx*cosine+dy*sine) / (field[float64](node, "width")/2 + 4)
+	vertical := math.Abs(-dx*sine+dy*cosine) / (field[float64](node, "height")/2 + 4)
+	denominator := math.Max(horizontal, vertical)
+	switch field[string](node, "type") {
+	case "diamond":
+		denominator = horizontal + vertical
+	case "ellipse":
+		denominator = math.Hypot(horizontal, vertical)
+	}
+	scale := 1 / denominator
 	return x + dx*scale, y + dy*scale
 }
 
@@ -365,6 +400,10 @@ func arrowGeometry(arrow, start, end Element) {
 	}
 	sx, sy = anchor(start, dx, dy)
 	ex, ey = anchor(end, -dx, -dy)
+	putArrowPoints(arrow, sx, sy, ex, ey)
+}
+
+func putArrowPoints(arrow Element, sx, sy, ex, ey float64) {
 	put(arrow, "x", sx)
 	put(arrow, "y", sy)
 	put(arrow, "width", math.Abs(ex-sx))
@@ -383,6 +422,12 @@ func textFields(element Element, text string) {
 }
 
 func updateText(element Element, text string) {
+	put(element, "text", text)
+	put(element, "originalText", text)
+	measureText(element, text)
+}
+
+func measureText(element Element, text string) {
 	longest := 0
 	lines := strings.Split(text, "\n")
 	for _, line := range lines {
@@ -396,8 +441,6 @@ func updateText(element Element, text string) {
 	if lineHeight <= 0 || lineHeight > 10 {
 		lineHeight = 1.25
 	}
-	put(element, "text", text)
-	put(element, "originalText", text)
 	put(element, "width", fontSize*0.6*float64(longest))
 	put(element, "height", fontSize*lineHeight*float64(len(lines)))
 }
@@ -413,7 +456,7 @@ func (e *edit) modify(op Operation) error {
 	if err != nil {
 		return err
 	}
-	if field[bool](element, "locked") {
+	if field[bool](element, "locked") && op.Op != "unlock" {
 		return &Failure{"INVALID_INPUT"}
 	}
 	switch op.Op {
@@ -429,13 +472,18 @@ func (e *edit) modify(op Operation) error {
 			}
 			centerText(element, container)
 		}
-	case "move":
-		if !position(op.X, op.Y) || !bindable(element) {
-			return &Failure{"INVALID_INPUT"}
+	case "move", "resize", "rotate":
+		if err := e.transform(element, op); err != nil {
+			return err
 		}
-		put(element, "x", *op.X)
-		put(element, "y", *op.Y)
-		if err := e.updateBindings(element); err != nil {
+	case "style":
+		if err := e.style(element, op.Style); err != nil {
+			return err
+		}
+	case "lock", "unlock":
+		put(element, "locked", op.Op == "lock")
+	case "set-frame":
+		if err := e.setFrame(element, op.Frame); err != nil {
 			return err
 		}
 	}
@@ -466,16 +514,7 @@ func (e *edit) updateBindings(container Element) error {
 			if field[bool](target, "elbowed") || len(field[[][2]float64](target, "points")) != 2 {
 				return &Failure{"INVALID_INPUT"}
 			}
-			start, end, err := e.arrowNodes(target)
-			if err != nil {
-				return err
-			}
-			if field[string](container, "id") != field[string](start, "id") &&
-				field[string](container, "id") != field[string](end, "id") {
-				return &Failure{"INVALID_INPUT"}
-			}
-			arrowGeometry(target, start, end)
-			if err := e.updateLabels(target); err != nil {
+			if err := e.refreshArrow(target, field[string](container, "id")); err != nil {
 				return err
 			}
 		default:
@@ -484,24 +523,6 @@ func (e *edit) updateBindings(container Element) error {
 		e.mark(target)
 	}
 	return nil
-}
-
-func (e *edit) arrowNodes(arrow Element) (Element, Element, error) {
-	type binding struct {
-		ElementID string `json:"elementId"`
-	}
-	start, err := e.checked(field[binding](arrow, "startBinding").ElementID)
-	if err != nil {
-		return nil, nil, err
-	}
-	end, err := e.checked(field[binding](arrow, "endBinding").ElementID)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !bindable(start) || !bindable(end) {
-		return nil, nil, &Failure{"INVALID_INPUT"}
-	}
-	return start, end, nil
 }
 
 func (e *edit) updateLabels(arrow Element) error {

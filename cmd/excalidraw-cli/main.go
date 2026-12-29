@@ -8,6 +8,7 @@ import (
 	"flag"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
 	"github.com/alswl/excalidraw-room-go/pkg/version"
@@ -50,7 +51,7 @@ func exitCode(code string) int {
 	switch code {
 	case "INVALID_INPUT", "REQUEST_ID_REUSED":
 		return 2
-	case "UNSYNCED", "DISCONNECTED", "UNSUPPORTED_PROFILE":
+	case "UNSYNCED", "DISCONNECTED", "UNSUPPORTED_PROFILE", "RESOURCE_UNAVAILABLE":
 		return 3
 	case "KEY_REJECTED", "ACCESS_DENIED":
 		return 4
@@ -197,7 +198,9 @@ func read(endpoint, invitePath, command, id string) (response, error) {
 		return nil, err
 	}
 	state := "ready"
-	if len(elements) == 0 {
+	if !slices.ContainsFunc(elements, func(element agentroom.Element) bool {
+		return string(element["isDeleted"]) != "true"
+	}) {
 		state = "ready_empty"
 	}
 	result := response{"code": "OK", "state": state, "revision": root.Revision, "room": invite.Room}

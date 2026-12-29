@@ -252,6 +252,166 @@ func TestAgentRoomCLI(t *testing.T) {
 		}
 	}
 	verifyMovedArrow(t, aBeforeMove.Document, bFinal.Document, source, target)
+	exerciseEditing(t, run, batch, read, a, b, bFinal, source, target)
+}
+
+func exerciseEditing(
+	t *testing.T,
+	run func(int, string, ...string) testResult,
+	batch func(string, map[string]string, ...map[string]any) string,
+	read func(string) testResult,
+	a, b string, baseline testResult, source, target string,
+) {
+	t.Helper()
+	apply := func(path, input string, exit int, code string) testResult {
+		return run(exit, code, "scene", "apply", "--invite-file", path, "--input", input, "--confirm", "room")
+	}
+	create := batch("element-kinds", nil,
+		map[string]any{"op": "diamond", "id": "diamond", "x": 400, "y": 20, "width": 100, "height": 80},
+		map[string]any{"op": "ellipse", "id": "ellipse", "x": 540, "y": 20, "width": 80, "height": 60},
+		map[string]any{"op": "line", "id": "line", "x": 400, "y": 130, "points": [][]int{{0, 0}, {80, 0}}},
+		map[string]any{"op": "polyline", "id": "polyline", "x": 400, "y": 145, "points": [][]int{{0, 0}, {55, 20}, {80, -10}}},
+		map[string]any{"op": "freedraw", "id": "ink", "x": 400, "y": 180, "points": [][]int{{0, 0}, {8, 2}}, "pressures": []float64{0.2, 0.8}},
+		map[string]any{"op": "image", "id": "image", "x": 535, "y": 150, "width": 20, "height": 20, "fileId": "pixel"},
+		map[string]any{"op": "frame", "id": "frame", "x": 380, "y": 0, "width": 280, "height": 250, "text": "Example"},
+		map[string]any{"op": "set-frame", "id": "image", "frame": "frame"},
+		map[string]any{"op": "arrow", "id": "shape-link", "start": "diamond", "end": "ellipse"},
+		map[string]any{"op": "arrow", "id": "standalone-arrow", "x": 420, "y": 195, "points": [][]int{{0, 0}, {80, 10}}},
+	)
+	created := apply(a, create, 0, "COMMITTED")
+	ids := created.Change.IDs
+	shapeScene := read(b)
+	shapes := byID(t, shapeScene.Document)
+	for handle, kind := range map[string]string{
+		"diamond": "diamond", "ellipse": "ellipse", "line": "line", "polyline": "line",
+		"ink": "freedraw", "image": "image", "frame": "frame", "shape-link": "arrow", "standalone-arrow": "arrow",
+	} {
+		if string(shapes[ids[handle]]["type"]) != "\""+kind+"\"" {
+			t.Fatalf("%s did not round-trip as %s", handle, kind)
+		}
+	}
+	if !bytes.Equal(shapes[ids["image"]]["frameId"], shapes[ids["frame"]]["id"]) ||
+		string(shapes[ids["image"]]["fileId"]) != `"pixel"` ||
+		string(shapes[ids["ink"]]["pressures"]) != `[0.2,0.8]` {
+		t.Fatal("frame, image or freehand data did not round-trip")
+	}
+
+	style := batch("transform-and-group", shapeScene.Tokens,
+		map[string]any{"op": "style", "id": ids["diamond"], "style": map[string]any{
+			"strokeColor": "#224466", "fillStyle": "cross-hatch", "strokeStyle": "dashed", "opacity": 70,
+		}},
+		map[string]any{"op": "resize", "id": ids["diamond"], "width": 110, "height": 120},
+		map[string]any{"op": "rotate", "id": ids["diamond"], "angle": 0.5},
+		map[string]any{"op": "resize", "id": ids["line"], "width": 120, "height": 0},
+		map[string]any{"op": "group", "id": "pair", "members": []string{ids["diamond"], ids["ellipse"]}},
+		map[string]any{"op": "layer", "id": ids["ellipse"], "direction": "front"},
+		map[string]any{"op": "lock", "id": ids["diamond"]},
+	)
+	styled := apply(b, style, 0, "COMMITTED")
+	styledScene := read(a)
+	afterStyle := byID(t, styledScene.Document)
+	diamond := afterStyle[ids["diamond"]]
+	if string(diamond["angle"]) != "0.5" || string(diamond["height"]) != "120" ||
+		string(diamond["strokeColor"]) != `"#224466"` ||
+		string(diamond["locked"]) != "true" || string(afterStyle[ids["line"]]["width"]) != "120" {
+		t.Fatal("style, geometry, or locking was not applied")
+	}
+	if bytes.Equal(afterStyle[ids["shape-link"]]["points"], shapes[ids["shape-link"]]["points"]) {
+		t.Fatal("arrow did not follow resized and rotated diamond")
+	}
+	groupID := styled.Change.IDs["pair"]
+	if string(diamond["groupIds"]) != "[\""+groupID+"\"]" ||
+		!bytes.Equal(diamond["groupIds"], afterStyle[ids["ellipse"]]["groupIds"]) {
+		t.Fatal("group membership is inconsistent")
+	}
+	order, _ := styledScene.Document.Elements()
+	if !bytes.Equal(order[len(order)-1]["id"], afterStyle[ids["ellipse"]]["id"]) {
+		t.Fatal("layer command did not bring ellipse to the front")
+	}
+
+	reject := batch("atomic-rejection", styledScene.Tokens,
+		map[string]any{"op": "style", "id": ids["ellipse"], "style": map[string]any{"opacity": 40}},
+		map[string]any{"op": "move", "id": ids["diamond"], "x": 0, "y": 0},
+	)
+	apply(a, reject, 2, "INVALID_INPUT")
+	if current := read(a); current.Revision != styledScene.Revision || !reflect.DeepEqual(current.Document, styledScene.Document) {
+		t.Fatal("the rejected batch changed the room")
+	}
+
+	remove := batch("delete-node", styledScene.Tokens,
+		map[string]any{"op": "unlock", "id": ids["diamond"]},
+		map[string]any{"op": "ungroup", "id": groupID},
+		map[string]any{"op": "delete", "id": source},
+		map[string]any{"op": "delete", "id": ids["frame"]},
+	)
+	deleted := apply(a, remove, 0, "COMMITTED")
+	deletedScene := read(b)
+	afterDelete := byID(t, deletedScene.Document)
+	if string(afterDelete[source]["isDeleted"]) != "true" ||
+		string(afterDelete[ids["frame"]]["isDeleted"]) != "true" ||
+		string(afterDelete[ids["image"]]["frameId"]) != "null" ||
+		string(afterDelete[ids["diamond"]]["groupIds"]) != "[]" {
+		t.Fatal("delete or ungroup left inconsistent state")
+	}
+	var detachedArrow string
+	for id, element := range afterDelete {
+		if bytes.Equal(element["containerId"], afterDelete[source]["id"]) && string(element["isDeleted"]) != "true" {
+			t.Fatal("deleted node kept a live bound label")
+		}
+		if !bytes.Contains(element["endBinding"], afterDelete[target]["id"]) {
+			continue
+		}
+		if string(element["startBinding"]) != "null" {
+			t.Fatal("deleting the source should detach just its arrow endpoint")
+		}
+		detachedArrow = id
+	}
+	if detachedArrow == "" {
+		t.Fatal("arrow with the surviving end binding was lost")
+	}
+	stale := batch("delete-race", styledScene.Tokens, map[string]any{"op": "move", "id": source, "x": 10, "y": 90})
+	apply(b, stale, 5, "CONFLICT")
+	tombstone := batch("edit-tombstone", deletedScene.Tokens, map[string]any{"op": "move", "id": source, "x": 10, "y": 90})
+	apply(b, tombstone, 5, "TOMBSTONED")
+
+	move := batch("move-surviving-endpoint", deletedScene.Tokens, map[string]any{"op": "move", "id": target, "x": 330, "y": 10})
+	apply(b, move, 0, "COMMITTED")
+	replayed := apply(a, remove, 0, "COMMITTED")
+	if !replayed.Repeated || replayed.Receipt != deleted.Receipt {
+		t.Fatal("replay after a later edit did not return the original delete receipt")
+	}
+	final := read(a)
+	finalElements := byID(t, final.Document)
+	if bytes.Equal(finalElements[detachedArrow]["points"], afterDelete[detachedArrow]["points"]) ||
+		!bytes.Equal(finalElements[detachedArrow]["endBinding"], afterDelete[detachedArrow]["endBinding"]) {
+		t.Fatal("detached arrow did not follow its surviving end binding")
+	}
+	if final.Revision != deletedScene.Revision+1 || !bytes.Equal(final.Document["files"], baseline.Document["files"]) ||
+		!bytes.Equal(final.Document["future"], baseline.Document["future"]) {
+		t.Fatal("replay or editing changed the original resources or extra data")
+	}
+	for _, id := range []string{"original-shape", "original-text", "original-image"} {
+		if final.Tokens[id] != baseline.Tokens[id] {
+			t.Fatalf("original element %s changed", id)
+		}
+	}
+}
+
+func byID(t *testing.T, document agentroom.Document) map[string]agentroom.Element {
+	t.Helper()
+	elements, err := document.Elements()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := make(map[string]agentroom.Element, len(elements))
+	for _, element := range elements {
+		var id string
+		if err := json.Unmarshal(element["id"], &id); err != nil {
+			t.Fatal(err)
+		}
+		index[id] = element
+	}
+	return index
 }
 
 func verifyMovedArrow(t *testing.T, before, after agentroom.Document, source, target string) {
