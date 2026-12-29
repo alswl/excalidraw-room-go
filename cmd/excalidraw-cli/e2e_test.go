@@ -26,18 +26,19 @@ import (
 )
 
 type testResult struct {
-	Commit   string                `json:"commit"`
-	Code     string                `json:"code"`
-	State    string                `json:"state"`
-	Revision uint64                `json:"revision"`
-	Repeated bool                  `json:"repeated"`
-	Receipt  agentroom.Receipt     `json:"receipt"`
-	Change   agentroom.Change      `json:"change"`
-	Tokens   map[string]string     `json:"tokens"`
-	Document agentroom.Document    `json:"document"`
-	Member   string                `json:"member"`
-	Presence agentroom.Presence    `json:"presence"`
-	Image    agentroom.ImageResult `json:"image"`
+	Commit      string                `json:"commit"`
+	Code        string                `json:"code"`
+	State       string                `json:"state"`
+	Revision    uint64                `json:"revision"`
+	Repeated    bool                  `json:"repeated"`
+	Receipt     agentroom.Receipt     `json:"receipt"`
+	Change      agentroom.Change      `json:"change"`
+	Tokens      map[string]string     `json:"tokens"`
+	Document    agentroom.Document    `json:"document"`
+	Member      string                `json:"member"`
+	Presence    agentroom.Presence    `json:"presence"`
+	Image       agentroom.ImageResult `json:"image"`
+	InviteState string                `json:"invite_state"`
 }
 
 func buildTestCLI(t *testing.T, ctx context.Context, bin string) string {

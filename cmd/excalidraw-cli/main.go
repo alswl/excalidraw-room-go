@@ -214,19 +214,50 @@ func createRoom(endpoint, tokenPath, invitePath, seed string) (response, error) 
 	if writeErr == nil {
 		writeErr = file.Sync()
 	}
+	info, statErr := file.Stat()
 	closeErr := file.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
-		_ = os.Remove(invitePath)
+	if err := errors.Join(writeErr, statErr, closeErr); err != nil {
+		if info != nil {
+			if cleanupErr := removeCreatedInvite(invitePath, info); cleanupErr != nil {
+				return response{"invite_state": "retained"}, cleanupErr
+			}
+		}
 		return nil, err
 	}
 	if err := client.Create(invite, token, doc); err != nil {
-		return nil, err
+		var failure *agentroom.Failure
+		if errors.As(err, &failure) {
+			switch failure.Code {
+			case "ACCESS_DENIED", "INVALID_INPUT", "CONFLICT", "LIMIT_EXCEEDED", "UNSUPPORTED_PROFILE":
+				if cleanupErr := removeCreatedInvite(invitePath, info); cleanupErr != nil {
+					return response{"invite_state": "retained", "create_error": failure.Code}, cleanupErr
+				}
+				return response{"invite_state": "rejected"}, err
+			}
+		}
+		return response{"invite_state": "pending"}, err
 	}
 	result, err := read(endpoint, invitePath, "room status", "")
 	if err != nil {
-		return nil, &agentroom.Failure{Code: "UNCONFIRMED"}
+		return response{"invite_state": "pending"}, &agentroom.Failure{Code: "UNCONFIRMED"}
 	}
+	result["invite_state"] = "ready"
 	return result, nil
+}
+
+func removeCreatedInvite(path string, created os.FileInfo) error {
+	current, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(created, current) || created.Size() != current.Size() ||
+		!created.ModTime().Equal(current.ModTime()) {
+		return &agentroom.Failure{Code: "CONFLICT"}
+	}
+	return os.Remove(path)
 }
 
 func openRoom(endpoint, invitePath string) (*agentroom.Client, agentroom.Invite, error) {

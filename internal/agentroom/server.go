@@ -1,10 +1,13 @@
 package agentroom
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -47,16 +50,25 @@ func fail(w http.ResponseWriter, status int, code string) {
 
 func decodeBody(w http.ResponseWriter, r *http.Request, value any) bool {
 	body := http.MaxBytesReader(w, r.Body, MaxBody)
-	if err := Decode(body, value); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			fail(w, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED")
-		} else {
-			fail(w, http.StatusBadRequest, "INVALID_INPUT")
+	decoder := json.NewDecoder(body)
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(value)
+	if err == nil {
+		// Inspect the bounded remainder before classifying a second value.
+		// An extra value can itself precede a tail that exceeds the limit.
+		var tail []byte
+		tail, err = io.ReadAll(io.MultiReader(decoder.Buffered(), body))
+		if err == nil && len(bytes.Trim(tail, " \r\n\t")) == 0 {
+			return true
 		}
-		return false
 	}
-	return true
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) || r.ContentLength > MaxBody {
+		fail(w, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED")
+	} else {
+		fail(w, http.StatusBadRequest, "INVALID_INPUT")
+	}
+	return false
 }
 
 func (c *Coordinator) Create(w http.ResponseWriter, r *http.Request) {

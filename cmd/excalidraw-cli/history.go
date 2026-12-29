@@ -18,14 +18,10 @@ type history struct {
 const maxHistoryBytes = 4 * agentroom.MaxBody
 
 func lockHistory(path string, invite agentroom.Invite) (*history, func(), error) {
-	lock := path + ".lock"
-	if err := os.Mkdir(lock, 0700); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return nil, nil, &agentroom.Failure{Code: "HISTORY_BUSY"}
-		}
+	release, err := acquireHistoryLock(path + ".lock")
+	if err != nil {
 		return nil, nil, err
 	}
-	release := func() { _ = os.Remove(lock) }
 	h := &history{path: path, invite: invite}
 	entry, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {

@@ -150,6 +150,9 @@ func (d Document) merge(room string, input Import) (Change, error) {
 		}
 		change.Affected = append(change.Affected, field[string](element, "id"))
 	}
+	if err := validateImportReferences(incoming, files); err != nil {
+		return Change{}, err
+	}
 	if input.Replace {
 		for _, element := range current {
 			if field[bool](element, "isDeleted") {
@@ -214,8 +217,11 @@ func (d Document) archiveMetadata(key string, metadata Document) error {
 
 func readFiles(d Document) (map[string]json.RawMessage, error) {
 	files := make(map[string]json.RawMessage)
-	if raw, ok := d["files"]; ok && (json.Unmarshal(raw, &files) != nil || files == nil) {
+	if raw, ok := d["files"]; ok && json.Unmarshal(raw, &files) != nil {
 		return nil, &Failure{"INVALID_INPUT"}
+	}
+	if files == nil {
+		files = make(map[string]json.RawMessage)
 	}
 	for id, raw := range files {
 		var record Element

@@ -34,6 +34,9 @@ func sceneExport(endpoint, invitePath, output, format string) (response, error) 
 	if err != nil {
 		return nil, err
 	}
+	if err := doc.ValidateImageResources(); err != nil {
+		return nil, err
+	}
 	result := response{"code": "OK", "revision": root.Revision, "format": format}
 	var data []byte
 	if format == "excalidraw" {
