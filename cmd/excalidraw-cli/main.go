@@ -80,6 +80,7 @@ excalidraw-cli scene list --legacy --server URL --invite-file PATH [--timeout DU
 excalidraw-cli scene get --server URL --invite-file PATH --id ID [--include-deleted]
 excalidraw-cli scene query --server URL --invite-file PATH --region X1,Y1,X2,Y2 [--include-deleted]
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--dry-run | --confirm room [--history PATH]]
+excalidraw-cli scene apply --server URL --invite-file PATH --input PATH --confirm browser --browser-target TARGET [--timeout DURATION] [--history PATH]
 excalidraw-cli scene apply --legacy --server URL --invite-file PATH --input PATH [--dry-run | --confirm peer --attempt-dir DIR] [--storage-origin URL] [--timeout DURATION]
 excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID --confirm room
 excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID [--replace] [--dry-run | --confirm TOKEN]
@@ -88,7 +89,7 @@ excalidraw-cli asset add --server URL --invite-file PATH --id REQUEST --input PA
 excalidraw-cli asset add --legacy --server URL --invite-file PATH --storage-origin URL --id REQUEST --input PATH --confirm storage --attempt-dir DIR
 excalidraw-cli asset get --server URL --invite-file PATH --id FILE --output PATH
 excalidraw-cli asset get --legacy --server URL --invite-file PATH --storage-origin URL --id FILE --output PATH
-excalidraw-cli request status --server URL --invite-file PATH --id ID`
+excalidraw-cli request status --server URL --invite-file PATH --id ID [--browser-target TARGET [--timeout DURATION]]`
 
 func run(args []string) (response, error) {
 	if len(args) == 0 || (len(args) == 1 && (args[0] == "--help" || args[0] == "help")) {
@@ -116,11 +117,21 @@ func run(args []string) (response, error) {
 	invitePath := options.String("invite-file", "", "")
 	var legacy bool
 	var timeout time.Duration
+	var target string
 	if command == "room join" || command == "scene list" || command == "scene apply" || command == "asset get" || command == "asset add" {
 		options.BoolVar(&legacy, "legacy", false, "")
 	}
-	if command == "room join" || command == "scene list" || command == "scene apply" {
+	if command == "room join" || command == "scene list" || command == "scene apply" || command == "request status" {
 		options.DurationVar(&timeout, "timeout", 0, "")
+	}
+	if command == "scene apply" || command == "request status" {
+		options.Func("browser-target", "", func(value string) error {
+			if !browserTargetPattern.MatchString(value) {
+				return &agentroom.Failure{Code: "INVALID_INPUT"}
+			}
+			target = value
+			return nil
+		})
 	}
 	switch command {
 	case "scene get", "scene query":
@@ -244,7 +255,7 @@ func run(args []string) (response, error) {
 			return invalid()
 		}
 		if legacy {
-			if *confirm != "" && *confirm != "peer" {
+			if target != "" || (*confirm != "" && *confirm != "peer") {
 				return response{"profile": "legacy"}, &agentroom.Failure{Code: "UNSUPPORTED_PROFILE"}
 			}
 			if *input == "" || *history != "" ||
@@ -254,11 +265,18 @@ func run(args []string) (response, error) {
 			}
 			return applyLegacy(*endpoint, *invitePath, *storage, *input, *attemptDir, timeout, *dryRun)
 		}
-		if *input == "" || timeout != 0 || *attemptDir != "" || *storage != "" ||
-			(!*dryRun && *confirm != "room") || (*dryRun && *confirm != "") {
+		if *input == "" || *attemptDir != "" || *storage != "" {
 			return invalid()
 		}
-		return apply(*endpoint, *invitePath, *input, *history, *dryRun)
+		confirmation := browserConfirmation{target, timeout}
+		switch {
+		case *dryRun && *confirm == "" && target == "" && timeout == 0:
+		case !*dryRun && *confirm == "room" && target == "" && timeout == 0:
+		case !*dryRun && *confirm == "browser" && confirmation.valid():
+		default:
+			return invalid()
+		}
+		return apply(*endpoint, *invitePath, *input, *history, *dryRun, confirmation)
 	case "room status", "scene list", "request status":
 		var id string
 		var updates int
@@ -273,6 +291,13 @@ func run(args []string) (response, error) {
 		}
 		if legacy {
 			return readLegacy(*endpoint, *invitePath, timeout, updates)
+		}
+		if command == "request status" && target != "" {
+			confirmation := browserConfirmation{target, timeout}
+			if !confirmation.valid() {
+				return invalid()
+			}
+			return confirmation.status(*endpoint, *invitePath, id)
 		}
 		if timeout != 0 || updates != 0 {
 			return invalid()
@@ -438,7 +463,7 @@ func sceneState(elements []agentroom.Element) string {
 	return "ready_empty"
 }
 
-func apply(endpoint, invitePath, input, history string, dryRun bool) (response, error) {
+func apply(endpoint, invitePath, input, history string, dryRun bool, confirmation browserConfirmation) (response, error) {
 	client, invite, err := openRoom(endpoint, invitePath)
 	if err != nil {
 		return nil, err
@@ -454,11 +479,17 @@ func apply(endpoint, invitePath, input, history string, dryRun bool) (response, 
 	if err := batch.Validate(); err != nil {
 		return nil, err
 	}
+	var result response
 	if history != "" && !dryRun {
-		return trackedApply(client, invite, batch, history)
+		result, err = trackedApply(client, invite, batch, history)
+	} else {
+		receipt, change, repeated, applyErr := client.Apply(invite, batch, dryRun)
+		result, err = mutationResult(batch.ID, dryRun, receipt, change, repeated, applyErr)
 	}
-	receipt, change, repeated, err := client.Apply(invite, batch, dryRun)
-	return mutationResult(batch.ID, dryRun, receipt, change, repeated, err)
+	if err != nil || confirmation.target == "" {
+		return result, err
+	}
+	return result, confirmation.wait(client, invite, result)
 }
 
 func mutationResult(id string, dryRun bool, receipt agentroom.Receipt, change agentroom.Change, repeated bool, err error) (response, error) {

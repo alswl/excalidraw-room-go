@@ -145,8 +145,12 @@ func (c *Client) Create(invite Invite, token string, doc Document) error {
 }
 
 func (c *Client) Read(invite Invite) (Root, Document, error) {
+	return c.ReadContext(context.Background(), invite)
+}
+
+func (c *Client) ReadContext(ctx context.Context, invite Invite) (Root, Document, error) {
 	var root Root
-	if err := c.call(http.MethodGet, "/"+invite.Room, invite.Token, nil, &root); err != nil {
+	if err := c.callWithContext(ctx, http.MethodGet, "/"+invite.Room, invite.Token, nil, &root, nil, nil); err != nil {
 		return Root{}, nil, err
 	}
 	data, err := invite.Open(root)

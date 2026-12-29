@@ -111,6 +111,30 @@ An example input batch creates a node and binds text to it.
 }
 ```
 
+## Confirm an edit at a named browser target
+
+Use this confirmation scope in a strict room with a cooperating target already provisioned by the operator for the room and epoch. Pass the target's nonsecret, case-sensitive name using 1–64 ASCII letters, digits, underscores or hyphens. The CLI uses the existing private Agent invite. The target bearer stays with the target.
+
+```sh
+excalidraw-cli scene apply --server "$relay" --invite-file "$invite" --input "$batch" --dry-run
+excalidraw-cli scene apply --server "$relay" --invite-file "$invite" --input "$batch" \
+  --confirm browser --browser-target "$target" --timeout 5s
+excalidraw-cli request status --server "$relay" --invite-file "$invite" --id "$request" \
+  --browser-target "$target" --timeout 5s
+```
+
+The application check defaults to five seconds and accepts 100 ms through 30 seconds. The deadline starts after obtaining the room commit receipt. Exit 0 with `confirmation: browser` requires an authenticated report from the named target for the exact recorded request and commit. The room commit remains in `receipt`. Within `browser_confirmation`, `state: confirmed` records the application result and `assets` records the target's authenticated resource status.
+
+The CLI requires an authenticated `assets: ready` report when the recorded operation carries file IDs or the exact committed canvas has a live image. If it cannot verify that the exact commit needs no assets, including after the head advances, it still requires `ready`. An authenticated report that says assets are unavailable leaves the application unresolved. A previously retained exact-head report can still confirm that commit after the head advances. The CLI draws no conclusion about the target's current canvas or browser paint from that historical receipt.
+
+On absent, mismatched or insufficient evidence, expect exit 6 and `UNCONFIRMED`, with the original `request_id`, the known room `receipt` and `confirmation: room`. Keep that request ID and query `request status` with the same browser target. The status command makes only reads and can verify a report received later. A report first attempted after a newer head takes over remains unresolved under this protocol.
+
+The existing `--confirm room`, dry-run and legacy workflows remain available. This confirmation scope applies to strict `scene apply` and read-only `request status`. The loopback test uses a synthetic target. Real browser application and rendering require separate verification.
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=45s -v -run '^TestBrowserConfirmationCLI$' ./cmd/excalidraw-cli
+```
+
 ## Install and keep a session online
 
 Build a pinned local executable from a checkout with Go 1.26.11 available. This uses a work-directory binary, so it also works in a clean evaluation workspace.
