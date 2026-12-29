@@ -38,3 +38,19 @@ func readLegacy(endpoint, inviteFile string, timeout time.Duration, updates int)
 	}
 	return result, nil
 }
+
+func getLegacyAsset(endpoint, inviteFile, storage, id, output string) (response, error) {
+	data, mime, err := agentroom.ReadLegacyAsset(endpoint, inviteFile, storage, id)
+	result := response{"profile": "legacy", "id": id}
+	if err != nil {
+		return result, err
+	}
+	if err := writeNewArtifact(output, data); err != nil {
+		return result, err
+	}
+	result["code"] = "OK"
+	result["mime_type"] = mime
+	result["bytes"] = len(data)
+	result["sha256"] = agentroom.AssetID(data)
+	return result, nil
+}

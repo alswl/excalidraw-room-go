@@ -85,6 +85,7 @@ excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID
 excalidraw-cli scene export --server URL --invite-file PATH --output PATH [--format excalidraw|png|svg]
 excalidraw-cli asset add --server URL --invite-file PATH --id REQUEST --input PATH [--dry-run | --confirm room]
 excalidraw-cli asset get --server URL --invite-file PATH --id FILE --output PATH
+excalidraw-cli asset get --legacy --server URL --invite-file PATH --storage-origin URL --id FILE --output PATH
 excalidraw-cli request status --server URL --invite-file PATH --id ID`
 
 func run(args []string) (response, error) {
@@ -113,7 +114,7 @@ func run(args []string) (response, error) {
 	invitePath := options.String("invite-file", "", "")
 	var legacy bool
 	var timeout time.Duration
-	if command == "room join" || command == "scene list" || command == "scene apply" {
+	if command == "room join" || command == "scene list" || command == "scene apply" || command == "asset get" {
 		options.BoolVar(&legacy, "legacy", false, "")
 	}
 	if command == "room join" || command == "scene list" {
@@ -145,7 +146,14 @@ func run(args []string) (response, error) {
 	case "asset get":
 		id := options.String("id", "", "")
 		output := options.String("output", "", "")
+		storage := options.String("storage-origin", "", "")
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *id == "" || *output == "" {
+			return invalid()
+		}
+		if legacy {
+			return getLegacyAsset(*endpoint, *invitePath, *storage, *id, *output)
+		}
+		if *storage != "" {
 			return invalid()
 		}
 		return getAsset(*endpoint, *invitePath, *id, *output)

@@ -82,6 +82,10 @@ func extractAsset(files mapFiles, id string) ([]byte, error) {
 	if json.Unmarshal(files[id], &file) != nil || file.ID != id {
 		return nil, &Failure{"INVALID_INPUT"}
 	}
+	return file.bytes()
+}
+
+func (file assetRecord) bytes() ([]byte, error) {
 	if file.URL == "" {
 		return nil, &Failure{"RESOURCE_UNAVAILABLE"}
 	}

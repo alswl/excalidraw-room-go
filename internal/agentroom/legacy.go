@@ -48,18 +48,28 @@ type legacyEvent struct {
 // ReadLegacy opens one bounded observation. It sends only the Socket.IO room
 // ID and never publishes a scene. The invite contents are never an endpoint.
 func ReadLegacy(endpoint, inviteFile string, timeout time.Duration, updates int) (LegacyObservation, error) {
+	observation, _, err := readLegacy(endpoint, inviteFile, timeout, updates)
+	return observation, err
+}
+
+func readLegacy(endpoint, inviteFile string, timeout time.Duration, updates int) (LegacyObservation, cipher.AEAD, error) {
 	result := LegacyObservation{Profile: "legacy", State: "disconnected", Scope: "peer_observation"}
 	if timeout < 100*time.Millisecond || timeout > 30*time.Second || updates < 0 || updates > 32 {
-		return result, &Failure{"INVALID_INPUT"}
+		return result, nil, &Failure{"INVALID_INPUT"}
 	}
 	client, err := NewClient(endpoint)
 	if err != nil {
-		return result, err
+		return result, nil, err
 	}
 	room, aead, err := readLegacyInvite(inviteFile)
 	if err != nil {
-		return result, err
+		return result, nil, err
 	}
+	result, err = observeLegacy(client.endpoint, room, aead, timeout, updates, result)
+	return result, aead, err
+}
+
+func observeLegacy(endpoint, room string, aead cipher.AEAD, timeout time.Duration, updates int, result LegacyObservation) (LegacyObservation, error) {
 	result.Room = room
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -87,7 +97,7 @@ func ReadLegacy(endpoint, inviteFile string, timeout time.Duration, updates int)
 	opts.SetTimeout(timeout + time.Second)
 	opts.SetTransports(types.NewSet[engine.TransportCtor](&legacyWebSocketBuilder{ctx, report}))
 	opts.SetParser(legacyOrderedParser{socketparser.NewParser(), onEvent})
-	s := socket.NewManager(client.endpoint, opts).Socket("/", opts)
+	s := socket.NewManager(endpoint, opts).Socket("/", opts)
 	_ = s.On("init-room", func(...any) {
 		if joined.CompareAndSwap(false, true) && s.Emit("join-room", room) != nil {
 			report("DISCONNECTED")

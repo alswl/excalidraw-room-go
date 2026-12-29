@@ -1,18 +1,28 @@
 package main
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"image"
+	"image/jpeg"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -100,6 +110,10 @@ func TestLegacyRoomCLI(t *testing.T) {
 		AssetState  string   `json:"asset_state"`
 		Missing     []string `json:"missing_file_ids"`
 		MissingRefs []string `json:"images_without_file_id"`
+		ID          string   `json:"id"`
+		MIME        string   `json:"mime_type"`
+		Digest      string   `json:"sha256"`
+		Bytes       int      `json:"bytes"`
 	}
 	run := func(args ...string) (legacyResult, int) {
 		t.Helper()
@@ -144,6 +158,175 @@ func TestLegacyRoomCLI(t *testing.T) {
 	observe := func(path, wait string, updates ...string) []string {
 		return append([]string{"scene", "list", "--legacy", "--server", relay.URL, "--invite-file", path, "--timeout", wait}, updates...)
 	}
+
+	t.Run("http_storage_asset_readback", func(t *testing.T) {
+		var escaped atomic.Int32
+		outside := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			escaped.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer outside.Close()
+		scene := func() {
+			send("SCENE_INIT", `[{"id":"native-image","type":"image","version":1,"versionNonce":18,
+				"fileId":"owned-checker","status":"saved","future":{"preserve":9007199254740993},
+				"link":"`+outside.URL+`/from-drawing"},
+				{"id":"jpeg","type":"image","version":1,"versionNonce":19,"fileId":"jpeg-file"},
+				{"id":"missing","type":"image","version":1,"versionNonce":20,"fileId":"missing-file"},
+				{"id":"locked","type":"image","version":1,"versionNonce":21,"fileId":"wrong-key-file"},
+				{"id":"malformed","type":"image","version":1,"versionNonce":22,"fileId":"malformed-envelope"},
+				{"id":"metadata-mismatch","type":"image","version":1,"versionNonce":23,"fileId":"metadata-mismatch"},
+				{"id":"mime-mismatch","type":"image","version":1,"versionNonce":24,"fileId":"mime-mismatch"},
+				{"id":"body-limit","type":"image","version":1,"versionNonce":25,"fileId":"body-limit"},
+				{"id":"inflate-limit","type":"image","version":1,"versionNonce":26,"fileId":"inflate-limit"},
+				{"id":"redirect","type":"image","version":1,"versionNonce":27,"fileId":"redirect"},
+				{"id":"unsafe-path","type":"image","version":1,"versionNonce":28,"fileId":"../escape"},
+				{"id":"tombstone","type":"image","version":2,"versionNonce":29,"fileId":"tombstone-file","isDeleted":true}]`)
+		}
+		scenario.Store(&scene)
+		var seed struct {
+			Files map[string]struct {
+				URL string `json:"dataURL"`
+			}
+		}
+		if err := json.Unmarshal(fileBytes(t, "testdata/core-render.excalidraw"), &seed); err != nil {
+			t.Fatal(err)
+		}
+		dataURL := seed.Files["owned-checker"].URL
+		original, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(dataURL, "data:image/png;base64,"))
+		if err != nil || len(original) == 0 {
+			t.Fatal("fixed PNG seed is invalid")
+		}
+		var baselineJPEG bytes.Buffer
+		if err := jpeg.Encode(&baselineJPEG, image.NewGray(image.Rect(0, 0, 2, 3)), nil); err != nil {
+			t.Fatal(err)
+		}
+		jpegURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(baselineJPEG.Bytes())
+		metadata := func(id, mime string) string {
+			return `{"id":"` + id + `","mimeType":"` + mime + `","created":12345,"lastRetrieved":12346}`
+		}
+		wrongKey := append([]byte(nil), key...)
+		wrongKey[0] ^= 1
+		wrongBlock, err := aes.NewCipher(wrongKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrongAEAD, err := cipher.NewGCM(wrongBlock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := map[string][]byte{
+			"owned-checker":      legacyHTTPFile(t, aead, metadata("owned-checker", "image/png"), dataURL),
+			"jpeg-file":          legacyHTTPFile(t, aead, metadata("jpeg-file", "image/jpeg"), jpegURL),
+			"wrong-key-file":     legacyHTTPFile(t, wrongAEAD, metadata("wrong-key-file", "image/png"), dataURL),
+			"malformed-envelope": {0, 0, 0, 1, 255, 255, 255, 255},
+			"metadata-mismatch":  legacyHTTPFile(t, aead, `{"id":"other-id","ID":"metadata-mismatch","mimeType":"image/png"}`, dataURL),
+			"mime-mismatch": legacyHTTPFile(t, aead, metadata("mime-mismatch", "image/jpeg"),
+				"data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(original)),
+			"inflate-limit": legacyHTTPFile(t, aead, metadata("inflate-limit", "image/png"),
+				"data:image/png;base64,"+strings.Repeat("A", 4<<20)),
+		}
+		var gets atomic.Int32
+		storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gets.Add(1)
+			id, hasPrefix := strings.CutPrefix(r.URL.Path, "/api/v2/files/")
+			if r.Method != http.MethodGet || !hasPrefix || r.URL.RawQuery != "" ||
+				r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Referer") != "" ||
+				strings.Contains(r.RequestURI, encodedKey) {
+				t.Error("unexpected storage request shape")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			switch id {
+			case "missing-file":
+				w.WriteHeader(http.StatusNotFound)
+			case "redirect":
+				http.Redirect(w, r, outside.URL+"/from-redirect", http.StatusFound)
+			case "body-limit":
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				_, _ = io.WriteString(w, strings.Repeat("x", (4<<20)+1))
+			default:
+				data, ok := files[id]
+				if !ok {
+					t.Error("unreferenced or unsafe storage ID reached HTTP")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = w.Write(data)
+			}
+		}))
+		defer storage.Close()
+		listed := check(0, "OK", observe(invite, "2s")...)
+		byID := byID(t, listed.Document)
+		if !slices.Contains(listed.Missing, "owned-checker") || listed.AssetState != "unavailable" ||
+			string(listed.Document["files"]) != "{}" || string(byID["native-image"]["future"]) != `{"preserve":9007199254740993}` ||
+			string(byID["tombstone"]["isDeleted"]) != "true" || gets.Load() != 0 {
+			t.Fatal("unconfigured legacy observation changed the image or claimed its bytes")
+		}
+		getAsset := func(want int, code, origin, id, output string) legacyResult {
+			t.Helper()
+			args := []string{"asset", "get", "--legacy", "--server", relay.URL, "--invite-file", invite,
+				"--id", id, "--output", output}
+			if origin != "" {
+				args = append(args, "--storage-origin", origin)
+			}
+			result, exit := run(args...)
+			if exit != want || result.Code != code {
+				t.Fatalf("legacy HTTP asset exit=%d code=%s, want %d %s", exit, result.Code, want, code)
+			}
+			return result
+		}
+		for _, file := range []struct {
+			id, mime string
+			data     []byte
+		}{
+			{"owned-checker", "image/png", original},
+			{"jpeg-file", "image/jpeg", baselineJPEG.Bytes()},
+		} {
+			output := filepath.Join(dir, file.id+".asset")
+			got := getAsset(0, "OK", storage.URL, file.id, output)
+			sum := sha256.Sum256(file.data)
+			if got.ID != file.id || got.MIME != file.mime || got.Digest != hex.EncodeToString(sum[:]) ||
+				got.Bytes != len(file.data) || !bytes.Equal(fileBytes(t, output), file.data) {
+				t.Fatal("legacy HTTP storage did not return the original file bytes and metadata")
+			}
+		}
+		for _, tc := range []struct {
+			name, id, origin, code string
+			exit                   int
+			get                    bool
+		}{
+			{"without-opt-in", "owned-checker", "", "UNSUPPORTED_PROFILE", 3, false},
+			{"unreferenced", "unreferenced-file", storage.URL, "RESOURCE_UNAVAILABLE", 3, false},
+			{"tombstone", "tombstone-file", storage.URL, "RESOURCE_UNAVAILABLE", 3, false},
+			{"unsafe-id", "../escape", storage.URL, "INVALID_INPUT", 2, false},
+			{"non-origin", "owned-checker", storage.URL + "/wrong-path", "INVALID_INPUT", 2, false},
+			{"missing", "missing-file", storage.URL, "RESOURCE_UNAVAILABLE", 3, true},
+			{"wrong-key", "wrong-key-file", storage.URL, "KEY_REJECTED", 4, true},
+			{"malformed", "malformed-envelope", storage.URL, "INVALID_INPUT", 2, true},
+			{"wrong-metadata-id", "metadata-mismatch", storage.URL, "CONFLICT", 5, true},
+			{"wrong-mime", "mime-mismatch", storage.URL, "INVALID_INPUT", 2, true},
+			{"overlarge-http", "body-limit", storage.URL, "LIMIT_EXCEEDED", 7, true},
+			{"overlarge-inflated", "inflate-limit", storage.URL, "LIMIT_EXCEEDED", 7, true},
+			{"redirect", "redirect", storage.URL, "UNSUPPORTED_PROFILE", 3, true},
+		} {
+			before := gets.Load()
+			output := filepath.Join(dir, tc.name+".asset")
+			getAsset(tc.exit, tc.code, tc.origin, tc.id, output)
+			wantGets := before
+			if tc.get {
+				wantGets++
+			}
+			if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) || gets.Load() != wantGets {
+				t.Fatalf("%s did not fail without publishing an output or making unexpected requests", tc.name)
+			}
+		}
+		after := check(0, "OK", observe(invite, "2s")...)
+		if !reflect.DeepEqual(after.Document, listed.Document) || escaped.Load() != 0 {
+			t.Fatal("asset read changed the scene or followed an untrusted URL")
+		}
+	})
 
 	t.Run("init_and_updates_preserve_raw_scene", func(t *testing.T) {
 		steps := func() {
@@ -258,4 +441,28 @@ func TestLegacyRoomCLI(t *testing.T) {
 			t.Fatal("oversized frame exposed a scene")
 		}
 	})
+}
+
+func legacyHTTPFile(t *testing.T, aead cipher.AEAD, metadata, dataURL string) []byte {
+	t.Helper()
+	pack := func(chunks ...[]byte) []byte {
+		frame := binary.BigEndian.AppendUint32(nil, 1)
+		for _, chunk := range chunks {
+			frame = binary.BigEndian.AppendUint32(frame, uint32(len(chunk)))
+			frame = append(frame, chunk...)
+		}
+		return frame
+	}
+	var compressed bytes.Buffer
+	w := zlib.NewWriter(&compressed)
+	if _, err := w.Write(pack([]byte(metadata), []byte(dataURL))); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	iv := make([]byte, aead.NonceSize())
+	_, _ = rand.Read(iv)
+	return pack([]byte(`{"version":2,"compression":"pako@1","encryption":"AES-GCM"}`), iv,
+		aead.Seal(nil, iv, compressed.Bytes(), nil))
 }
