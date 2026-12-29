@@ -116,6 +116,12 @@ func (h *history) resolve(client *agentroom.Client) error {
 	if pending := h.data.Pending; pending != nil {
 		receipt, found, err := client.LookupReceipt(h.invite, pending.Record.Request)
 		if err != nil {
+			var conflict *agentroom.RecordedConflict
+			if errors.As(err, &conflict) && conflict.Digest == pending.Record.Digest {
+				next := h.data
+				next.Pending = nil
+				return h.save(next)
+			}
 			return err
 		}
 		if found {
@@ -134,8 +140,10 @@ func (h *history) result(id string, receipt agentroom.Receipt, change agentroom.
 		}
 	} else if h.data.Pending != nil {
 		var failure *agentroom.Failure
-		if errors.As(err, &failure) && (failure.Code == "HEAD_MOVED" || failure.Code == "REQUEST_ID_REUSED" ||
-			failure.Code == "INVALID_INPUT" || failure.Code == "LIMIT_EXCEEDED") {
+		var conflict *agentroom.RecordedConflict
+		if (errors.As(err, &conflict) && conflict.Digest == h.data.Pending.Record.Digest) ||
+			(errors.As(err, &failure) && (failure.Code == "HEAD_MOVED" || failure.Code == "REQUEST_ID_REUSED" ||
+				failure.Code == "INVALID_INPUT" || failure.Code == "LIMIT_EXCEEDED")) {
 			next := h.data
 			next.Pending = nil
 			if saveErr := h.save(next); saveErr != nil {

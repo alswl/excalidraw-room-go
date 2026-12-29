@@ -38,6 +38,11 @@ func main() {
 			result["conflict"] = conflict
 			result["action"] = "Read the current scene and recheck the target and its dependencies."
 			code = 5
+			var decision *agentroom.RecordedConflict
+			if errors.As(err, &decision) {
+				result["decision"] = "rejected"
+				result["checked_revision"] = decision.Revision
+			}
 		} else {
 			result["code"] = "IO_ERROR"
 			code = 7

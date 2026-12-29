@@ -47,6 +47,7 @@ type responseMeta struct {
 	status   int
 	proposal string
 	missing  bool
+	rejected bool
 }
 
 func (c *Client) callWith(method, path, token string, input, output any, headers map[string]string, meta *responseMeta) error {
@@ -82,6 +83,7 @@ func (c *Client) callWithContext(ctx context.Context, method, path, token string
 	if meta != nil {
 		meta.status = res.StatusCode
 		meta.proposal = res.Header.Get(proposalHeader)
+		meta.rejected = res.Header.Get(decisionHeader) == "rejected"
 	}
 	limited := io.LimitReader(res.Body, MaxBody+1)
 	switch res.StatusCode {
@@ -183,6 +185,9 @@ func (c *Client) Outcome(invite Invite, id string) (Receipt, Change, error) {
 	if err != nil {
 		return Receipt{}, Change{}, err
 	}
+	if r.rejected {
+		return Receipt{}, Change{}, c.openActorRejection(invite, r)
+	}
 	change, err := invite.openScopedOutcome(c.outcomeScope(), r)
 	return r.Receipt, change, err
 }
@@ -190,6 +195,13 @@ func (c *Client) Outcome(invite Invite, id string) (Receipt, Change, error) {
 // LookupReceipt distinguishes a definite missing ledger entry from a failed lookup.
 func (c *Client) LookupReceipt(invite Invite, id string) (Receipt, bool, error) {
 	r, found, err := c.lookupOutcome(invite, id, false)
+	if err == nil && r.rejected {
+		// Recovery requires the authenticated rejection details.
+		r, found, err = c.lookupOutcome(invite, id, true)
+		if err == nil && found {
+			err = c.openActorRejection(invite, r)
+		}
+	}
 	return r.Receipt, found, err
 }
 
@@ -210,12 +222,21 @@ func (c *Client) lookupOutcome(invite Invite, id string, includeChange bool) (re
 	if err != nil {
 		return receiptOutcome{}, false, err
 	}
-	if !validReceipt(result.Receipt, invite.Epoch, id, meta.proposal) {
+	if !acceptOutcome(&result, invite, id, meta) {
 		return receiptOutcome{}, false, &Failure{"UNCONFIRMED"}
 	}
-	result.Proposal = meta.proposal
-	result.HasChange = len(result.Outcome) != 0
 	return result, true, nil
+}
+
+func acceptOutcome(result *receiptOutcome, invite Invite, id string, meta responseMeta) bool {
+	result.Proposal = meta.proposal
+	result.rejected = meta.rejected
+	result.HasChange = !result.rejected && len(result.Outcome) != 0
+	if result.rejected {
+		return result.ID == id && result.Epoch == invite.Epoch && result.Revision > 0 &&
+			hashString(result.Digest) && hashString(result.Proposal)
+	}
+	return validReceipt(result.Receipt, invite.Epoch, id, meta.proposal)
 }
 
 func validReceipt(receipt Receipt, epoch, id, proposal string) bool {
@@ -303,11 +324,15 @@ func (c *Client) mutateHead(invite Invite, id, digest string, preview bool, plan
 			if result.Digest != digest {
 				return Receipt{}, Change{}, false, &Failure{"REQUEST_ID_REUSED"}
 			}
-			change, err := invite.openScopedOutcome(c.outcomeScope(), result)
-			return result.Receipt, change, true, err
+			return c.resolveOutcome(invite, result, true)
 		}
 	}
 	change, err := plan(root.Revision, doc)
+	if !preview && c.actor.ID != "" {
+		if conflict := AsConflict(err); conflict != nil {
+			return c.recordConflict(invite, id, digest, root, *conflict)
+		}
+	}
 	if err != nil || preview {
 		return Receipt{}, change, false, err
 	}
@@ -353,15 +378,20 @@ func (c *Client) submit(invite Invite, input Commit) (Receipt, Change, bool, err
 	if err != nil {
 		return Receipt{}, Change{}, false, err
 	}
-	if !validReceipt(result.Receipt, invite.Epoch, input.ID, meta.proposal) || result.Digest != input.Digest {
+	if !acceptOutcome(&result, invite, input.ID, meta) || result.Digest != input.Digest {
 		return Receipt{}, Change{}, false, &Failure{"UNCONFIRMED"}
 	}
-	if meta.status == http.StatusCreated && (result.Revision != input.Revision || meta.proposal != input.proposal() ||
+	if meta.status == http.StatusCreated && (result.rejected || result.Revision != input.Revision || meta.proposal != input.proposal() ||
 		!bytes.Equal(result.Outcome, input.Outcome)) {
 		return Receipt{}, Change{}, false, &Failure{"UNCONFIRMED"}
 	}
-	result.Proposal = meta.proposal
-	result.HasChange = len(result.Outcome) != 0
+	return c.resolveOutcome(invite, result, meta.status == http.StatusOK)
+}
+
+func (c *Client) resolveOutcome(invite Invite, result receiptOutcome, repeated bool) (Receipt, Change, bool, error) {
+	if result.rejected {
+		return Receipt{}, Change{}, repeated, c.openActorRejection(invite, result)
+	}
 	change, err := invite.openScopedOutcome(c.outcomeScope(), result)
-	return result.Receipt, change, meta.status == http.StatusOK, err
+	return result.Receipt, change, repeated, err
 }

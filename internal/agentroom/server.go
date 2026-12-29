@@ -222,6 +222,9 @@ func (c Commit) valid() bool {
 
 func writeReceipt(w http.ResponseWriter, r *http.Request, status int, result receiptOutcome) {
 	w.Header().Set(proposalHeader, result.Proposal)
+	if result.rejected {
+		w.Header().Set(decisionHeader, "rejected")
+	}
 	// Older clients use a strict decoder and receive the original receipt JSON.
 	result.Proposal = ""
 	if r.Header.Get(outcomeHeader) != "1" {
@@ -274,10 +277,7 @@ func (c *Coordinator) advanceRoom(room *room, change Commit, owner commitOwner) 
 	room.headID, room.headWriter, room.headActor, room.headAt = change.ID, owner.browser, owner.actor, time.Now()
 	switch {
 	case owner.actor != "":
-		if room.actorReceipts == nil {
-			room.actorReceipts = make(map[actorRequest]receiptOutcome)
-		}
-		room.actorReceipts[actorRequest{owner.actor, change.ID}] = result
+		room.putActorOutcome(actorRequest{owner.actor, change.ID}, result)
 	case owner.browser != "":
 		if room.browsers.writes == nil {
 			room.browsers.writes = make(map[browserWriterRequest]receiptOutcome)

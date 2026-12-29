@@ -10,6 +10,7 @@ type receiptOutcome struct {
 	Receipt
 	Outcome      []byte `json:"outcome,omitempty"`
 	baseProposal string
+	rejected     bool
 }
 
 func (i Invite) outcomeContext(r Receipt) []byte {

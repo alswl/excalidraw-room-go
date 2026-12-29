@@ -274,7 +274,7 @@ func (c *Coordinator) recordBrowserApplication(r *http.Request, id string, key b
 		}
 		saved, committed = room.browsers.writes[browserWriterRequest{key.writer, key.request}]
 	}
-	if evidence.Commit.ID != key.request || !committed || !sameBrowserCommit(evidence.Commit, saved.Receipt) {
+	if evidence.Commit.ID != key.request || !committed || saved.rejected || !sameBrowserCommit(evidence.Commit, saved.Receipt) {
 		return BrowserEvidence{}, http.StatusConflict, "CONFLICT"
 	}
 	if len(evidence.Sealed) < 28 || len(evidence.Sealed) > maxBrowserEnvelope {

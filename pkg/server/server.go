@@ -31,6 +31,7 @@ func New(cfg config.Config) *Server {
 		router.Get(agentroom.Path+"/{room}/requests/{request}", coordinator.Room)
 		actor := agentroom.Path + "/{room}/actors/{actor}"
 		router.Put(actor, coordinator.ActorRequest)
+		router.Post(actor+"/rejections", coordinator.ActorRejection)
 		router.Get(actor+"/requests/{request}", coordinator.ActorRequest)
 		router.Get(agentroom.Path+"/{room}/members", coordinator.Presence)
 		router.Post(agentroom.Path+"/{room}/members/{member}", coordinator.Presence)

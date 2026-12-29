@@ -125,6 +125,10 @@ excalidraw-cli room reconnect --server "$relay" --invite-file "$invite" --sessio
 
 Without a session file, requests use the existing room ledger. Reconnect defaults to `--request-scope room` for existing callers. Select `actor` explicitly to recover a session request. The CLI never searches another namespace when an outcome is missing. Existing request records and undo journals remain room-scoped. An actor history is bound to that actor. Asset staging and document import retain their existing room-scoped commands. Both scopes edit the same canvas.
 
+For a session-scoped conditional edit, a token conflict with element details is finalized against the exact authenticated head. The coordinator retains the encrypted conflict under that actor and request ID. It checks both the revision and the encrypted head hash under the room lock. Recording the decision leaves the scene, revision and presence stream unchanged. Apply, actor status and actor reconnect return exit 5 with `decision: rejected`, `checked_revision` and the original `conflict`. A lost response can be recovered with the same actor and request. An unreadable or absent decision remains `UNCONFIRMED`. Preview failures and transport failures before the decision is stored leave no rejection record. A head that moved during finalization must be checked again.
+
+The actor rejection path applies to new actor-scoped requests. Existing room-scoped status results, Agent defaults and browser-origin receipts keep their existing formats and behavior. The actor endpoint stores decisions in the same bounded in-memory ledger as actor commits. Rejected decisions have a separate authenticated outcome context and cannot serve as application receipts.
+
 ## Confirm an edit at a named browser target
 
 Use this confirmation scope in a strict room with a cooperating target already provisioned by the operator for the room and epoch. Pass the target's nonsecret, case-sensitive name using 1–64 ASCII letters, digits, underscores or hyphens. The CLI uses the existing private Agent invite. The target bearer stays with the target.
