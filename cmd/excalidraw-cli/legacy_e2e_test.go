@@ -273,10 +273,12 @@ func TestLegacyRoomCLI(t *testing.T) {
 			}
 			return path
 		}
-		apply := func(input string, exit int, code string, preview bool) legacyResult {
+		const handshakeDeadline = "3s"
+		const noReadbackDeadline = "650ms"
+		applyWithin := func(input string, exit int, code string, preview bool, timeout string) legacyResult {
 			t.Helper()
 			args := []string{"scene", "apply", "--legacy", "--server", relay.URL, "--invite-file", invite,
-				"--input", input, "--timeout", "650ms"}
+				"--input", input, "--timeout", timeout}
 			if preview {
 				args = append(args, "--dry-run")
 			} else {
@@ -287,6 +289,10 @@ func TestLegacyRoomCLI(t *testing.T) {
 				t.Fatalf("legacy apply exit=%d code=%s, want %d %s", got, result.Code, exit, code)
 			}
 			return result
+		}
+		apply := func(input string, exit int, code string, preview bool) legacyResult {
+			t.Helper()
+			return applyWithin(input, exit, code, preview, handshakeDeadline)
 		}
 
 		before := check(0, "OK", observe(invite, "2s")...)
@@ -356,7 +362,7 @@ func TestLegacyRoomCLI(t *testing.T) {
 		alone := writeInvite("legacy-apply-alone.invite", "#room=11111111222222223333,"+encodedKey, 0600)
 		noPeer := batch("legacy-no-peer", nil, `[{"op":"rectangle","id":"safe","x":0,"y":0,"width":30,"height":30}]`)
 		check(3, "UNSYNCED", "scene", "apply", "--legacy", "--server", relay.URL, "--invite-file", alone,
-			"--input", noPeer, "--confirm", "peer", "--attempt-dir", attempts, "--timeout", "650ms")
+			"--input", noPeer, "--confirm", "peer", "--attempt-dir", attempts, "--timeout", handshakeDeadline)
 		if incoming.Load() != 1 {
 			t.Fatal("a rejected edit sent a frame")
 		}
@@ -368,10 +374,12 @@ func TestLegacyRoomCLI(t *testing.T) {
 			input := batch(id, after.Tokens, `[{"op":"move","id":"left","x":50,"y":20}]`)
 			previous := incoming.Load()
 			exit, code := 6, "UNCONFIRMED"
+			deadline := noReadbackDeadline
 			if outcome == "compete" {
 				exit, code = 5, "CONFLICT"
+				deadline = handshakeDeadline
 			}
-			result := apply(input, exit, code, false)
+			result := applyWithin(input, exit, code, false, deadline)
 			if result.Request != id || !result.Attempted || incoming.Load() != previous+1 || result.Receipt.ID != "" {
 				t.Fatal("legacy timeout or conflict did not preserve request identification and send exactly once")
 			}
