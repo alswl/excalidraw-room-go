@@ -253,6 +253,7 @@ func TestAgentRoomCLI(t *testing.T) {
 	}
 	verifyMovedArrow(t, aBeforeMove.Document, bFinal.Document, source, target)
 	exerciseEditing(t, run, batch, read, a, b, bFinal, source, target)
+	exerciseAssets(t, run, write, batch, read, a, b, dir)
 }
 
 func exerciseEditing(

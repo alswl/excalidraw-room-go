@@ -55,8 +55,13 @@ type Conflict struct {
 func (Conflict) Error() string { return "CONFLICT" }
 
 type Change struct {
-	IDs      map[string]string `json:"ids"`
-	Affected []string          `json:"affected"`
+	IDs          map[string]string            `json:"ids"`
+	Copies       map[string]map[string]string `json:"copies,omitempty"`
+	GroupIDs     map[string]string            `json:"group_ids,omitempty"`
+	FileIDs      map[string]string            `json:"file_ids,omitempty"`
+	Affected     []string                     `json:"affected"`
+	ReplaceToken string                       `json:"replace_token,omitempty"`
+	BaseRevision uint64                       `json:"base_revision,omitempty"`
 }
 
 func put(e map[string]json.RawMessage, key string, value any) {
@@ -172,14 +177,9 @@ func (d Document) Apply(room string, b Batch) (Change, error) {
 	for id := range e.changed {
 		e.change.Affected = append(e.change.Affected, id)
 		element := e.index[id]
-		version := field[int](element, "version")
-		if version >= math.MaxInt32 {
-			return Change{}, &Failure{"LIMIT_EXCEEDED"}
+		if err := advanceElement(element, b.ID); err != nil {
+			return Change{}, err
 		}
-		put(element, "version", version+1)
-		put(element, "updated", time.Now().UnixMilli())
-		nonce := sha256.Sum256([]byte(b.ID + "/" + id))
-		put(element, "versionNonce", binary.BigEndian.Uint32(nonce[:])&math.MaxInt32)
 	}
 	sort.Strings(e.change.Affected)
 	put(d, "elements", e.elements)
@@ -217,6 +217,8 @@ func (e *edit) apply(room string, op Operation) error {
 		return e.layer(op)
 	case "delete":
 		return e.delete(op.ID)
+	case "copy":
+		return e.copy(room, op)
 	default:
 		return &Failure{"INVALID_INPUT"}
 	}
@@ -551,5 +553,15 @@ func AsConflict(err error) *Conflict {
 	if errors.As(err, &result) {
 		return &result
 	}
+	return nil
+}
+
+func advanceElement(element Element, request string) error {
+	if err := advanceVersion(element); err != nil {
+		return err
+	}
+	put(element, "updated", time.Now().UnixMilli())
+	nonce := sha256.Sum256([]byte(request + "/" + field[string](element, "id")))
+	put(element, "versionNonce", binary.BigEndian.Uint32(nonce[:])&math.MaxInt32)
 	return nil
 }

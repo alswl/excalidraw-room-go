@@ -49,7 +49,7 @@ func main() {
 
 func exitCode(code string) int {
 	switch code {
-	case "INVALID_INPUT", "REQUEST_ID_REUSED":
+	case "INVALID_INPUT", "REQUEST_ID_REUSED", "CONFIRMATION_REQUIRED", "NO_UNDO":
 		return 2
 	case "UNSYNCED", "DISCONNECTED", "UNSUPPORTED_PROFILE", "RESOURCE_UNAVAILABLE":
 		return 3
@@ -68,7 +68,10 @@ const usage = `excalidraw-cli version
 excalidraw-cli room create --server URL --create-token-file PATH --invite-out PATH [--seed PATH]
 excalidraw-cli room join|status --server URL --invite-file PATH
 excalidraw-cli scene list --server URL --invite-file PATH
-excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--dry-run | --confirm room]
+excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--dry-run | --confirm room [--history PATH]]
+excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID --confirm room
+excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID [--replace] [--dry-run | --confirm TOKEN]
+excalidraw-cli scene export --server URL --invite-file PATH --output PATH [--format excalidraw]
 excalidraw-cli request status --server URL --invite-file PATH --id ID`
 
 func run(args []string) (response, error) {
@@ -96,15 +99,43 @@ func run(args []string) (response, error) {
 	}
 	invitePath := options.String("invite-file", "", "")
 	switch command {
+	case "scene undo":
+		id := options.String("id", "", "")
+		history := options.String("history", "", "")
+		confirm := options.String("confirm", "", "")
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *id == "" || *history == "" || *confirm != "room" {
+			return invalid()
+		}
+		return sceneUndo(*endpoint, *invitePath, *id, *history)
+	case "scene import":
+		input := options.String("input", "", "")
+		id := options.String("id", "", "")
+		replace := options.Bool("replace", false, "")
+		dryRun := options.Bool("dry-run", false, "")
+		confirm := options.String("confirm", "", "")
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *input == "" || *id == "" ||
+			(*dryRun && *confirm != "") || (!*replace && !*dryRun && *confirm != "room") {
+			return invalid()
+		}
+		request := agentroom.Import{ID: *id, Replace: *replace, Confirm: *confirm}
+		return sceneImport(*endpoint, *invitePath, *input, request, *dryRun)
+	case "scene export":
+		output := options.String("output", "", "")
+		format := options.String("format", "excalidraw", "")
+		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *output == "" || *format != "excalidraw" {
+			return invalid()
+		}
+		return sceneExport(*endpoint, *invitePath, *output)
 	case "scene apply":
 		input := options.String("input", "", "")
 		dryRun := options.Bool("dry-run", false, "")
 		confirm := options.String("confirm", "", "")
+		history := options.String("history", "", "")
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *input == "" ||
 			(!*dryRun && *confirm != "room") || (*dryRun && *confirm != "") {
 			return invalid()
 		}
-		return apply(*endpoint, *invitePath, *input, *dryRun)
+		return apply(*endpoint, *invitePath, *input, *history, *dryRun)
 	case "room join", "room status", "scene list", "request status":
 		var id string
 		if command == "request status" {
@@ -220,7 +251,7 @@ func read(endpoint, invitePath, command, id string) (response, error) {
 	return result, nil
 }
 
-func apply(endpoint, invitePath, input string, dryRun bool) (response, error) {
+func apply(endpoint, invitePath, input, history string, dryRun bool) (response, error) {
 	client, invite, err := openRoom(endpoint, invitePath)
 	if err != nil {
 		return nil, err
@@ -236,8 +267,15 @@ func apply(endpoint, invitePath, input string, dryRun bool) (response, error) {
 	if err := batch.Validate(); err != nil {
 		return nil, err
 	}
-	result := response{"request_id": batch.ID}
+	if history != "" && !dryRun {
+		return trackedApply(client, invite, batch, history)
+	}
 	receipt, change, repeated, err := client.Apply(invite, batch, dryRun)
+	return mutationResult(batch.ID, dryRun, receipt, change, repeated, err)
+}
+
+func mutationResult(id string, dryRun bool, receipt agentroom.Receipt, change agentroom.Change, repeated bool, err error) (response, error) {
+	result := response{"request_id": id}
 	if err != nil {
 		return result, err
 	}

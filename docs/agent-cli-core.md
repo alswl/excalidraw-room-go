@@ -12,7 +12,7 @@ ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -v -run '^TestAgentRoomCLI$' ./cmd/
 ASDF_GOLANG_VERSION=1.26.11 go test -count=1 ./pkg/config ./pkg/server
 ```
 
-The first test builds the actual CLI, runs the production HTTP handler on a loopback listener, launches separate CLI processes for A and B, and logs their arguments, exit codes, and JSON responses. It creates its own drawing and image. It exercises a verified empty room, then a seeded room where A adds named nodes, B discovers the node IDs and binds a labelled arrow, and A moves a node. It compares the two final reads and checks original content, the direction and geometry of the arrow, previews, duplicate requests, stale versions, missing access, a wrong key, and recovery after a dropped commit response. The editing checks continue in the same room and cover element kinds, geometry, style, frame membership, grouping, layer order, atomic rejection, tombstones, and replay after a later edit.
+The first test builds the actual CLI, runs the production HTTP handler on a loopback listener, launches separate CLI processes for A and B, and logs their arguments, exit codes, and JSON responses. It creates its own drawing and image. It exercises a verified empty room, then a seeded room where A adds named nodes, B discovers the node IDs and binds a labelled arrow, and A moves a node. It compares the two final reads and checks original content, the direction and geometry of the arrow, previews, duplicate requests, stale versions, missing access, a wrong key, and recovery after a dropped commit response. The editing checks continue in the same room and cover element kinds, geometry, style, frame membership, grouping, layer order, atomic rejection, tombstones, and replay after a later edit. The interchange checks cover repeated imports, file and reference collisions, preview and replace confirmation, export, copying bindings, and cross-agent undo conflicts.
 
 ## Run the CLI
 
@@ -56,12 +56,34 @@ Use keys from the most recent `scene list` in `expect`. Tokens cover existing ta
 | `move`, `resize`, `rotate` | Use absolute `x`/`y`, `width`/`height`, or `angle` in radians. Bound arrows and text follow their geometry dependencies. Moving a frame moves only its boundary. Bound arrows and labels derive their geometry from their bindings. |
 | `style`, `lock`, `unlock` | A `style` object can set stroke and fill color, fill and stroke style, stroke width, roughness, opacity, and text font size, font family, or alignment. Use `unlock` before editing locked elements. |
 | `group`, `ungroup`, `layer` | Group two or more element IDs in `members`, then use the returned group ID to ungroup. Layer moves a single element using `direction` of `front`, `back`, `forward`, or `backward`. |
+| `copy` | Supply selected element IDs in `members` and an operation handle in `id`. Optional `x`/`y` are displacement, with a default of 20 on each axis. Copies get fresh IDs and groups and retain existing file IDs. Internal bindings, labels and frames are remapped. External references are detached. |
 | `set-frame`, `delete` | Set a frame ID in `frame`, or omit it to detach. Delete creates a tombstone, removes live references, tombstones owned labels, detaches only affected arrow endpoints, and clears frame membership when deleting a frame. |
 
 Successful mutations return `COMMITTED` with a room receipt. A lost receipt returns `UNCONFIRMED` and exit 6. Query the original request ID before retrying. During the same live epoch, an identical request returns its prior receipt and a changed intent under that ID is rejected. Exits 2, 3, 4, 5, and 7 report invalid input, unavailable state/profile, key/access failure, conflict or attempted edits of a tombstone, and I/O/size limits respectively.
+
+## Import, export, and replacement
+
+```sh
+excalidraw-cli scene import --server "$relay" --invite-file "$invite_a" --id merge-one --input drawing.excalidraw --dry-run
+excalidraw-cli scene import --server "$relay" --invite-file "$invite_a" --id merge-one --input drawing.excalidraw --confirm room
+excalidraw-cli scene export --server "$relay" --invite-file "$invite_b" --output readback.excalidraw
+```
+
+Merge allocates fresh IDs on element, group, and file collisions and updates their known references. Ambiguous duplicate IDs inside the input or dangling known references are rejected. Original embedded data URLs are retained without resampling. Existing metadata stays active on merge and colliding source metadata is retained under an import-specific key. Unknown element and file fields remain opaque. Export writes an owner-only snapshot to a new path and rejects an existing destination.
+
+For replacement, redo import with `--replace --dry-run` and pass the resulting `change.replace_token` as `--confirm` with the same source and request ID. The token binds the room epoch, revision and input. A different revision requires a fresh preview. The new document becomes active and the old elements become tombstones. Prior extension metadata and embedded files remain in the exported document.
+
+## Undo a tracked batch
+
+```sh
+excalidraw-cli scene apply --server "$relay" --invite-file "$invite_a" --input "$batch" --history "$history_a" --confirm room
+excalidraw-cli scene undo --server "$relay" --invite-file "$invite_a" --history "$history_a" --id undo-node-request --confirm room
+```
+
+Use a separate private history path per Agent and room. A tracked batch records its inverse in this encrypted, owner-only local file before sending the commit. Undo uses the latest tracked batch's receipt, gives restored elements new versions, and leaves unrelated changes intact. If another batch modified any affected element, undo returns a conflict. Undo of a reorder also checks the order observed immediately after the tracked batch. Preview writes neither a room revision nor a history file. A shared invite does not identify a person. Ownership for this CLI command is defined by access to the private local history file, which must stay with the original Agent. Only tracked `scene apply` batches enter that history. Resolve an unconfirmed tracked commit by its original request ID before moving on.
 
 ## Scope and limits
 
 The coordinator stores only encrypted roots, capability hashes, and receipt metadata in server memory. One server instance holds up to 32 rooms and 256 committed requests per room, with a 1 MiB API request limit including JSON and encoding overhead, and up to 1,000 scene elements. A saturated coordinator rejects new work and keeps existing receipts. A server restart discards rooms and receipts, so old invites fail access rather than creating empty rooms. This slice uses one shared room capability and a room-wide request ID namespace. It provides room commit confirmation. Clients are trusted to construct semantically valid edits.
 
-A1–A4 remain the Core target. The CLI covers synchronous join/status and independent reads, the element kinds and edit operations above, tombstones with reference cleanup, preview and room receipts, and preservation of seeded assets and unknown content. Remaining work includes the session daemon, installation and presence/watch, local undo, copying, standalone binding and retargeting, broader compound geometry and layer behavior, simultaneous edit/delete and reconnect matrix, automatic disjoint rebase, durable recovery, general import/export, image transfer, and PNG/SVG. The original browser UI gate and the later mock review still apply. Browser adaptation, migration, browser receipts, dual runtime Skill evaluation, and independent verification are separate gates.
+A1–A4 remain the Core target. The CLI covers synchronous join/status and independent reads, the element kinds and edit operations above, tombstones with reference cleanup, preview and room receipts, and preservation of seeded assets and unknown content. Remaining work includes the session daemon, installation and presence/watch, keeping external bindings on copy, standalone binding and retargeting, broader compound geometry and layer behavior, simultaneous edit/delete and reconnect matrix, automatic disjoint rebase, durable recovery, browser-side image transfer, PNG/SVG, and both Skill environments. The original browser UI gate and the later mock review still apply. Browser adaptation, migration, browser receipts, dual runtime Skill evaluation, and independent verification are separate gates.

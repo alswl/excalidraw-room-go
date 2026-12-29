@@ -1,0 +1,56 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+
+	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+)
+
+func sceneImport(endpoint, invitePath, inputPath string, input agentroom.Import, preview bool) (response, error) {
+	client, invite, err := openRoom(endpoint, invitePath)
+	if err != nil {
+		return nil, err
+	}
+	data, err := readInput(inputPath)
+	if err != nil {
+		return nil, err
+	}
+	input.Source, err = agentroom.ReadImportDocument(data)
+	if err != nil {
+		return nil, err
+	}
+	receipt, change, repeated, err := client.Import(invite, input, preview)
+	return mutationResult(input.ID, preview, receipt, change, repeated, err)
+}
+
+func sceneExport(endpoint, invitePath, output string) (response, error) {
+	client, invite, err := openRoom(endpoint, invitePath)
+	if err != nil {
+		return nil, err
+	}
+	root, doc, err := client.Read(invite)
+	if err != nil {
+		return nil, err
+	}
+	temp, err := os.CreateTemp(filepath.Dir(output), ".agent-export-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.Remove(temp.Name()) }()
+	writeErr := json.NewEncoder(temp).Encode(doc)
+	closeErr := temp.Close()
+	if writeErr != nil {
+		return nil, writeErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	// Publishing through a hard link keeps an existing output untouched,
+	// including a file created concurrently after reading the room.
+	if err := os.Link(temp.Name(), output); err != nil {
+		return nil, err
+	}
+	return response{"code": "OK", "revision": root.Revision, "format": "excalidraw"}, nil
+}

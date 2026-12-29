@@ -147,7 +147,7 @@ func (i Invite) aead() (cipher.AEAD, error) {
 	return cipher.NewGCMWithRandomNonce(block)
 }
 
-func (i Invite) intentDigest(batch Batch) (string, error) {
+func (i Invite) intentDigest(intent any) (string, error) {
 	key, err := i.key()
 	if err != nil {
 		return "", err
@@ -157,7 +157,7 @@ func (i Invite) intentDigest(batch Batch) (string, error) {
 		return "", err
 	}
 	mac := hmac.New(sha256.New, macKey)
-	if err := json.NewEncoder(mac).Encode(batch); err != nil {
+	if err := json.NewEncoder(mac).Encode(intent); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(mac.Sum(nil)), nil

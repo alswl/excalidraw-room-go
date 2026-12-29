@@ -1,0 +1,175 @@
+package agentroom
+
+import (
+	"encoding/json"
+	"maps"
+	"slices"
+)
+
+type undoElement struct {
+	ID     string
+	Before Element
+	After  string
+}
+
+type UndoRecord struct {
+	Request     string
+	Digest      string
+	Revision    uint64
+	Elements    []undoElement
+	BeforeOrder []string
+	AfterOrder  []string
+	Undone      string
+}
+
+func newUndoRecord(invite Invite, batch Batch, revision uint64, change Change, before []Element, doc Document) (UndoRecord, error) {
+	after, err := doc.Elements()
+	if err != nil {
+		return UndoRecord{}, err
+	}
+	intent, err := invite.intentDigest(batch)
+	if err != nil {
+		return UndoRecord{}, err
+	}
+	previous := indexElements(before)
+	tokens := Tokens(after)
+	record := UndoRecord{Request: batch.ID, Digest: intent, Revision: revision}
+	for _, id := range change.Affected {
+		record.Elements = append(record.Elements, undoElement{id, previous[id], tokens[id]})
+	}
+	record.BeforeOrder, record.AfterOrder = undoOrder(before, after)
+	return record, nil
+}
+
+func undoOrder(before, after []Element) ([]string, []string) {
+	old, next := elementIDs(before), elementIDs(after)
+	if len(next) >= len(old) && slices.Equal(old, next[:len(old)]) {
+		return nil, nil
+	}
+	return old, next
+}
+
+func indexElements(elements []Element) map[string]Element {
+	index := make(map[string]Element, len(elements))
+	for _, element := range elements {
+		index[field[string](element, "id")] = element
+	}
+	return index
+}
+
+func (record UndoRecord) Matches(receipt Receipt) bool {
+	return receipt.ID == record.Request && receipt.Digest == record.Digest && receipt.Revision == record.Revision
+}
+
+func (i Invite) CheckUndoReplay(record UndoRecord, batch Batch) error {
+	if record.Request == batch.ID {
+		digest, err := i.intentDigest(batch)
+		if err != nil {
+			return err
+		}
+		if record.Digest != digest {
+			return &Failure{"REQUEST_ID_REUSED"}
+		}
+	}
+	return nil
+}
+
+func (c *Client) Undo(invite Invite, request string, record UndoRecord) (Receipt, Change, bool, error) {
+	if (record.Undone != "" && record.Undone != request) || len(record.Elements) == 0 {
+		return Receipt{}, Change{}, false, &Failure{"NO_UNDO"}
+	}
+	// Read and authenticate the current epoch before asking for an old receipt.
+	if _, _, err := c.Read(invite); err != nil {
+		return Receipt{}, Change{}, false, err
+	}
+	receipt, err := c.Status(invite, record.Request)
+	if err != nil {
+		return Receipt{}, Change{}, false, err
+	}
+	if !record.Matches(receipt) {
+		return Receipt{}, Change{}, false, &Failure{"UNCONFIRMED"}
+	}
+	intent := struct {
+		Kind    string
+		Request string
+		Source  string
+	}{"undo", request, record.Digest}
+	return c.mutate(invite, request, intent, false, func(_ uint64, doc Document) (Change, error) {
+		return doc.undo(request, record)
+	})
+}
+
+func (d Document) undo(request string, record UndoRecord) (Change, error) {
+	elements, err := d.Elements()
+	if err != nil {
+		return Change{}, err
+	}
+	current := indexElements(elements)
+	if len(record.AfterOrder) != 0 && !slices.Equal(elementIDs(elements), record.AfterOrder) {
+		return Change{}, &Failure{"CONFLICT"}
+	}
+	tokens := Tokens(elements)
+	affected := make([]string, 0, len(record.Elements))
+	for _, inverse := range record.Elements {
+		token := tokens[inverse.ID]
+		if token == "" || token != inverse.After {
+			return Change{}, Conflict{inverse.ID, inverse.After, token}
+		}
+		element := current[inverse.ID]
+		if inverse.Before == nil {
+			put(element, "isDeleted", true)
+		} else {
+			previous := maps.Clone(inverse.Before)
+			put(previous, "version", field[int](element, "version"))
+			current[inverse.ID] = previous
+			element = previous
+		}
+		if err := advanceElement(element, request); err != nil {
+			return Change{}, err
+		}
+		affected = append(affected, inverse.ID)
+	}
+	order := elementIDs(elements)
+	if len(record.AfterOrder) != 0 {
+		order = slices.Clone(record.BeforeOrder)
+		for _, id := range record.AfterOrder {
+			if !slices.Contains(record.BeforeOrder, id) {
+				order = append(order, id)
+			}
+		}
+	}
+	for i, id := range order {
+		elements[i] = current[id]
+	}
+	put(d, "elements", elements)
+	return Change{Affected: affected}, nil
+}
+
+func (i Invite) SealUndo(record UndoRecord) ([]byte, error) {
+	aead, err := i.aead()
+	if err != nil {
+		return nil, err
+	}
+	plain, err := json.Marshal(record)
+	if err != nil {
+		return nil, err
+	}
+	return aead.Seal(nil, nil, plain, i.undoContext()), nil
+}
+
+func (i Invite) OpenUndo(data []byte) (UndoRecord, error) {
+	var record UndoRecord
+	aead, err := i.aead()
+	if err != nil {
+		return record, err
+	}
+	plain, err := aead.Open(nil, nil, data, i.undoContext())
+	if err != nil || json.Unmarshal(plain, &record) != nil {
+		return UndoRecord{}, &Failure{"ACCESS_DENIED"}
+	}
+	return record, nil
+}
+
+func (i Invite) undoContext() []byte {
+	return []byte("agent-room/v1/undo/" + i.Room + "/" + i.Epoch)
+}

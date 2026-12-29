@@ -144,8 +144,40 @@ func (c *Client) Status(invite Invite, id string) (Receipt, error) {
 }
 
 func (c *Client) Apply(invite Invite, batch Batch, preview bool) (Receipt, Change, bool, error) {
+	return c.apply(invite, batch, preview, nil)
+}
+
+func (c *Client) ApplyTracked(invite Invite, batch Batch, save func(UndoRecord) error) (Receipt, Change, bool, error) {
+	return c.apply(invite, batch, false, save)
+}
+
+func (c *Client) apply(invite Invite, batch Batch, preview bool, save func(UndoRecord) error) (Receipt, Change, bool, error) {
 	if err := batch.Validate(); err != nil {
 		return Receipt{}, Change{}, false, err
+	}
+	return c.mutate(invite, batch.ID, batch, preview, func(revision uint64, doc Document) (Change, error) {
+		if save == nil {
+			return doc.Apply(invite.Room, batch)
+		}
+		before, err := doc.Elements()
+		if err != nil {
+			return Change{}, err
+		}
+		change, err := doc.Apply(invite.Room, batch)
+		if err != nil || len(change.Affected) == 0 {
+			return change, err
+		}
+		record, err := newUndoRecord(invite, batch, revision+1, change, before, doc)
+		if err != nil {
+			return Change{}, err
+		}
+		return change, save(record)
+	})
+}
+
+func (c *Client) mutate(invite Invite, id string, intent any, preview bool, plan func(uint64, Document) (Change, error)) (Receipt, Change, bool, error) {
+	if !requestPattern.MatchString(id) {
+		return Receipt{}, Change{}, false, &Failure{"INVALID_INPUT"}
 	}
 	root, doc, err := c.Read(invite)
 	if err != nil {
@@ -153,11 +185,11 @@ func (c *Client) Apply(invite Invite, batch Batch, preview bool) (Receipt, Chang
 	}
 	var digest string
 	if !preview {
-		digest, err = invite.intentDigest(batch)
+		digest, err = invite.intentDigest(intent)
 		if err != nil {
 			return Receipt{}, Change{}, false, err
 		}
-		receipt, err := c.Status(invite, batch.ID)
+		receipt, err := c.Status(invite, id)
 		if err == nil {
 			if receipt.Digest != digest {
 				return Receipt{}, Change{}, false, &Failure{"REQUEST_ID_REUSED"}
@@ -169,7 +201,7 @@ func (c *Client) Apply(invite Invite, batch Batch, preview bool) (Receipt, Chang
 			return Receipt{}, Change{}, false, err
 		}
 	}
-	change, err := doc.Apply(invite.Room, batch)
+	change, err := plan(root.Revision, doc)
 	if err != nil || preview {
 		return Receipt{}, change, false, err
 	}
@@ -182,7 +214,7 @@ func (c *Client) Apply(invite Invite, batch Batch, preview bool) (Receipt, Chang
 		return Receipt{}, Change{}, false, err
 	}
 	var receipt Receipt
-	input := Commit{batch.ID, digest, next}
+	input := Commit{id, digest, next}
 	err = c.call(http.MethodPut, "/"+invite.Room, invite.Token, input, &receipt)
 	if err != nil {
 		return Receipt{}, change, false, err
