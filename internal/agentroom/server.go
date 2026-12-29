@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -24,6 +25,9 @@ type room struct {
 	root     Root
 	receipts map[string]receiptOutcome
 	presence presence
+	headID   string
+	headAt   time.Time
+	browsers browserState
 }
 
 type Coordinator struct {
@@ -85,7 +89,11 @@ func fail(w http.ResponseWriter, status int, code string) {
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, value any) bool {
-	body := http.MaxBytesReader(w, r.Body, MaxBody)
+	return decodeBodyLimit(w, r, value, MaxBody)
+}
+
+func decodeBodyLimit(w http.ResponseWriter, r *http.Request, value any, limit int64) bool {
+	body := http.MaxBytesReader(w, r.Body, limit)
 	decoder := json.NewDecoder(body)
 	decoder.DisallowUnknownFields()
 	err := decoder.Decode(value)
@@ -99,7 +107,7 @@ func decodeBody(w http.ResponseWriter, r *http.Request, value any) bool {
 		}
 	}
 	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) || r.ContentLength > MaxBody {
+	if errors.As(err, &tooLarge) || r.ContentLength > limit {
 		fail(w, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED")
 	} else {
 		fail(w, http.StatusBadRequest, "INVALID_INPUT")
@@ -239,6 +247,7 @@ func (c *Coordinator) record(room *room, change Commit) (receiptOutcome, int, st
 		Outcome: change.Outcome,
 	}
 	room.root = change.Root
+	room.headID, room.headAt = change.ID, time.Now()
 	room.receipts[change.ID] = result
 	c.outcomeBytes += len(change.Outcome)
 	room.presence.emit("scene", "", change.Revision)

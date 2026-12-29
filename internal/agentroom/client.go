@@ -2,6 +2,7 @@ package agentroom
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -48,6 +49,10 @@ type responseMeta struct {
 }
 
 func (c *Client) callWith(method, path, token string, input, output any, headers map[string]string, meta *responseMeta) error {
+	return c.callWithContext(context.Background(), method, path, token, input, output, headers, meta)
+}
+
+func (c *Client) callWithContext(ctx context.Context, method, path, token string, input, output any, headers map[string]string, meta *responseMeta) error {
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
@@ -59,7 +64,7 @@ func (c *Client) callWith(method, path, token string, input, output any, headers
 		}
 		body = bytes.NewReader(data)
 	}
-	req, err := http.NewRequest(method, c.endpoint+Path+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+Path+path, body)
 	if err != nil {
 		return &Failure{"INVALID_INPUT"}
 	}
@@ -87,7 +92,7 @@ func (c *Client) callWith(method, path, token string, input, output any, headers
 	case http.StatusUnauthorized:
 		return &Failure{"ACCESS_DENIED"}
 	case http.StatusNotFound:
-		if strings.Contains(path, "/requests/") {
+		if strings.Contains(path, "/requests/") || strings.Contains(path, "/applications/") {
 			var failure Failure
 			if Decode(limited, &failure) == nil && failure.Code == "UNCONFIRMED" {
 				if meta != nil {

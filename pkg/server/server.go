@@ -33,6 +33,12 @@ func New(cfg config.Config) *Server {
 		router.Post(agentroom.Path+"/{room}/members/{member}", coordinator.Presence)
 		router.Delete(agentroom.Path+"/{room}/members/{member}", coordinator.Presence)
 		router.Get(agentroom.Path+"/{room}/members/{member}/events", coordinator.Presence)
+		browser := agentroom.Path + "/{room}/browser/{target}"
+		router.Post(browser, coordinator.ManageBrowser)
+		router.Delete(browser, coordinator.ManageBrowser)
+		router.Get(browser+"/head", coordinator.BrowserHead)
+		router.Get(browser+"/applications/{request}", coordinator.BrowserApplication)
+		router.Put(browser+"/applications/{request}", coordinator.BrowserApplication)
 	}
 	setupHTTP(router, cfg.StaticDir)
 
