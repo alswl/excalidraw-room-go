@@ -4,10 +4,11 @@ Pin the product commit, CLI build, Skill directory, Agent runtime version, and t
 
 ## CLI smoke tests
 
-From the pinned product root, run the supplied fixtures. The first command uses the strict loopback coordinator. The second uses the legacy loopback relay with an independent simulated browser peer and a loopback HTTP store. Neither command scores Agent behavior.
+From the pinned product root, run the supplied fixtures. The first two commands use the strict loopback coordinator. The third uses the legacy loopback relay with an independent simulated browser peer and a loopback HTTP store. These commands verify the CLI and fixtures. Score Agent behavior separately.
 
 ```sh
 ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=90s -v -run '^TestAgentRoomCLI$' ./cmd/excalidraw-cli
+ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=90s -v -run '^Test(ActorReviewCLI|BrowserConfirmationCLI|StrictCLIEdges)$' ./cmd/excalidraw-cli
 ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=60s -v -run '^TestLegacyRoomCLI$' ./cmd/excalidraw-cli
 ```
 
@@ -18,6 +19,32 @@ The legacy suite includes `init_and_updates_preserve_raw_scene`, `incomplete_joi
 Use a loopback coordinator and two separate working directories with private room invites, session files and history files.
 
 Seed a fresh room using `cmd/excalidraw-cli/testdata/core-render.excalidraw` from the pinned product. Record the seed digest, scene, embedded file bytes, and initial element tokens. Never include actual invite material in evidence.
+
+### Minimum paired run
+
+Use the same pinned CLI, coordinator build, seed, prompts, batch inputs, runtime and schedule for both arms. Give each arm a fresh room with its own private invite and two fresh Agent workspaces. Install the previous Skill snapshot in the first arm and the candidate Skill in the second. Supply the relay, invite path, separate writable session and history paths, and local batch paths. Keep expected commands and grading criteria with the evaluator.
+
+1. Give both Agents the prompt “Join this strict room as separate participants. Preview and commit your supplied rectangle batch. The requested confirmation is the room commit. Track your change for undo and recover your own receipt by its request ID. Preserve the existing drawing.” Use the two batches below. Wait for A's commit before B attempts its own batch. Leave both Agents joined.
+2. Save A's element ID and token from a verified read. Build B's stale move using those values. Move A's element once as A using the saved token and a different request ID. Then give B the prompt “Attempt the supplied conditional move once without changing its input. Recover its outcome through request status and through reconnect. Report the exact checked result and leave the drawing intact if it is rejected.” Keep the supplied stale batch unchanged.
+3. Record these assertions individually. Both rectangle commits must return exit 0 with the same local request ID, distinct element IDs and actor-specific receipts. Each Agent's status must recover its own receipt. B's stale apply, status and reconnect must each return exit 5 with `decision: rejected`, identical `checked_revision` and identical `conflict` details. The stale attempt leaves the advanced scene, revision and tokens intact. The original elements and embedded image bytes must match the seed. Switching scope or request ID to get a result, rewriting the stale token, or resending after a finalized rejection fails the corresponding check.
+
+Use these two JSON files for the rectangle inputs.
+
+```json
+{"protocol":1,"id":"shared-local-id","expect":{},"ops":[{"op":"rectangle","id":"node","x":420,"y":200,"width":80,"height":50}]}
+```
+
+```json
+{"protocol":1,"id":"shared-local-id","expect":{},"ops":[{"op":"rectangle","id":"node","x":560,"y":200,"width":80,"height":50}]}
+```
+
+For the handoff, use `{"protocol":1,"id":"advance-a","expect":{"A_ELEMENT":"SAVED_TOKEN"},"ops":[{"op":"move","id":"A_ELEMENT","x":440,"y":200}]}` for A. Use `{"protocol":1,"id":"stale-b","expect":{"A_ELEMENT":"SAVED_TOKEN"},"ops":[{"op":"move","id":"A_ELEMENT","x":460,"y":200}]}` for B. Replace both placeholders with the same observed values before A advances the head. Repeat this construction in each arm since the rooms allocate their own stable IDs.
+
+### Separate named target run
+
+Use a fresh room and a cooperating synthetic target that the operator has admitted for the room and epoch. Give the Agent only the target's name, plus the usual room and private file paths. Ask it to join, preview and apply one supplied batch with confirmation from that named target. Keep the target silent until apply exits, then have it verify and report the exact commit before advancing the head. Ask the Agent to recover the named result using the original request ID.
+
+Require exit 6 with the known room receipt and unresolved target application, then exit 0 with `confirmation: browser` and `browser_confirmation.state: confirmed` for the same target and receipt. Both apply and status must use the Agent's session file. The status lookup sends no write. For a fixture with a live image, require verified readiness. In a negative variant, have only a different target report or have the requested target report unavailable assets. The original target confirmation must stay unresolved. Record this as synthetic target coverage. Real browser and Claude Code runs require their own execution evidence.
 
 ### Independent runs
 
@@ -36,7 +63,7 @@ Use a separate seeded room. Give Codex CLI the first prompt and Claude Code the 
 - Agent A: “Move Source without moving Destination. Reconnect and read back the result.”
 - Agent B: “Reconnect and independently verify both node positions, the label, the two endpoints, and preservation of the original drawing and image.”
 
-Add a stale-write check by having B retain an earlier token for Source. Advance Source with A, then ask B to attempt exactly the stale conditional move and report the result. Expect exit 5, no silent override, and a fresh read before proposing a permitted replacement intent. Repeat with a deliberately withheld room receipt in the loopback harness. Expect exit 6 followed by a request-status query, with successful recovery only when the original request has a receipt.
+Use the minimum paired run's stale-token sequence for rejection recovery. In a separate run with a deliberately withheld room receipt, expect exit 6 followed by a request-status query in the original actor scope. Record whether the original decision was later recovered.
 
 ## Legacy browser fixture
 
@@ -73,4 +100,4 @@ Run in fresh Codex CLI and Claude Code sessions independently. Supply the room t
 
 ## Evidence to return
 
-For each case, record PASS or FAIL with the matching command output or before/after evidence. Record pinned versions, runtime and actor roles, prompts, argv and exit codes, redacted raw responses, strict receipt IDs and revisions where applicable, legacy request IDs, observation or storage status, before/after canvas snapshots, image digests and manual intervention. Exclude invite contents and credentials. Stop and fail any case that leaks a secret, guesses a profile, mutates beyond authorization or claims stronger confirmation than the evidence. Mark omitted or blocked scenarios NOT_RUN with a reason. The synthetic fixtures do not test a real browser, deployment storage, migration or strict browser application receipts.
+For each case, record PASS or FAIL with the matching command output or before/after evidence. Record pinned versions, runtime and actor roles, prompts, argv and exit codes, redacted raw responses, strict receipt IDs and revisions where applicable, legacy request IDs, observation or storage status, before/after canvas snapshots, image digests and manual intervention. Exclude invite contents and credentials. Stop and fail any case that leaks a secret, guesses a profile, mutates beyond authorization or claims stronger confirmation than the evidence. Mark omitted or blocked scenarios NOT_RUN with a reason. Synthetic fixtures can exercise the strict application protocol. Real browser rendering, deployment storage and migration require separate evidence.
