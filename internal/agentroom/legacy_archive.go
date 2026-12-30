@@ -3,6 +3,7 @@ package agentroom
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -15,6 +16,8 @@ const strictSeedEnvelopeBytes = len(`{"room":"","token":"","epoch":"","revision"
 
 type LegacyArchive struct {
 	Room            string
+	Source          string
+	State           string
 	ElementDigest   string
 	RecheckedDigest string
 	Files           int
@@ -24,22 +27,44 @@ type LegacyArchive struct {
 // ArchiveLegacy builds a self-contained seed only if two authenticated scene
 // observations agree. Storage reads happen between the observations.
 func ArchiveLegacy(relay, inviteFile, origin string, timeout time.Duration) (LegacyArchive, error) {
-	var result LegacyArchive
 	endpoint, room, aead, err := legacyLiveInputs(relay, inviteFile, timeout)
 	if err != nil {
-		return result, err
+		return LegacyArchive{}, err
 	}
-	result.Room = room
 	var storage *Client
 	if origin != "" {
 		storage, err = NewClient(origin)
 		if err != nil {
-			return result, err
+			return LegacyArchive{Room: room}, err
 		}
 	}
 
 	initial := LegacyObservation{Profile: "legacy", State: "disconnected", Scope: "peer_observation"}
-	first, err := observeLegacy(endpoint, room, aead, timeout, 0, initial)
+	return archiveLegacy(room, aead, storage, timeout, func() (LegacyObservation, error) {
+		return observeLegacy(endpoint, room, aead, timeout, 0, initial)
+	})
+}
+
+// ArchiveLegacyStorage rechecks the same stored document after preparing its
+// assets. The samples are not an atomic snapshot across storage objects.
+func ArchiveLegacyStorage(inviteFile, origin string, timeout time.Duration) (LegacyArchive, error) {
+	if timeout < 100*time.Millisecond || timeout > 30*time.Second {
+		return LegacyArchive{}, &Failure{"INVALID_INPUT"}
+	}
+	storage, room, aead, err := legacyStorageInputs(inviteFile, origin)
+	if err != nil {
+		return LegacyArchive{}, err
+	}
+	return archiveLegacy(room, aead, storage, timeout, func() (LegacyObservation, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		return observeLegacyStorage(ctx, storage, room, aead)
+	})
+}
+
+func archiveLegacy(room string, aead cipher.AEAD, storage *Client, timeout time.Duration, observe func() (LegacyObservation, error)) (LegacyArchive, error) {
+	first, err := observe()
+	result := LegacyArchive{Room: room, Source: first.Source, State: first.State}
 	if err != nil {
 		return result, err
 	}
@@ -86,8 +111,9 @@ func ArchiveLegacy(relay, inviteFile, origin string, timeout time.Duration) (Leg
 		files[id] = record
 	}
 
-	second, err := observeLegacy(endpoint, room, aead, timeout, 0, initial)
+	second, err := observe()
 	if err != nil {
+		result.State = second.State
 		return result, err
 	}
 	result.RecheckedDigest = AssetID(second.Document["elements"])

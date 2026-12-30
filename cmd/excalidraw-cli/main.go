@@ -84,8 +84,10 @@ excalidraw-cli room watch --legacy --server URL --invite-file PATH [--timeout DU
 excalidraw-cli session serve --server URL --invite-file PATH --session-file PATH [--count N]
 excalidraw-cli scene list --server URL --invite-file PATH
 excalidraw-cli scene list --legacy --server URL --invite-file PATH [--timeout DURATION] [--updates N]
+excalidraw-cli scene list --legacy --source storage --storage-origin URL --invite-file PATH [--timeout DURATION]
 excalidraw-cli scene get --server URL --invite-file PATH --id ID [--include-deleted]
 excalidraw-cli scene get --legacy --server URL --invite-file PATH --id ID [--include-deleted] [--timeout DURATION] [--updates N]
+excalidraw-cli scene get --legacy --source storage --storage-origin URL --invite-file PATH --id ID [--include-deleted] [--timeout DURATION]
 excalidraw-cli scene query --server URL --invite-file PATH --region X1,Y1,X2,Y2 [--include-deleted]
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--session-file PATH] [--dry-run | --confirm room [--history PATH]]
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--session-file PATH] --confirm browser --browser-target TARGET [--timeout DURATION] [--history PATH]
@@ -94,10 +96,12 @@ excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID
 excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID [--replace] [--dry-run | --confirm TOKEN]
 excalidraw-cli scene export --server URL --invite-file PATH --output PATH [--format excalidraw|png|svg]
 excalidraw-cli scene export --legacy --server URL --invite-file PATH --output PATH [--format excalidraw] [--storage-origin URL] [--timeout DURATION]
+excalidraw-cli scene export --legacy --source storage --storage-origin URL --invite-file PATH --output PATH [--timeout DURATION]
 excalidraw-cli asset add --server URL --invite-file PATH --id REQUEST --input PATH [--dry-run | --confirm room]
 excalidraw-cli asset add --legacy --server URL --invite-file PATH --storage-origin URL --id REQUEST --input PATH --confirm storage --attempt-dir DIR
 excalidraw-cli asset get --server URL --invite-file PATH --id FILE --output PATH
 excalidraw-cli asset get --legacy --server URL --invite-file PATH --storage-origin URL --id FILE --output PATH
+excalidraw-cli asset get --legacy --source storage --storage-origin URL --invite-file PATH --id FILE --output PATH
 excalidraw-cli request status --server URL --invite-file PATH --id ID [--session-file PATH] [--browser-target TARGET [--timeout DURATION]]`
 
 func run(args []string) (response, error) {
@@ -147,6 +151,28 @@ func run(args []string) (response, error) {
 	if command == "scene apply" || command == "scene undo" || command == "request status" {
 		options.StringVar(&sessionFile, "session-file", "", "")
 	}
+	source := "peer"
+	var storageOrigin string
+	switch command {
+	case "scene list", "scene get", "scene export", "asset get":
+		options.StringVar(&source, "source", "peer", "")
+		options.StringVar(&storageOrigin, "storage-origin", "", "")
+	}
+	legacyReader := func(updates int) legacyReadOptions {
+		return legacyReadOptions{endpoint: *endpoint, inviteFile: *invitePath, storage: storageOrigin,
+			timeout: timeout, updates: updates, stored: source == "storage"}
+	}
+	validLegacySource := func(peerUsesStorage bool) bool {
+		switch source {
+		case "peer":
+			return peerUsesStorage || !flagProvided(options, "storage-origin")
+		case "storage":
+			return storageOrigin != "" && !flagProvided(options, "updates") &&
+				(timeout != 0 || !flagProvided(options, "timeout"))
+		default:
+			return false
+		}
+	}
 	switch command {
 	case "scene get", "scene query":
 		var id, region string
@@ -162,9 +188,13 @@ func run(args []string) (response, error) {
 			return invalid()
 		}
 		if legacy {
-			return getLegacyElement(*endpoint, *invitePath, id, timeout, updates, *deleted)
+			if !validLegacySource(false) {
+				return invalid()
+			}
+			return getLegacyElement(legacyReader(updates), id, *deleted)
 		}
-		if flagProvided(options, "timeout") || flagProvided(options, "updates") {
+		if flagProvided(options, "timeout") || flagProvided(options, "updates") ||
+			flagProvided(options, "source") || flagProvided(options, "storage-origin") {
 			return invalid()
 		}
 		return inspectScene(*endpoint, *invitePath, id, region, *deleted)
@@ -191,14 +221,16 @@ func run(args []string) (response, error) {
 	case "asset get":
 		id := options.String("id", "", "")
 		output := options.String("output", "", "")
-		storage := options.String("storage-origin", "", "")
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *id == "" || *output == "" {
 			return invalid()
 		}
 		if legacy {
-			return getLegacyAsset(*endpoint, *invitePath, *storage, *id, *output)
+			if !validLegacySource(true) {
+				return invalid()
+			}
+			return getLegacyAsset(legacyReader(0), *id, *output)
 		}
-		if *storage != "" {
+		if storageOrigin != "" || flagProvided(options, "source") {
 			return invalid()
 		}
 		return getAsset(*endpoint, *invitePath, *id, *output)
@@ -211,7 +243,7 @@ func run(args []string) (response, error) {
 			if *session != "" {
 				return invalid()
 			}
-			return readLegacy(*endpoint, *invitePath, timeout, 0)
+			return readLegacy(legacyReader(0))
 		}
 		if timeout != 0 {
 			return invalid()
@@ -282,7 +314,6 @@ func run(args []string) (response, error) {
 	case "scene export":
 		output := options.String("output", "", "")
 		format := options.String("format", "excalidraw", "")
-		storage := options.String("storage-origin", "", "")
 		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *output == "" ||
 			!slices.Contains([]string{"excalidraw", "png", "svg"}, *format) {
 			return invalid()
@@ -291,12 +322,12 @@ func run(args []string) (response, error) {
 			if *format != "excalidraw" {
 				return response{"profile": "legacy"}, &agentroom.Failure{Code: "UNSUPPORTED_PROFILE"}
 			}
-			if timeout == 0 && flagProvided(options, "timeout") {
+			if !validLegacySource(true) || (timeout == 0 && flagProvided(options, "timeout")) {
 				return invalid()
 			}
-			return exportLegacy(*endpoint, *invitePath, *output, *storage, timeout)
+			return exportLegacy(legacyReader(0), *output)
 		}
-		if flagProvided(options, "storage-origin") || flagProvided(options, "timeout") {
+		if flagProvided(options, "storage-origin") || flagProvided(options, "timeout") || flagProvided(options, "source") {
 			return invalid()
 		}
 		return sceneExport(*endpoint, *invitePath, *output, *format)
@@ -346,7 +377,13 @@ func run(args []string) (response, error) {
 			return invalid()
 		}
 		if legacy {
-			return readLegacy(*endpoint, *invitePath, timeout, updates)
+			if !validLegacySource(false) {
+				return invalid()
+			}
+			return readLegacy(legacyReader(updates))
+		}
+		if flagProvided(options, "source") || flagProvided(options, "storage-origin") {
+			return invalid()
 		}
 		if command == "request status" && target != "" {
 			confirmation := browserConfirmationFromFlags(options, target, timeout)

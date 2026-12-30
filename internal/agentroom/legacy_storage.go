@@ -45,13 +45,17 @@ func ReadLegacyAsset(relay, inviteFile, origin, id string) ([]byte, string, erro
 	if err != nil {
 		return nil, "", err
 	}
+	return readReferencedLegacyAsset(context.Background(), storage, aead, observation, id)
+}
+
+func readReferencedLegacyAsset(ctx context.Context, storage *Client, aead cipher.AEAD, observation LegacyObservation, id string) ([]byte, string, error) {
 	elements, err := observation.Document.Elements()
 	if err != nil {
 		return nil, "", err
 	}
 	for _, element := range elements {
 		if liveElement(element) && field[string](element, "type") == "image" && field[string](element, "fileId") == id {
-			return fetchLegacyAsset(context.Background(), storage, aead, id)
+			return fetchLegacyAsset(ctx, storage, aead, id)
 		}
 	}
 	return nil, "", &Failure{"RESOURCE_UNAVAILABLE"}
@@ -77,10 +81,14 @@ func fetchLegacyAssetRecord(ctx context.Context, storage *Client, aead cipher.AE
 }
 
 func legacyAssetRequest(ctx context.Context, storage *Client, method, id string, body io.Reader) (*http.Response, error) {
+	return legacyStorageRequest(ctx, storage, method, legacyAssetPath, id, body)
+}
+
+func legacyStorageRequest(ctx context.Context, storage *Client, method, path, id string, body io.Reader) (*http.Response, error) {
 	if !legacyRoomPattern.MatchString(id) {
 		return nil, &Failure{"INVALID_INPUT"}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, storage.endpoint+legacyAssetPath+id, body)
+	req, err := http.NewRequestWithContext(ctx, method, storage.endpoint+path+id, body)
 	if err != nil {
 		return nil, &Failure{"INVALID_INPUT"}
 	}
@@ -99,13 +107,22 @@ func legacyAssetRequest(ctx context.Context, storage *Client, method, id string,
 }
 
 func getLegacyAssetEnvelope(ctx context.Context, storage *Client, id string) ([]byte, error) {
-	res, err := legacyAssetRequest(ctx, storage, http.MethodGet, id, nil)
+	return getLegacyStorageEnvelope(ctx, storage, legacyAssetPath, id, legacyAssetWireMax)
+}
+
+func getLegacyStorageEnvelope(ctx context.Context, storage *Client, path, id string, limit int64) ([]byte, error) {
+	res, err := legacyStorageRequest(ctx, storage, http.MethodGet, path, id, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer res.Body.Close()
 	switch res.StatusCode {
 	case http.StatusOK:
+	case http.StatusNoContent:
+		if path == legacyScenePath {
+			return nil, nil
+		}
+		return nil, &Failure{"UNSUPPORTED_PROFILE"}
 	case http.StatusNotFound, http.StatusGone:
 		return nil, &Failure{"RESOURCE_UNAVAILABLE"}
 	case http.StatusUnauthorized, http.StatusForbidden:
@@ -121,14 +138,14 @@ func getLegacyAssetEnvelope(ctx context.Context, storage *Client, id string) ([]
 	if encoding := res.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
 		return nil, &Failure{"UNSUPPORTED_PROFILE"}
 	}
-	if res.ContentLength > legacyAssetWireMax {
+	if res.ContentLength > limit {
 		return nil, &Failure{"LIMIT_EXCEEDED"}
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, legacyAssetWireMax+1))
+	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil {
 		return nil, &Failure{"DISCONNECTED"}
 	}
-	if len(body) > legacyAssetWireMax {
+	if int64(len(body)) > limit {
 		return nil, &Failure{"LIMIT_EXCEEDED"}
 	}
 	return body, nil

@@ -276,25 +276,32 @@ func openLegacyScene(aead cipher.AEAD, args []any) (legacySceneFrame, int, error
 		return frame, 0, &Failure{"INVALID_INPUT"}
 	}
 	if frame.Type == "SCENE_INIT" || frame.Type == "SCENE_UPDATE" {
-		if frame.Payload.Elements == nil {
-			return frame, 0, &Failure{"INVALID_INPUT"}
-		}
-		if len(frame.Payload.Elements) > maxElements {
-			return frame, 0, &Failure{"LIMIT_EXCEEDED"}
-		}
-		seen := make(map[string]bool, len(frame.Payload.Elements))
-		for _, element := range frame.Payload.Elements {
-			id := field[string](element, "id")
-			version := field[*int64](element, "version")
-			nonce := field[*int64](element, "versionNonce")
-			if id == "" || seen[id] || version == nil || *version < 0 || nonce == nil ||
-				(element["isDeleted"] != nil && field[*bool](element, "isDeleted") == nil) {
-				return frame, 0, &Failure{"INVALID_INPUT"}
-			}
-			seen[id] = true
+		if err := validateLegacyElements(frame.Payload.Elements); err != nil {
+			return frame, 0, err
 		}
 	}
 	return frame, len(data), nil
+}
+
+func validateLegacyElements(elements []Element) error {
+	if elements == nil {
+		return &Failure{"INVALID_INPUT"}
+	}
+	if len(elements) > maxElements {
+		return &Failure{"LIMIT_EXCEEDED"}
+	}
+	seen := make(map[string]bool, len(elements))
+	for _, element := range elements {
+		id := field[string](element, "id")
+		version := field[*int64](element, "version")
+		nonce := field[*int64](element, "versionNonce")
+		if id == "" || seen[id] || version == nil || *version < 0 || nonce == nil ||
+			(element["isDeleted"] != nil && field[*bool](element, "isDeleted") == nil) {
+			return &Failure{"INVALID_INPUT"}
+		}
+		seen[id] = true
+	}
+	return nil
 }
 
 // legacyInitialUpdates retains only authenticated updates from this
@@ -384,10 +391,20 @@ func legacyNewer(current, incoming Element) bool {
 
 func (o LegacyObservation) withScene(elements []Element) LegacyObservation {
 	indices := make(map[string]bool, len(elements))
+	for _, element := range elements {
+		indices[field[string](element, "index")] = true
+	}
+	if len(indices) == len(elements) && !indices[""] {
+		slices.SortFunc(elements, func(a, b Element) int {
+			return strings.Compare(field[string](a, "index"), field[string](b, "index"))
+		})
+	}
+	return o.withStoredOrder(elements)
+}
+
+func (o LegacyObservation) withStoredOrder(elements []Element) LegacyObservation {
 	files := make(map[string]bool)
 	for _, element := range elements {
-		i := field[string](element, "index")
-		indices[i] = true
 		if liveElement(element) && field[string](element, "type") == "image" {
 			if id := field[string](element, "fileId"); id == "" {
 				o.MissingRefs = append(o.MissingRefs, field[string](element, "id"))
@@ -395,11 +412,6 @@ func (o LegacyObservation) withScene(elements []Element) LegacyObservation {
 				files[id] = true
 			}
 		}
-	}
-	if len(indices) == len(elements) && !indices[""] {
-		slices.SortFunc(elements, func(a, b Element) int {
-			return strings.Compare(field[string](a, "index"), field[string](b, "index"))
-		})
 	}
 	o.Document = EmptyDocument()
 	put(o.Document, "elements", elements)

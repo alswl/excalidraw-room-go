@@ -10,8 +10,15 @@ import (
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
 )
 
-func readLegacy(endpoint, inviteFile string, timeout time.Duration, updates int) (response, error) {
-	observation, result, err := observeLegacy(endpoint, inviteFile, timeout, updates)
+type legacyReadOptions struct {
+	endpoint, inviteFile, storage string
+	timeout                       time.Duration
+	updates                       int
+	stored                        bool
+}
+
+func readLegacy(options legacyReadOptions) (response, error) {
+	observation, result, err := options.observe()
 	if err != nil {
 		return result, err
 	}
@@ -25,8 +32,8 @@ func readLegacy(endpoint, inviteFile string, timeout time.Duration, updates int)
 	return result, nil
 }
 
-func getLegacyElement(endpoint, inviteFile, id string, timeout time.Duration, updates int, includeDeleted bool) (response, error) {
-	observation, result, err := observeLegacy(endpoint, inviteFile, timeout, updates)
+func getLegacyElement(options legacyReadOptions, id string, includeDeleted bool) (response, error) {
+	observation, result, err := options.observe()
 	if err != nil {
 		return result, err
 	}
@@ -39,11 +46,17 @@ func getLegacyElement(endpoint, inviteFile, id string, timeout time.Duration, up
 	return result, nil
 }
 
-func observeLegacy(endpoint, inviteFile string, timeout time.Duration, updates int) (agentroom.LegacyObservation, response, error) {
-	if timeout == 0 {
-		timeout = 5 * time.Second
+func (options legacyReadOptions) observe() (agentroom.LegacyObservation, response, error) {
+	if options.timeout == 0 {
+		options.timeout = 5 * time.Second
 	}
-	observation, err := agentroom.ReadLegacy(endpoint, inviteFile, timeout, updates)
+	var observation agentroom.LegacyObservation
+	var err error
+	if options.stored {
+		observation, err = agentroom.ReadLegacyStoredScene(options.inviteFile, options.storage, options.timeout)
+	} else {
+		observation, err = agentroom.ReadLegacy(options.endpoint, options.inviteFile, options.timeout, options.updates)
+	}
 	result := response{
 		"profile": observation.Profile, "state": observation.State, "observation_scope": observation.Scope,
 		"observed_updates": observation.Updates, "buffered_updates": observation.Buffered,
@@ -70,11 +83,22 @@ func observeLegacy(endpoint, inviteFile string, timeout time.Duration, updates i
 	return observation, result, nil
 }
 
-func getLegacyAsset(endpoint, inviteFile, storage, id, output string) (response, error) {
-	data, mime, err := agentroom.ReadLegacyAsset(endpoint, inviteFile, storage, id)
+func getLegacyAsset(options legacyReadOptions, id, output string) (response, error) {
 	result := response{"profile": "legacy", "id": id}
+	var data []byte
+	var mime string
+	var err error
+	if options.stored {
+		result["observation_scope"] = agentroom.LegacyStorageScope
+		data, mime, err = agentroom.ReadLegacyStoredAsset(options.inviteFile, options.storage, id)
+	} else {
+		data, mime, err = agentroom.ReadLegacyAsset(options.endpoint, options.inviteFile, options.storage, id)
+	}
 	if err != nil {
 		return result, err
+	}
+	if options.stored {
+		result["source"] = agentroom.LegacyStorageSource
 	}
 	if err := writeNewArtifact(output, data); err != nil {
 		return result, err
@@ -86,8 +110,11 @@ func getLegacyAsset(endpoint, inviteFile, storage, id, output string) (response,
 	return result, nil
 }
 
-func exportLegacy(endpoint, inviteFile, output, storage string, timeout time.Duration) (response, error) {
+func exportLegacy(options legacyReadOptions, output string) (response, error) {
 	result := response{"profile": "legacy", "observation_scope": "peer_observation", "format": "excalidraw"}
+	if options.stored {
+		result["observation_scope"] = agentroom.LegacyStorageScope
+	}
 	if _, err := os.Lstat(output); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
 			result["output_state"] = "occupied"
@@ -95,10 +122,22 @@ func exportLegacy(endpoint, inviteFile, output, storage string, timeout time.Dur
 		}
 		return result, err
 	}
-	if timeout == 0 {
-		timeout = 5 * time.Second
+	if options.timeout == 0 {
+		options.timeout = 5 * time.Second
 	}
-	archive, err := agentroom.ArchiveLegacy(endpoint, inviteFile, storage, timeout)
+	var archive agentroom.LegacyArchive
+	var err error
+	if options.stored {
+		archive, err = agentroom.ArchiveLegacyStorage(options.inviteFile, options.storage, options.timeout)
+		if archive.Source != "" {
+			result["source"] = archive.Source
+		}
+		if archive.State != "" {
+			result["state"] = archive.State
+		}
+	} else {
+		archive, err = agentroom.ArchiveLegacy(options.endpoint, options.inviteFile, options.storage, options.timeout)
+	}
 	if archive.Room != "" {
 		result["room"] = archive.Room
 	}
@@ -122,7 +161,7 @@ func exportLegacy(endpoint, inviteFile, output, storage string, timeout time.Dur
 		return result, err
 	}
 	result["code"] = "OK"
-	result["source"] = "scene_init"
+	result["source"] = archive.Source
 	result["files"] = archive.Files
 	result["bytes"] = len(archive.Data)
 	result["sha256"] = agentroom.AssetID(archive.Data)
