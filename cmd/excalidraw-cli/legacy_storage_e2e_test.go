@@ -158,7 +158,7 @@ func TestLegacyStoredSceneCLI(t *testing.T) {
 	}
 	run := func(want int, code string, args ...string) result {
 		t.Helper()
-		out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
+		out, err := exec.CommandContext(ctx, bin, args...).Output()
 		if strings.Contains(string(out), keyText) || strings.Contains(string(out), wrongText) ||
 			strings.Contains(string(out), operator) {
 			t.Fatal("CLI exposed room keys")

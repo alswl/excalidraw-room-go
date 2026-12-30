@@ -81,7 +81,7 @@ func TestBrowserConfirmationCLI(t *testing.T) {
 	}
 	run := func(exit int, code string, args ...string) cliResult {
 		t.Helper()
-		output, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
+		output, err := exec.CommandContext(ctx, bin, args...).Output()
 		return checkCLI(exit, code, args, output, err)
 	}
 	if version := run(0, "OK", "version"); version.Commit != sha || version.Version == "" {
@@ -234,7 +234,7 @@ func TestBrowserConfirmationCLI(t *testing.T) {
 		"--history", filepath.Join(dir, "undo.json"))
 	go func() {
 		defer close(finished)
-		output, runErr = exec.CommandContext(ctx, bin, args...).CombinedOutput()
+		output, runErr = exec.CommandContext(ctx, bin, args...).Output()
 	}()
 	select {
 	case <-waitStarted:

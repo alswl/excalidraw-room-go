@@ -49,7 +49,7 @@ excalidraw-cli room watch --legacy --server "$relay" --invite-file "$legacy_invi
 
 `room watch` keeps one read-only socket per connection and emits JSON lines. `snapshot` carries the authenticated initial document. `changes` carries the full reconciled document after an accepted change. `roster` carries an updated relay view when available. The command buffers up to 32 authenticated UPDATE frames and 8 MiB on each connection while awaiting INIT. It merges the buffered additions and tombstones into the initial document before emitting `snapshot` or `resynced`. Buffered frames do not count as post-INIT changes. A disconnect emits `gap: true` with no retained scene or roster. The command tries up to three reconnects for that gap and emits `resynced` only after a fresh authenticated INIT on the new socket. The new snapshot replaces the previous view. Each reconnect starts with an empty buffer, and a connection without INIT never publishes a scene. The relay provides no durable cursor or replay guarantee. Authentication errors and protocol limits terminate the watch.
 
-Omit `--count` for continuous observation. A positive count stops after that many `changes` events. Ctrl-C ends the watch and closes the socket. `--timeout` defaults to five seconds and bounds initialization on each connection. The watch limits each WebSocket frame to 5 MiB and each one-minute connection window to 4,096 frames or 64 MiB. One-shot reads retain their original observation budgets. The loopback tests cover anonymous roster, cold start, socket interruption, fresh INIT, multiple updates and cancellation without sending a scene write.
+Omit `--count` for continuous observation. A positive count stops after that many `changes` events. SIGINT (Ctrl-C) or SIGTERM cancels the watch, closes the socket, and returns exit 0 with a final `watch_stopped` JSON record. `--timeout` defaults to five seconds and bounds initialization on each connection. The watch limits each WebSocket frame to 5 MiB and each one-minute connection window to 4,096 frames or 64 MiB. One-shot reads retain their original observation budgets. The loopback tests cover anonymous roster, cold start, socket interruption, fresh INIT, multiple updates and cancellation without sending a scene write.
 
 ```sh
 ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -v -run '^TestSocketIO(Rooms|Disconnect)$' ./pkg/server
@@ -146,7 +146,7 @@ Supply the same explicit storage origin for preview and apply. Each invocation i
 
 ## Run the CLI
 
-Build with `go build ./cmd/excalidraw-cli` or use `go run ./cmd/excalidraw-cli`. For a fixed candidate, set `pkg/version.Commit` to the checked-out SHA with the linker flag used by the loopback test. Run `excalidraw-cli --help` for commands. Start the existing Go server with the process-scoped `AGENT_ROOM_CREATE_TOKEN_FILE` set to a private regular file containing a random 32-byte token encoded as unpadded base64url. With the option unset, the coordinator routes are disabled. For local use set the CLI server URL to the loopback IP and the server's configured port. Remote CLI endpoints require HTTPS.
+For a versioned executable, follow the installation steps below. Use `excalidraw-cli -h`, `excalidraw-cli scene --help`, or `excalidraw-cli scene apply --help` for text help. Normal command results stay on stdout as JSON, including failures. Argument diagnostics go to stderr and omit argument values. Start the existing Go server with the process-scoped `AGENT_ROOM_CREATE_TOKEN_FILE` set to a private regular file containing a random 32-byte token encoded as unpadded base64url. With the option unset, the coordinator routes are disabled. For local use set the CLI server URL to the loopback IP and the server's configured port. Remote CLI endpoints require HTTPS.
 
 ```sh
 excalidraw-cli room create --server "$relay" --create-token-file "$provision_file" --invite-out "$invite_a"
@@ -218,18 +218,19 @@ ASDF_GOLANG_VERSION=1.26.11 go test -count=1 -timeout=45s -v -run '^TestBrowserC
 
 ## Install and keep a session online
 
-Build a pinned local executable from a checkout with Go 1.26.11 available. This uses a work-directory binary, so it also works in a clean evaluation workspace.
+From a clean checkout with Go 1.26.11 available, install the CLI with the project's `VERSION` file and the current Git commit. This uses the same version and commit linker variables as the Makefile. The version follows the repository's `<VERSION>-<short commit>` convention and the commit field carries the full SHA.
 
 ```sh
 commit=$(git rev-parse HEAD)
-ASDF_GOLANG_VERSION=1.26.11 go build -buildvcs=false \
-  -ldflags "-X github.com/alswl/excalidraw-room-go/pkg/version.Commit=$commit" \
-  -o ./excalidraw-cli ./cmd/excalidraw-cli
-./excalidraw-cli version
-./excalidraw-cli --help
+cli_version="$(cat VERSION)-$(git rev-parse --short HEAD)"
+version_package=github.com/alswl/excalidraw-room-go/pkg/version
+cli_ldflags="-X $version_package.Version=$cli_version -X $version_package.Commit=$commit"
+ASDF_GOLANG_VERSION=1.26.11 go install -ldflags "$cli_ldflags" ./cmd/excalidraw-cli
+excalidraw-cli version
+excalidraw-cli --help
 ```
 
-For an operator who wants a PATH installation, the equivalent repository entry point is `ASDF_GOLANG_VERSION=1.26.11 go install ./cmd/excalidraw-cli`.
+If the Go binary directory is outside your PATH, invoke the installed binary by its full path. For a work-directory binary, use the same `cli_ldflags` with `go build -ldflags "$cli_ldflags" -o ./excalidraw-cli ./cmd/excalidraw-cli`.
 
 Use a distinct private session file for each Agent. The invite remains a separate credential. Joining without a session path still verifies and reads the room without advertising presence.
 
@@ -241,7 +242,7 @@ excalidraw-cli room reconnect --server "$relay" --invite-file "$invite_a" --sess
 excalidraw-cli room leave --server "$relay" --invite-file "$invite_a" --session-file "$session_a"
 ```
 
-`session serve` and `room watch` are the same foreground command. They renew a 15-second lease and emit JSON lines for the initial snapshot and batches of presence or committed revision events. `--count N` stops after N change batches. Stop with Ctrl-C, then leave explicitly or let the lease expire. Explicit leave ends that session ID. Create a fresh private session file to join again. An expired lease can reconnect with the original file within the live epoch. Member IDs represent leases rather than user identities. The room retains up to 256 session IDs and the latest 128 events. If a cursor falls outside retention or the subscription goes offline, the next snapshot carries a gap flag. Authenticated scene reads remain available in separate CLI invocations.
+`session serve` and `room watch` are the same foreground command. They renew a 15-second lease and emit JSON lines for the initial snapshot and batches of presence or committed revision events. `--count N` stops after N change batches. SIGINT (Ctrl-C) or SIGTERM cancels in-flight requests and reconnect waits, then returns exit 0 with a final `watch_stopped` JSON record. Leave explicitly or let the lease expire. Explicit leave ends that session ID. Create a fresh private session file to join again. An expired lease can reconnect with the original file within the live epoch. Member IDs represent leases rather than user identities. The room retains up to 256 session IDs and the latest 128 events. If a cursor falls outside retention or the subscription goes offline, the next snapshot carries a gap flag. Authenticated scene reads remain available in separate CLI invocations.
 
 On an explicit compare-and-swap rejection, the client can reread and recheck the original element preconditions up to twice. Different-object writes can both commit. A stale or same-object loser returns a conflict. A transport failure before or after submitting a write returns `UNCONFIRMED`; resolve it with the original request ID. An identical in-epoch replay receives the original receipt or submits the still-uncommitted intent against a fresh snapshot. Reconnect with a request ID returns `UNCONFIRMED` when the old room or its outcome cannot be established. A restarted in-memory coordinator cannot supply old results.
 

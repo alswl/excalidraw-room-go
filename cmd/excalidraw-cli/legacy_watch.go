@@ -1,10 +1,8 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"os"
-	"os/signal"
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
@@ -39,7 +37,7 @@ func watchLegacyRoom(endpoint, invite string, timeout time.Duration, count int) 
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := watchContext()
 	defer stop()
 	stream := json.NewEncoder(os.Stdout)
 	err := agentroom.WatchLegacy(ctx, endpoint, invite, timeout, count, func(event agentroom.LegacyWatchEvent) error {

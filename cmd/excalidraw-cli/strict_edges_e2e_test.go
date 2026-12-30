@@ -62,7 +62,7 @@ func TestStrictCLIEdges(t *testing.T) {
 				args = append(args, "--invite-file", invite)
 			}
 		}
-		out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
+		out, err := exec.CommandContext(ctx, bin, args...).Output()
 		exit := 0
 		if err != nil {
 			var process *exec.ExitError

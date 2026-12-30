@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -151,7 +152,7 @@ func TestLegacyRoomCLI(t *testing.T) {
 	}
 	run := func(args ...string) (legacyResult, int) {
 		t.Helper()
-		out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
+		out, err := exec.CommandContext(ctx, bin, args...).Output()
 		exit := 0
 		if err != nil {
 			if e, ok := err.(*exec.ExitError); ok {
@@ -267,8 +268,12 @@ func TestLegacyRoomCLI(t *testing.T) {
 				for {
 					select {
 					case line, ok := <-lines:
-						if !ok || strings.Contains(line, encodedKey) {
-							t.Fatal("watch ended early or exposed the key")
+						if !ok {
+							err := cmd.Wait()
+							t.Fatalf("watch ended early: exit=%d: %v", cmd.ProcessState.ExitCode(), err)
+						}
+						if strings.Contains(line, encodedKey) {
+							t.Fatal("watch exposed the key")
 						}
 						t.Log(line)
 						var event watchLine
@@ -376,18 +381,20 @@ func TestLegacyRoomCLI(t *testing.T) {
 		}
 		t.Log("watch count exit=0")
 		scenario.Store(&original)
-		cancelled, nextCancelled := startWatch(legacyRoom("watch", invite, "2s"))
-		nextCancelled("snapshot")
-		if err := cancelled.Process.Signal(os.Interrupt); err != nil {
-			t.Fatal(err)
+		for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+			cancelled, nextCancelled := startWatch(legacyRoom("watch", invite, "2s"))
+			nextCancelled("snapshot")
+			if err := cancelled.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			if event := nextCancelled(""); event.Code != "OK" || event.State != "watch_stopped" {
+				t.Fatalf("%v did not stop the watch", sig)
+			}
+			if err := cancelled.Wait(); err != nil {
+				t.Fatalf("watch signal=%v exit=%d: %v", sig, cancelled.ProcessState.ExitCode(), err)
+			}
+			t.Logf("watch signal=%v exit=0", sig)
 		}
-		if event := nextCancelled(""); event.Code != "OK" || event.State != "watch_stopped" {
-			t.Fatal("SIGINT did not stop the watch")
-		}
-		if err := cancelled.Wait(); err != nil {
-			t.Fatal(err)
-		}
-		t.Log("watch SIGINT exit=0")
 		after := check(0, "OK", observe(invite, "2s")...)
 		if !reflect.DeepEqual(base.Document, after.Document) || !reflect.DeepEqual(base.Tokens, after.Tokens) ||
 			sceneWrites.Load() != 0 || relayWrites.Load() != beforeWrites {

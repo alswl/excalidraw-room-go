@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
@@ -117,20 +118,32 @@ func sessionCommand(endpoint, invitePath, path, command, request string, count i
 	return result, nil
 }
 
+func watchContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
 func watchRoom(client *agentroom.Client, invite agentroom.Invite, s agentroom.Session, count int) (response, error) {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := watchContext()
 	defer stop()
+	result, err := streamRoom(ctx, client, invite, s, count)
+	if ctx.Err() != nil {
+		return response{"code": "OK", "state": "watch_stopped"}, nil
+	}
+	return result, err
+}
+
+func streamRoom(ctx context.Context, client *agentroom.Client, invite agentroom.Invite, s agentroom.Session, count int) (response, error) {
 	stream := json.NewEncoder(os.Stdout)
-	root, _, err := client.Read(invite)
+	root, _, err := client.ReadContext(ctx, invite)
 	if err != nil {
 		return nil, err
 	}
-	presence, err := client.Join(invite, s)
+	presence, err := client.JoinContext(ctx, invite, s)
 	if err != nil {
 		return nil, err
 	}
 	if presence.Revision != root.Revision {
-		root, _, err = client.Read(invite)
+		root, _, err = client.ReadContext(ctx, invite)
 		if err != nil {
 			return nil, err
 		}
@@ -146,10 +159,13 @@ func watchRoom(client *agentroom.Client, invite agentroom.Invite, s agentroom.Se
 	for count == 0 || remaining > 0 {
 		select {
 		case <-ctx.Done():
-			return response{"code": "OK", "state": "watch_stopped"}, nil
+			return nil, ctx.Err()
 		case <-ticker.C:
 		}
-		state, err := client.Changes(invite, s, cursor)
+		state, err := client.ChangesContext(ctx, invite, s, cursor)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			var failure *agentroom.Failure
 			if !errors.As(err, &failure) {
@@ -164,13 +180,13 @@ func watchRoom(client *agentroom.Client, invite agentroom.Invite, s agentroom.Se
 				}
 				disconnected = true
 				// Read proves that the old epoch and key still match before resuming.
-				if _, _, readErr := client.Read(invite); readErr != nil {
+				if _, _, readErr := client.ReadContext(ctx, invite); readErr != nil {
 					if errors.As(readErr, &failure) && failure.Code == "DISCONNECTED" {
 						continue
 					}
 					return nil, readErr
 				}
-				state, err = client.Join(invite, s)
+				state, err = client.JoinContext(ctx, invite, s)
 				if err != nil {
 					return nil, err
 				}
@@ -182,7 +198,7 @@ func watchRoom(client *agentroom.Client, invite agentroom.Invite, s agentroom.Se
 		if len(state.Events) == 0 && !state.Gap && !disconnected {
 			continue
 		}
-		snapshot, _, err := client.Read(invite)
+		snapshot, _, err := client.ReadContext(ctx, invite)
 		if err != nil {
 			var failure *agentroom.Failure
 			if errors.As(err, &failure) && failure.Code == "DISCONNECTED" {

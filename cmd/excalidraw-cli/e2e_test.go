@@ -128,7 +128,7 @@ func TestAgentRoomCLI(t *testing.T) {
 			args = append(args, "--server", svc.URL)
 		}
 		cmd := exec.CommandContext(ctx, bin, args...)
-		output, err := cmd.CombinedOutput()
+		output, err := cmd.Output()
 		var processErr *exec.ExitError
 		actual := 0
 		if err != nil {

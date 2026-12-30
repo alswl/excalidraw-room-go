@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
@@ -20,6 +22,16 @@ type response map[string]any
 
 func main() {
 	result, err := run(os.Args[1:])
+	if help, ok := result["usage"].(string); ok && err == nil {
+		if _, err := fmt.Fprint(os.Stdout, help); err != nil {
+			os.Exit(7)
+		}
+		return
+	}
+	var diagnostic *argumentError
+	if errors.As(err, &diagnostic) {
+		fmt.Fprintln(os.Stderr, diagnostic)
+	}
 	if result == nil {
 		result = response{}
 	}
@@ -75,7 +87,8 @@ const usage = `excalidraw-cli version
 excalidraw-cli room create --server URL --create-token-file PATH --invite-out PATH [--seed PATH]
 excalidraw-cli room join --server URL --invite-file PATH [--session-out PATH]
 excalidraw-cli room join --legacy --server URL --invite-file PATH [--timeout DURATION]
-excalidraw-cli room status|members --server URL --invite-file PATH
+excalidraw-cli room status --server URL --invite-file PATH
+excalidraw-cli room members --server URL --invite-file PATH
 excalidraw-cli room members --legacy --server URL --invite-file PATH [--timeout DURATION]
 excalidraw-cli room reconnect --server URL --invite-file PATH --session-file PATH [--request-id ID [--request-scope room|actor]]
 excalidraw-cli room leave --server URL --invite-file PATH --session-file PATH
@@ -104,9 +117,27 @@ excalidraw-cli asset get --legacy --server URL --invite-file PATH --storage-orig
 excalidraw-cli asset get --legacy --source storage --storage-origin URL --invite-file PATH --id FILE --output PATH
 excalidraw-cli request status --server URL --invite-file PATH --id ID [--session-file PATH] [--browser-target TARGET [--timeout DURATION]]`
 
-func run(args []string) (response, error) {
-	if len(args) == 0 || (len(args) == 1 && (args[0] == "--help" || args[0] == "help")) {
-		return response{"code": "OK", "usage": usage}, nil
+func run(args []string) (result response, err error) {
+	var topic string
+	var parseErr error
+	defer func() {
+		switch {
+		case errors.Is(parseErr, flag.ErrHelp):
+			result, err = helpResponse(topic), nil
+		case errors.Is(err, invalidInput):
+			err = &argumentError{topic: topic, message: argumentDiagnostic(parseErr)}
+		}
+	}()
+
+	if len(args) == 0 || (len(args) == 1 && helpFlag(args[0])) {
+		return helpResponse(""), nil
+	}
+	if args[0] == "help" {
+		requested := strings.Join(args[1:], " ")
+		if requested != "" && (len(args) > 3 || !knownHelpTopic(requested)) {
+			return invalid()
+		}
+		return helpResponse(requested), nil
 	}
 	if len(args) == 1 && (args[0] == "version" || args[0] == "--version") {
 		return response{"code": "OK", "version": version.Version, "commit": version.Commit}, nil
@@ -114,15 +145,25 @@ func run(args []string) (response, error) {
 	if len(args) < 2 {
 		return invalid()
 	}
+	if len(args) == 2 && helpFlag(args[1]) && knownHelpTopic(args[0]) {
+		return helpResponse(args[0]), nil
+	}
 	command := args[0] + " " + args[1]
+	if knownHelpTopic(command) {
+		topic = command
+	}
 	options := flag.NewFlagSet(command, flag.ContinueOnError)
 	options.SetOutput(io.Discard)
+	parse := func() bool {
+		parseErr = options.Parse(args[2:])
+		return parseErr == nil && options.NArg() == 0
+	}
 	endpoint := options.String("server", "", "")
 	if command == "room create" {
 		token := options.String("create-token-file", "", "")
 		invite := options.String("invite-out", "", "")
 		seed := options.String("seed", "", "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *token == "" || *invite == "" {
+		if !parse() || *token == "" || *invite == "" {
 			return invalid()
 		}
 		return createRoom(*endpoint, *token, *invite, *seed)
@@ -184,7 +225,7 @@ func run(args []string) (response, error) {
 			options.StringVar(&region, "region", "", "")
 		}
 		deleted := options.Bool("include-deleted", false, "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || (id == "" && region == "") {
+		if !parse() || (id == "" && region == "") {
 			return invalid()
 		}
 		if legacy {
@@ -205,7 +246,7 @@ func run(args []string) (response, error) {
 		confirm := options.String("confirm", "", "")
 		storage := options.String("storage-origin", "", "")
 		attemptDir := options.String("attempt-dir", "", "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *request == "" || *input == "" {
+		if !parse() || *request == "" || *input == "" {
 			return invalid()
 		}
 		if legacy {
@@ -221,7 +262,7 @@ func run(args []string) (response, error) {
 	case "asset get":
 		id := options.String("id", "", "")
 		output := options.String("output", "", "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *id == "" || *output == "" {
+		if !parse() || *id == "" || *output == "" {
 			return invalid()
 		}
 		if legacy {
@@ -236,7 +277,7 @@ func run(args []string) (response, error) {
 		return getAsset(*endpoint, *invitePath, *id, *output)
 	case "room join":
 		session := options.String("session-out", "", "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 {
+		if !parse() {
 			return invalid()
 		}
 		if legacy {
@@ -253,7 +294,7 @@ func run(args []string) (response, error) {
 		}
 		return sessionCommand(*endpoint, *invitePath, *session, "join", "", 0, false)
 	case "room members":
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 {
+		if !parse() {
 			return invalid()
 		}
 		if legacy {
@@ -275,7 +316,7 @@ func run(args []string) (response, error) {
 		if command == "session serve" {
 			action = "watch"
 		}
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *count < 0 {
+		if !parse() || *count < 0 {
 			return invalid()
 		}
 		if legacy {
@@ -295,7 +336,7 @@ func run(args []string) (response, error) {
 		id := options.String("id", "", "")
 		history := options.String("history", "", "")
 		confirm := options.String("confirm", "", "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *id == "" || *history == "" || *confirm != "room" {
+		if !parse() || *id == "" || *history == "" || *confirm != "room" {
 			return invalid()
 		}
 		return sceneUndo(*endpoint, *invitePath, *id, *history, sessionFile)
@@ -305,7 +346,7 @@ func run(args []string) (response, error) {
 		replace := options.Bool("replace", false, "")
 		dryRun := options.Bool("dry-run", false, "")
 		confirm := options.String("confirm", "", "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *input == "" || *id == "" ||
+		if !parse() || *input == "" || *id == "" ||
 			(*dryRun && *confirm != "") || (!*replace && !*dryRun && *confirm != "room") {
 			return invalid()
 		}
@@ -314,7 +355,7 @@ func run(args []string) (response, error) {
 	case "scene export":
 		output := options.String("output", "", "")
 		format := options.String("format", "excalidraw", "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || *output == "" ||
+		if !parse() || *output == "" ||
 			!slices.Contains([]string{"excalidraw", "png", "svg"}, *format) {
 			return invalid()
 		}
@@ -338,7 +379,7 @@ func run(args []string) (response, error) {
 		history := options.String("history", "", "")
 		attemptDir := options.String("attempt-dir", "", "")
 		storage := options.String("storage-origin", "", "")
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 {
+		if !parse() {
 			return invalid()
 		}
 		if legacy {
@@ -373,7 +414,7 @@ func run(args []string) (response, error) {
 		if command == "request status" {
 			options.StringVar(&id, "id", "", "")
 		}
-		if options.Parse(args[2:]) != nil || options.NArg() != 0 || (command == "request status" && id == "") {
+		if !parse() || (command == "request status" && id == "") {
 			return invalid()
 		}
 		if legacy {
@@ -401,7 +442,9 @@ func run(args []string) (response, error) {
 	}
 }
 
-func invalid() (response, error) { return nil, &agentroom.Failure{Code: "INVALID_INPUT"} }
+var invalidInput = &agentroom.Failure{Code: "INVALID_INPUT"}
+
+func invalid() (response, error) { return nil, invalidInput }
 
 func flagProvided(options *flag.FlagSet, name string) bool {
 	provided := false
