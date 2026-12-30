@@ -76,8 +76,7 @@ func observeLegacy(endpoint, room string, aead cipher.AEAD, timeout time.Duratio
 	defer connection.close()
 
 	scene := legacyScene{elements: []Element{}, offsets: make(map[string]int)}
-	var buffered [][]Element
-	bufferedBytes := 0
+	var buffered legacyInitialUpdates
 	for {
 		select {
 		case code := <-connection.failures:
@@ -114,24 +113,16 @@ func observeLegacy(endpoint, room string, aead cipher.AEAD, timeout time.Duratio
 				if result.Source != "" {
 					continue
 				}
-				if err := scene.merge(frame.Payload.Elements); err != nil {
+				result.Buffered, err = buffered.initialize(&scene, frame.Payload.Elements)
+				if err != nil {
 					return result, err
 				}
-				for _, update := range buffered {
-					if err := scene.merge(update); err != nil {
-						return result, err
-					}
-				}
-				result.Buffered = len(buffered)
-				buffered = nil
 				result.Source = "scene_init"
 			case "SCENE_UPDATE":
 				if result.Source == "" {
-					bufferedBytes += size
-					if len(buffered) == 32 || bufferedBytes > 8<<20 {
-						return result, &Failure{"LIMIT_EXCEEDED"}
+					if err := buffered.add(frame.Payload.Elements, size); err != nil {
+						return result, err
 					}
-					buffered = append(buffered, frame.Payload.Elements)
 					continue
 				}
 				if err := scene.merge(frame.Payload.Elements); err != nil {
@@ -304,6 +295,36 @@ func openLegacyScene(aead cipher.AEAD, args []any) (legacySceneFrame, int, error
 		}
 	}
 	return frame, len(data), nil
+}
+
+// legacyInitialUpdates retains only authenticated updates from this
+// connection while waiting for its initial scene.
+type legacyInitialUpdates struct {
+	frames [][]Element
+	bytes  int
+}
+
+func (b *legacyInitialUpdates) add(elements []Element, size int) error {
+	if len(b.frames) == 32 || b.bytes+size > 8<<20 {
+		return &Failure{"LIMIT_EXCEEDED"}
+	}
+	b.frames = append(b.frames, elements)
+	b.bytes += size
+	return nil
+}
+
+func (b *legacyInitialUpdates) initialize(scene *legacyScene, elements []Element) (int, error) {
+	if err := scene.merge(elements); err != nil {
+		return 0, err
+	}
+	for _, update := range b.frames {
+		if err := scene.merge(update); err != nil {
+			return 0, err
+		}
+	}
+	count := len(b.frames)
+	*b = legacyInitialUpdates{}
+	return count, nil
 }
 
 type legacyScene struct {

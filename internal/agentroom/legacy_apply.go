@@ -270,7 +270,7 @@ func validateLegacyOperations(batch Batch) error {
 				allowed.Points = op.Points
 			}
 		case "text":
-			if op.Container != "" && (op.X != nil || op.Y != nil) {
+			if op.mixesTextPlacement() {
 				return &Failure{"INVALID_INPUT"}
 			}
 			allowed.Text, allowed.Container = op.Text, op.Container

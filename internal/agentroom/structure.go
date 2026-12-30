@@ -48,7 +48,8 @@ func (e *edit) group(room string, op Operation) error {
 		seen[id] = true
 		members = append(members, element)
 	}
-	roots := 0
+	roots := make([]Element, 0, len(members))
+	enclosing := make(map[string]bool)
 	for _, element := range members {
 		if container := field[string](element, "containerId"); container != "" {
 			if !seen[container] || field[string](element, "type") != "text" ||
@@ -57,14 +58,39 @@ func (e *edit) group(room string, op Operation) error {
 			}
 			continue
 		}
+		groups, err := elementGroups(element)
+		if err != nil {
+			return err
+		}
+		for _, id := range groups {
+			enclosing[id] = true
+		}
+		roots = append(roots, element)
+	}
+	if len(roots) < 2 {
+		return &Failure{"INVALID_INPUT"}
+	}
+	// Appending an outer group must not split any existing group between
+	// two parents. The bound labels of selected roots move with them.
+	if len(enclosing) != 0 {
+		for _, element := range e.elements {
+			id := field[string](element, "id")
+			if !liveElement(element) || seen[id] ||
+				!slices.ContainsFunc(field[[]string](element, "groupIds"), func(group string) bool { return enclosing[group] }) {
+				continue
+			}
+			container := field[string](element, "containerId")
+			if field[string](element, "type") != "text" || !seen[container] ||
+				!hasReference(e.index[container], reference{id, "text"}) {
+				return &Failure{"CONFLICT"}
+			}
+		}
+	}
+	for _, element := range roots {
 		groups := field[[]string](element, "groupIds")
 		if err := e.changeGroups(element, append(groups, groupID)); err != nil {
 			return err
 		}
-		roots++
-	}
-	if roots < 2 {
-		return &Failure{"INVALID_INPUT"}
 	}
 	e.change.IDs[op.ID] = groupID
 	return nil

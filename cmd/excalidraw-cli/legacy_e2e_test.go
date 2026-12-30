@@ -221,7 +221,9 @@ func TestLegacyRoomCLI(t *testing.T) {
 		if solo.Roster == nil || !solo.Roster.IncludesSelf || len(solo.Roster.Sockets) != 1 || solo.SceneAuthenticated {
 			t.Fatal("first-in-room and a self-only roster did not remain unsynced")
 		}
-		check(3, "UNSYNCED", legacyRoom("watch", invite, "500ms", "--count", "1")...)
+		if unsynced := check(3, "UNSYNCED", legacyRoom("watch", invite, "500ms", "--count", "1")...); unsynced.Document != nil {
+			t.Fatal("watch published a document from an UPDATE without INIT")
+		}
 		scenario.Store(&original)
 		wrong := bytes.Clone(key)
 		wrong[0] ^= 1
@@ -285,6 +287,15 @@ func TestLegacyRoomCLI(t *testing.T) {
 				}
 			}
 		}
+		initialWithUpdates := func() {
+			send("SCENE_UPDATE", `[{"id":"first-connection-only","type":"ellipse","version":1,"versionNonce":10},
+				{"id":"retired","type":"rectangle","version":2,"versionNonce":4,"isDeleted":true}]`)
+			// Match the existing fixture's separate relay turns for early updates.
+			time.Sleep(70 * time.Millisecond)
+			send("SCENE_INIT", `[{"id":"shape-original","type":"rectangle","version":1,"versionNonce":42},
+				{"id":"retired","type":"rectangle","version":1,"versionNonce":4}]`)
+		}
+		scenario.Store(&initialWithUpdates)
 		joinedBefore := joins.Load()
 		trackWatchSocket.Store(true)
 		cmd, next := startWatch(legacyRoom("watch", invite, "2s", "--count", "3"))
@@ -295,8 +306,11 @@ func TestLegacyRoomCLI(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("watch socket was not captured")
 		}
-		if snapshot.Source != "scene_init" || !reflect.DeepEqual(snapshot.Document, base.Document) {
-			t.Fatal("watch did not start with the original authenticated scene")
+		initial := byID(t, snapshot.Document)
+		if snapshot.Source != "scene_init" || snapshot.Buffered != 1 || snapshot.Updates != 0 ||
+			!reflect.DeepEqual(initial["shape-original"], byID(t, base.Document)["shape-original"]) ||
+			initial["first-connection-only"] == nil || string(initial["retired"]["isDeleted"]) != "true" {
+			t.Error("watch did not merge the authenticated early addition and tombstone into its initial snapshot")
 		}
 		update := func(version, x int) {
 			send("SCENE_UPDATE", fmt.Sprintf(`[{"id":"shape-original","type":"rectangle","version":%d,"versionNonce":42,"x":%d}]`, version, x))
@@ -308,7 +322,8 @@ func TestLegacyRoomCLI(t *testing.T) {
 		}
 		rejoined := make(chan struct{}, 1)
 		rejoinScenario := func() {
-			updateOnly()
+			send("SCENE_UPDATE", `[{"id":"reconnected-only","type":"ellipse","version":1,"versionNonce":7},
+				{"id":"retired-after-reconnect","type":"rectangle","version":2,"versionNonce":11,"isDeleted":true}]`)
 			select {
 			case rejoined <- struct{}{}:
 			default:
@@ -334,12 +349,15 @@ func TestLegacyRoomCLI(t *testing.T) {
 			t.Fatal("reconnected watch socket was not captured")
 		}
 		time.Sleep(70 * time.Millisecond)
-		send("SCENE_INIT", `[{"id":"shape-original","type":"rectangle","version":3,"versionNonce":42,"x":30}]`)
+		send("SCENE_INIT", `[{"id":"shape-original","type":"rectangle","version":3,"versionNonce":42,"x":30},
+			{"id":"retired-after-reconnect","type":"rectangle","version":1,"versionNonce":11}]`)
 		resynced := next("resynced")
 		resumed := byID(t, resynced.Document)
-		if resynced.Source != "scene_init" || len(resumed) != 1 || string(resumed["shape-original"]["x"]) != "30" ||
-			joins.Load() != joinedBefore+2 {
-			t.Fatal("reconnect retained an early update or reused the old base")
+		if resynced.Source != "scene_init" || resynced.Buffered != 1 || resynced.Updates != 0 ||
+			len(resumed) != 3 || string(resumed["shape-original"]["x"]) != "30" ||
+			resumed["reconnected-only"] == nil || string(resumed["retired-after-reconnect"]["isDeleted"]) != "true" ||
+			resumed["first-connection-only"] != nil || resumed["retired"] != nil || joins.Load() != joinedBefore+2 {
+			t.Error("reconnect did not merge same-connection updates into a fresh authenticated base")
 		}
 		update(4, 40)
 		if string(byID(t, next("changes").Document)["shape-original"]["x"]) != "40" {

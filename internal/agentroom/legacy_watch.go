@@ -40,6 +40,7 @@ type LegacyWatchEvent struct {
 type legacyLiveView struct {
 	observation LegacyObservation
 	scene       legacyScene
+	buffered    legacyInitialUpdates
 	roster      *LegacyRoster
 }
 
@@ -78,8 +79,8 @@ func parseLegacyRoster(args []any, self string) (*LegacyRoster, error) {
 	return roster, nil
 }
 
-// Each connection has its own scene. Ignore early UPDATEs, including on
-// reconnect, so a fresh authenticated INIT always establishes the new base.
+// Each connection has its own scene and early updates. Publish them together
+// only after an authenticated INIT establishes the base on that connection.
 func (v *legacyLiveView) accept(event legacyEvent, self string, aead cipher.AEAD) (string, error) {
 	if v.observation.Source == "" {
 		v.observation.State = "awaiting_initial"
@@ -99,13 +100,16 @@ func (v *legacyLiveView) accept(event legacyEvent, self string, aead cipher.AEAD
 		v.observation.First = true
 		return "", nil
 	case "client-broadcast":
-		frame, _, err := openLegacyScene(aead, event.args)
+		frame, size, err := openLegacyScene(aead, event.args)
 		if err != nil {
 			return "", err
 		}
 		switch {
+		case v.observation.Source == "" && frame.Type == "SCENE_UPDATE":
+			return "", v.buffered.add(frame.Payload.Elements, size)
 		case v.observation.Source == "" && frame.Type == "SCENE_INIT":
-			if err := v.scene.merge(frame.Payload.Elements); err != nil {
+			v.observation.Buffered, err = v.buffered.initialize(&v.scene, frame.Payload.Elements)
+			if err != nil {
 				return "", err
 			}
 			v.observation.Source = "scene_init"

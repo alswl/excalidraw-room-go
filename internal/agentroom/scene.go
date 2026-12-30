@@ -244,6 +244,10 @@ func position(x, y *float64) bool {
 	return x != nil && y != nil && math.Abs(*x) <= 1e6 && math.Abs(*y) <= 1e6
 }
 
+func (op Operation) mixesTextPlacement() bool {
+	return op.Container != "" && (op.X != nil || op.Y != nil)
+}
+
 func validText(text *string) bool {
 	return text != nil && strings.TrimSpace(*text) != "" && len(*text) <= 4096
 }
@@ -282,7 +286,7 @@ func (e *edit) create(room string, op Operation) error {
 			return err
 		}
 	case "text":
-		if !validText(op.Text) || (op.Container == "" && !position(op.X, op.Y)) {
+		if !validText(op.Text) || op.mixesTextPlacement() || (op.Container == "" && !position(op.X, op.Y)) {
 			return &Failure{"INVALID_INPUT"}
 		}
 		textFields(element, *op.Text)
