@@ -28,7 +28,7 @@ import (
 
 func TestLegacyStoredSceneCLI(t *testing.T) {
 	dir := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
 	bin := filepath.Join(dir, "excalidraw-cli")
 	commit := buildTestCLI(t, ctx, bin)
@@ -103,6 +103,23 @@ func TestLegacyStoredSceneCLI(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		switch mode.Load().(string) {
+		case "slow-scene", "slow-file":
+			if (mode.Load() == "slow-scene" && strings.HasPrefix(r.URL.Path, "/api/v2/rooms/")) ||
+				(mode.Load() == "slow-file" && strings.HasPrefix(r.URL.Path, "/api/v2/files/")) {
+				select {
+				case <-time.After(5250 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+		case "slow-total":
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
 		switch r.URL.Path {
 		case "/api/v2/rooms/" + room:
 			sceneGETs.Add(1)
@@ -136,6 +153,9 @@ func TestLegacyStoredSceneCLI(t *testing.T) {
 			case "missing-file":
 				w.WriteHeader(http.StatusNotFound)
 				return
+			case "invalid-file":
+				_, _ = w.Write([]byte{0, 0})
+				return
 			case "change-on-file":
 				mode.Store("changed-after-file")
 			}
@@ -149,14 +169,15 @@ func TestLegacyStoredSceneCLI(t *testing.T) {
 
 	type result struct {
 		agentroom.LegacyObservation
-		Code         string                      `json:"code"`
-		Commit       string                      `json:"commit"`
-		Revision     uint64                      `json:"revision"`
-		Match        *agentroom.LegacyInspection `json:"match"`
-		SHA          string                      `json:"sha256"`
-		ArchiveState string                      `json:"archive_state"`
+		Code               string                      `json:"code"`
+		Commit             string                      `json:"commit"`
+		Revision           uint64                      `json:"revision"`
+		Match              *agentroom.LegacyInspection `json:"match"`
+		SHA                string                      `json:"sha256"`
+		ArchiveState       string                      `json:"archive_state"`
+		SceneAuthenticated *bool                       `json:"scene_authenticated"`
 	}
-	run := func(want int, code string, args ...string) result {
+	runCLI := func(t *testing.T, want int, code string, args ...string) result {
 		t.Helper()
 		out, err := exec.CommandContext(ctx, bin, args...).Output()
 		if strings.Contains(string(out), keyText) || strings.Contains(string(out), wrongText) ||
@@ -178,6 +199,11 @@ func TestLegacyStoredSceneCLI(t *testing.T) {
 		}
 		return got
 	}
+	run := func(want int, code string, args ...string) result {
+		t.Helper()
+		return runCLI(t, want, code, args...)
+	}
+
 	args := func(kind, action, credential string, extra ...string) []string {
 		return append([]string{kind, action, "--legacy", "--server", relay.URL, "--invite-file", credential}, extra...)
 	}
@@ -295,6 +321,68 @@ func TestLegacyStoredSceneCLI(t *testing.T) {
 		{"op":"rectangle","id":"new","x":1,"y":2,"width":20,"height":30}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("asset_failure_states", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, mode, credential, id, code, state, assetState string
+			exit                                                int
+		}{
+			{"missing_scene", "missing", invite, "stored-png", "UNSYNCED", "storage_missing", "", 3},
+			{"wrong_key", "stored", wrongInvite, "stored-png", "KEY_REJECTED", "awaiting_snapshot", "", 4},
+			{"missing_file", "missing-file", invite, "stored-png", "RESOURCE_UNAVAILABLE", "ready", "storage_missing", 3},
+			{"invalid_file", "invalid-file", invite, "stored-png", "INVALID_INPUT", "ready", "unverified", 2},
+			{"unreferenced_file", "stored", invite, "old-missing", "RESOURCE_UNAVAILABLE", "ready", "not_referenced", 3},
+		} {
+			mode.Store(tc.mode)
+			output := filepath.Join(dir, tc.name+".png")
+			got := runCLI(t, tc.exit, tc.code, fromStorage("asset", "get", tc.credential, "--id", tc.id, "--output", output)...)
+			if got.Source != "http_storage" || got.State != tc.state || got.AssetState != tc.assetState ||
+				got.SceneAuthenticated == nil || *got.SceneAuthenticated != (tc.state == "ready") {
+				t.Errorf("%s: source=%q state=%q asset_state=%q", tc.name, got.Source, got.State, got.AssetState)
+			}
+			if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s: failing read published an output", tc.name)
+			}
+		}
+		mode.Store("stored")
+	})
+
+	t.Run("storage_budget", func(t *testing.T) {
+		defer mode.Store("stored")
+		mode.Store("slow-scene")
+		for _, args := range [][]string{
+			fromStorage("scene", "list", invite, "--timeout", "15s"),
+			fromStorage("scene", "get", invite, "--id", "kept", "--timeout", "15s"),
+			fromStorage("scene", "export", invite, "--output", filepath.Join(dir, "slow.excalidraw"), "--timeout", "15s"),
+		} {
+			t.Run(args[1], func(t *testing.T) { runCLI(t, 0, "OK", args...) })
+		}
+		mode.Store("slow-file")
+		t.Run("asset", func(t *testing.T) {
+			image := filepath.Join(dir, "slow.png")
+			runCLI(t, 0, "OK", fromStorage("asset", "get", invite, "--id", "stored-png", "--output", image, "--timeout", "15s")...)
+			if !bytes.Equal(fileBytes(t, image), png) {
+				t.Fatal("slow asset read changed PNG bytes")
+			}
+		})
+		mode.Store("slow-total")
+		for _, tc := range []struct {
+			group, command, name, timeout string
+			extra                         []string
+		}{
+			{"scene", "export", "over-budget.excalidraw", "650ms", nil},
+			{"asset", "get", "over-budget.png", "420ms", []string{"--id", "stored-png"}},
+		} {
+			output := filepath.Join(dir, tc.name)
+			t.Run(tc.group+"_total", func(t *testing.T) {
+				runCLI(t, 3, "DISCONNECTED", fromStorage(tc.group, tc.command, invite,
+					append(tc.extra, "--output", output, "--timeout", tc.timeout)...)...)
+			})
+			if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+				t.Error("over-budget read published an output")
+			}
+		}
+	})
+
 	storedBeforeWrite := sceneGETs.Load()
 	filesBeforeWrite := fileGETs.Load()
 	run(2, "INVALID_INPUT", fromStorage("scene", "apply", invite, "--dry-run", "--input", input)...)

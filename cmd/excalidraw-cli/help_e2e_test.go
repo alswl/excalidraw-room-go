@@ -27,12 +27,16 @@ func TestCLIHelpAndDiagnostics(t *testing.T) {
 		{"root", []string{"-h"}, 0, "Excalidraw CLI", ""},
 		{"group", []string{"scene", "--help"}, 0, "excalidraw-cli scene apply", ""},
 		{"leaf", []string{"scene", "apply", "--help"}, 0, "excalidraw-cli scene apply --server", ""},
+		{"stored_asset_help", []string{"asset", "get", "--help"}, 0, "--output PATH [--timeout DURATION]", ""},
+		{"import_help", []string{"scene", "import", "--help"}, 0, "--confirm room", ""},
+		{"missing_server", []string{"scene", "list", "--invite-file", private}, 2, "", "--server is required"},
+		{"invalid_server", []string{"scene", "list", "--server", "https://" + private + "@localhost", "--invite-file", private}, 2, "", "Invalid --server"},
 		{"help_alias", []string{"help", "room", "watch"}, 0, "excalidraw-cli room watch", ""},
 		{"unknown_option", []string{"scene", "apply", "--" + private + "=" + private}, 2, "", "Unrecognized option."},
 		{"missing_value", []string{"scene", "apply", "--invite-file"}, 2, "", "An option requires a value."},
 		{"invalid_value", []string{"room", "watch", "--count", private}, 2, "", "Invalid option or option value."},
-		{"missing_required", []string{"scene", "apply", "--invite-file", private}, 2, "", "Check required options"},
-		{"help_as_value", []string{"scene", "apply", "--invite-file", "--help"}, 2, "", "Check required options"},
+		{"missing_required", []string{"scene", "apply", "--server", "http://127.0.0.1:3002", "--invite-file", private}, 2, "", "Check required options"},
+		{"help_as_value", []string{"scene", "apply", "--server", "http://127.0.0.1:3002", "--invite-file", "--help"}, 2, "", "Check required options"},
 		{"unknown_command", []string{private, "apply", "--help"}, 2, "", "excalidraw-cli --help"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

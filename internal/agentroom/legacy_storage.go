@@ -49,16 +49,27 @@ func ReadLegacyAsset(relay, inviteFile, origin, id string) ([]byte, string, erro
 }
 
 func readReferencedLegacyAsset(ctx context.Context, storage *Client, aead cipher.AEAD, observation LegacyObservation, id string) ([]byte, string, error) {
-	elements, err := observation.Document.Elements()
+	referenced, err := legacyAssetReferenced(observation, id)
 	if err != nil {
 		return nil, "", err
 	}
+	if !referenced {
+		return nil, "", &Failure{"RESOURCE_UNAVAILABLE"}
+	}
+	return fetchLegacyAsset(ctx, storage, aead, id)
+}
+
+func legacyAssetReferenced(observation LegacyObservation, id string) (bool, error) {
+	elements, err := observation.Document.Elements()
+	if err != nil {
+		return false, err
+	}
 	for _, element := range elements {
 		if liveElement(element) && field[string](element, "type") == "image" && field[string](element, "fileId") == id {
-			return fetchLegacyAsset(ctx, storage, aead, id)
+			return true, nil
 		}
 	}
-	return nil, "", &Failure{"RESOURCE_UNAVAILABLE"}
+	return false, nil
 }
 
 func fetchLegacyAsset(ctx context.Context, storage *Client, aead cipher.AEAD, id string) ([]byte, string, error) {

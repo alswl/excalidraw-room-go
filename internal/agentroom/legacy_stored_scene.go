@@ -22,7 +22,7 @@ const (
 // private legacy invite. It opens no relay connection.
 func ReadLegacyStoredScene(inviteFile, origin string, timeout time.Duration) (LegacyObservation, error) {
 	result := storedLegacyObservation("")
-	if timeout < 100*time.Millisecond || timeout > 30*time.Second {
+	if !validLegacyStorageTimeout(timeout) {
 		return result, &Failure{"INVALID_INPUT"}
 	}
 	storage, room, aead, err := legacyStorageInputs(inviteFile, origin)
@@ -34,23 +34,52 @@ func ReadLegacyStoredScene(inviteFile, origin string, timeout time.Duration) (Le
 	return observeLegacyStorage(ctx, storage, room, aead)
 }
 
+type LegacyStoredAsset struct {
+	Observation LegacyObservation
+	AssetState  string
+	Data        []byte
+	MIME        string
+}
+
 // ReadLegacyStoredAsset downloads only assets referenced by live images in
 // the authenticated, explicitly selected stored document.
-func ReadLegacyStoredAsset(inviteFile, origin, id string) ([]byte, string, error) {
-	if !legacyRoomPattern.MatchString(id) {
-		return nil, "", &Failure{"INVALID_INPUT"}
+func ReadLegacyStoredAsset(inviteFile, origin, id string, timeout time.Duration) (LegacyStoredAsset, error) {
+	result := LegacyStoredAsset{Observation: storedLegacyObservation("")}
+	if !legacyRoomPattern.MatchString(id) || !validLegacyStorageTimeout(timeout) {
+		return result, &Failure{"INVALID_INPUT"}
 	}
 	storage, room, aead, err := legacyStorageInputs(inviteFile, origin)
 	if err != nil {
-		return nil, "", err
+		return result, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	observation, err := observeLegacyStorage(ctx, storage, room, aead)
+	result.Observation, err = observeLegacyStorage(ctx, storage, room, aead)
 	if err != nil {
-		return nil, "", err
+		return result, err
 	}
-	return readReferencedLegacyAsset(ctx, storage, aead, observation, id)
+	referenced, err := legacyAssetReferenced(result.Observation, id)
+	if err != nil {
+		return result, err
+	}
+	if !referenced {
+		result.AssetState = "not_referenced"
+		return result, &Failure{"RESOURCE_UNAVAILABLE"}
+	}
+	result.Data, result.MIME, err = fetchLegacyAsset(ctx, storage, aead, id)
+	result.AssetState = "verified"
+	if err != nil {
+		result.AssetState = "unverified"
+		var failure *Failure
+		if errors.As(err, &failure) && failure.Code == "RESOURCE_UNAVAILABLE" {
+			result.AssetState = "storage_missing"
+		}
+	}
+	return result, err
+}
+
+func validLegacyStorageTimeout(timeout time.Duration) bool {
+	return timeout >= 100*time.Millisecond && timeout <= 30*time.Second
 }
 
 func legacyStorageInputs(inviteFile, origin string) (*Client, string, cipher.AEAD, error) {
@@ -58,6 +87,9 @@ func legacyStorageInputs(inviteFile, origin string) (*Client, string, cipher.AEA
 	if err != nil {
 		return nil, "", nil, err
 	}
+	// Storage-only reads have an operation-wide deadline on their requests.
+	// Leave the shared client's per-request timeout intact for other modes.
+	storage.http.Timeout = 0
 	room, aead, err := readLegacyInvite(inviteFile)
 	return storage, room, aead, err
 }

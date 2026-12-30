@@ -1,8 +1,6 @@
 package main
 
 import (
-	"encoding/json"
-	"os"
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
@@ -33,27 +31,26 @@ func legacyMembers(endpoint, invite string, timeout time.Duration) (response, er
 	return result, nil
 }
 
-func watchLegacyRoom(endpoint, invite string, timeout time.Duration, count int) (response, error) {
+func watchLegacyRoom(output *cliOutput, endpoint, invite string, timeout time.Duration, count int) (response, error) {
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
-	ctx, stop := watchContext()
-	defer stop()
-	stream := json.NewEncoder(os.Stdout)
+	ctx := output.startWatch()
 	err := agentroom.WatchLegacy(ctx, endpoint, invite, timeout, count, func(event agentroom.LegacyWatchEvent) error {
-		return stream.Encode(struct {
+		return output.event(struct {
 			Protocol int `json:"protocol"`
 			agentroom.LegacyWatchEvent
 		}{agentroom.Protocol, event})
 	})
 	result := response{"profile": "legacy", "observation_scope": "peer_observation"}
-	if err != nil {
+	switch {
+	case ctx.Err() != nil:
+		result["state"] = "watch_stopped"
+	case err != nil:
 		return result, err
+	default:
+		result["state"] = "watch_complete"
 	}
 	result["code"] = "OK"
-	result["state"] = "watch_complete"
-	if ctx.Err() != nil {
-		result["state"] = "watch_stopped"
-	}
 	return result, nil
 }

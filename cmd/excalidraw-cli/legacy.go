@@ -89,16 +89,24 @@ func getLegacyAsset(options legacyReadOptions, id, output string) (response, err
 	var mime string
 	var err error
 	if options.stored {
-		result["observation_scope"] = agentroom.LegacyStorageScope
-		data, mime, err = agentroom.ReadLegacyStoredAsset(options.inviteFile, options.storage, id)
+		if options.timeout == 0 {
+			options.timeout = 5 * time.Second
+		}
+		var stored agentroom.LegacyStoredAsset
+		stored, err = agentroom.ReadLegacyStoredAsset(options.inviteFile, options.storage, id, options.timeout)
+		data, mime = stored.Data, stored.MIME
+		result["observation_scope"] = stored.Observation.Scope
+		result["source"] = agentroom.LegacyStorageSource
+		result["state"] = stored.Observation.State
+		result["scene_authenticated"] = stored.Observation.Source == agentroom.LegacyStorageSource
+		if stored.AssetState != "" {
+			result["asset_state"] = stored.AssetState
+		}
 	} else {
 		data, mime, err = agentroom.ReadLegacyAsset(options.endpoint, options.inviteFile, options.storage, id)
 	}
 	if err != nil {
 		return result, err
-	}
-	if options.stored {
-		result["source"] = agentroom.LegacyStorageSource
 	}
 	if err := writeNewArtifact(output, data); err != nil {
 		return result, err

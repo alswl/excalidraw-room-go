@@ -40,7 +40,7 @@ func ArchiveLegacy(relay, inviteFile, origin string, timeout time.Duration) (Leg
 	}
 
 	initial := LegacyObservation{Profile: "legacy", State: "disconnected", Scope: "peer_observation"}
-	return archiveLegacy(room, aead, storage, timeout, func() (LegacyObservation, error) {
+	return archiveLegacy(context.Background(), room, aead, storage, timeout, func() (LegacyObservation, error) {
 		return observeLegacy(endpoint, room, aead, timeout, 0, initial)
 	})
 }
@@ -48,21 +48,21 @@ func ArchiveLegacy(relay, inviteFile, origin string, timeout time.Duration) (Leg
 // ArchiveLegacyStorage rechecks the same stored document after preparing its
 // assets. The samples are not an atomic snapshot across storage objects.
 func ArchiveLegacyStorage(inviteFile, origin string, timeout time.Duration) (LegacyArchive, error) {
-	if timeout < 100*time.Millisecond || timeout > 30*time.Second {
+	if !validLegacyStorageTimeout(timeout) {
 		return LegacyArchive{}, &Failure{"INVALID_INPUT"}
 	}
 	storage, room, aead, err := legacyStorageInputs(inviteFile, origin)
 	if err != nil {
 		return LegacyArchive{}, err
 	}
-	return archiveLegacy(room, aead, storage, timeout, func() (LegacyObservation, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return archiveLegacy(ctx, room, aead, storage, timeout, func() (LegacyObservation, error) {
 		return observeLegacyStorage(ctx, storage, room, aead)
 	})
 }
 
-func archiveLegacy(room string, aead cipher.AEAD, storage *Client, timeout time.Duration, observe func() (LegacyObservation, error)) (LegacyArchive, error) {
+func archiveLegacy(parent context.Context, room string, aead cipher.AEAD, storage *Client, timeout time.Duration, observe func() (LegacyObservation, error)) (LegacyArchive, error) {
 	first, err := observe()
 	result := LegacyArchive{Room: room, Source: first.Source, State: first.State}
 	if err != nil {
@@ -88,7 +88,7 @@ func archiveLegacy(room string, aead cipher.AEAD, storage *Client, timeout time.
 	if !fits(len(base)) {
 		return result, &Failure{"LIMIT_EXCEEDED"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	files := make(mapFiles, len(first.Missing))
 	size := len(base)

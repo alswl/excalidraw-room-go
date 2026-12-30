@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -40,6 +41,8 @@ func TestStrictWatchSignalsCLI(t *testing.T) {
 		name, group, command, phase string
 		signal                      os.Signal
 	}{
+		{"pipe_SIGINT", "room", "watch", "pipe", os.Interrupt},
+		{"pipe_SIGTERM", "session", "serve", "pipe", syscall.SIGTERM},
 		{"initial_SIGINT", "room", "watch", "initial", os.Interrupt},
 		{"poll_SIGTERM", "room", "watch", "poll", syscall.SIGTERM},
 		{"reconnect_read_SIGINT", "session", "serve", "reconnect_read", os.Interrupt},
@@ -80,6 +83,9 @@ func TestStrictWatchSignalsCLI(t *testing.T) {
 					return
 				}
 				app.Handler.ServeHTTP(w, r)
+				if tc.phase == "pipe" && r.Method == http.MethodPost {
+					close(held)
+				}
 			}))
 			defer svc.Close()
 			defer close(release)
@@ -98,8 +104,12 @@ func TestStrictWatchSignalsCLI(t *testing.T) {
 			close(watching)
 
 			args := []string{tc.group, tc.command, "--server", svc.URL, "--invite-file", invite, "--session-file", session}
-			var stdout, stderr bytes.Buffer
 			cmd := exec.CommandContext(ctx, bin, args...)
+			if tc.phase == "pipe" {
+				cancelWatchWithFullPipe(t, cmd, held, tc.signal)
+				return
+			}
+			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
@@ -143,5 +153,58 @@ func TestStrictWatchSignalsCLI(t *testing.T) {
 				t.Fatal("missing normal terminal JSON")
 			}
 		})
+	}
+}
+
+// Keep the read end open without consuming anything. Fill the pipe before
+// starting the CLI so its first record or shutdown record cannot fit.
+func cancelWatchWithFullPipe(t *testing.T, cmd *exec.Cmd, ready <-chan struct{}, sig os.Signal) {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = reader.Close()
+		_ = writer.Close()
+	}()
+	if err := writer.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := writer.Write(make([]byte, 1<<20)); n == 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("fill stdout pipe: wrote %d bytes: %v", n, err)
+	}
+	if err := writer.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stdout = writer
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("watch exited before reaching the fixture: %v", err)
+	case <-time.After(4 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+		t.Fatal("watch did not reach the fixture")
+	}
+	t.Logf("%v; stdout pipe full; signal=%v", cmd.Args, sig)
+	if err := cmd.Process.Signal(sig); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		t.Logf("exit=%d", cmd.ProcessState.ExitCode())
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+		t.Fatalf("watch blocked on stdout after signal; killed (exit=%d)", cmd.ProcessState.ExitCode())
 	}
 }

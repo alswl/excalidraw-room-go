@@ -21,6 +21,26 @@ type Client struct {
 }
 
 func NewClient(endpoint string) (*Client, error) {
+	u, err := parseEndpoint(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{
+		endpoint: strings.TrimSuffix(u.String(), "/"),
+		http: &http.Client{
+			Timeout:       5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}, nil
+}
+
+// ValidateEndpoint checks an origin without contacting it.
+func ValidateEndpoint(endpoint string) error {
+	_, err := parseEndpoint(endpoint)
+	return err
+}
+
+func parseEndpoint(endpoint string) (*url.URL, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery ||
 		u.Fragment != "" || (u.Path != "" && u.Path != "/") {
@@ -30,13 +50,7 @@ func NewClient(endpoint string) (*Client, error) {
 	if u.Scheme != "https" && !safeHTTP {
 		return nil, &Failure{"INVALID_INPUT"}
 	}
-	return &Client{
-		endpoint: strings.TrimSuffix(u.String(), "/"),
-		http: &http.Client{
-			Timeout:       5 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-	}, nil
+	return u, nil
 }
 
 func (c *Client) call(method, path, token string, input, output any) error {

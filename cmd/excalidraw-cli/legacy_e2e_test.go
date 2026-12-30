@@ -395,6 +395,22 @@ func TestLegacyRoomCLI(t *testing.T) {
 			}
 			t.Logf("watch signal=%v exit=0", sig)
 		}
+		for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+			t.Run("full_pipe_"+sig.String(), func(t *testing.T) {
+				ready := make(chan struct{}, 1)
+				onJoin := func() {
+					original()
+					select {
+					case ready <- struct{}{}:
+					default:
+					}
+				}
+				scenario.Store(&onJoin)
+				defer scenario.Store(&original)
+				args := legacyRoom("watch", invite, "2s")
+				cancelWatchWithFullPipe(t, exec.CommandContext(ctx, bin, args...), ready, sig)
+			})
+		}
 		after := check(0, "OK", observe(invite, "2s")...)
 		if !reflect.DeepEqual(base.Document, after.Document) || !reflect.DeepEqual(base.Tokens, after.Tokens) ||
 			sceneWrites.Load() != 0 || relayWrites.Load() != beforeWrites {

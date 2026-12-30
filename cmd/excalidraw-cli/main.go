@@ -21,12 +21,18 @@ import (
 type response map[string]any
 
 func main() {
-	result, err := run(os.Args[1:])
+	os.Exit(execute(os.Args[1:]))
+}
+
+func execute(args []string) int {
+	output := &cliOutput{encoder: json.NewEncoder(os.Stdout)}
+	defer output.close()
+	result, err := run(args, output)
 	if help, ok := result["usage"].(string); ok && err == nil {
 		if _, err := fmt.Fprint(os.Stdout, help); err != nil {
-			os.Exit(7)
+			return 7
 		}
-		return
+		return 0
 	}
 	var diagnostic *argumentError
 	if errors.As(err, &diagnostic) {
@@ -60,10 +66,10 @@ func main() {
 			code = 7
 		}
 	}
-	if json.NewEncoder(os.Stdout).Encode(result) != nil {
-		os.Exit(7)
+	if output.finish(result) != nil {
+		return 7
 	}
-	os.Exit(code)
+	return code
 }
 
 func exitCode(code string) int {
@@ -106,7 +112,8 @@ excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--sessi
 excalidraw-cli scene apply --server URL --invite-file PATH --input PATH [--session-file PATH] --confirm browser --browser-target TARGET [--timeout DURATION] [--history PATH]
 excalidraw-cli scene apply --legacy --server URL --invite-file PATH --input PATH [--dry-run | --confirm peer --attempt-dir DIR] [--storage-origin URL] [--timeout DURATION]
 excalidraw-cli scene undo --server URL --invite-file PATH --history PATH --id ID --confirm room [--session-file PATH]
-excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID [--replace] [--dry-run | --confirm TOKEN]
+excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID (--dry-run | --confirm room)
+excalidraw-cli scene import --server URL --invite-file PATH --input PATH --id ID --replace (--dry-run | --confirm TOKEN)
 excalidraw-cli scene export --server URL --invite-file PATH --output PATH [--format excalidraw|png|svg]
 excalidraw-cli scene export --legacy --server URL --invite-file PATH --output PATH [--format excalidraw] [--storage-origin URL] [--timeout DURATION]
 excalidraw-cli scene export --legacy --source storage --storage-origin URL --invite-file PATH --output PATH [--timeout DURATION]
@@ -114,18 +121,21 @@ excalidraw-cli asset add --server URL --invite-file PATH --id REQUEST --input PA
 excalidraw-cli asset add --legacy --server URL --invite-file PATH --storage-origin URL --id REQUEST --input PATH --confirm storage --attempt-dir DIR
 excalidraw-cli asset get --server URL --invite-file PATH --id FILE --output PATH
 excalidraw-cli asset get --legacy --server URL --invite-file PATH --storage-origin URL --id FILE --output PATH
-excalidraw-cli asset get --legacy --source storage --storage-origin URL --invite-file PATH --id FILE --output PATH
+excalidraw-cli asset get --legacy --source storage --storage-origin URL --invite-file PATH --id FILE --output PATH [--timeout DURATION]
 excalidraw-cli request status --server URL --invite-file PATH --id ID [--session-file PATH] [--browser-target TARGET [--timeout DURATION]]`
 
-func run(args []string) (result response, err error) {
-	var topic string
+func run(args []string, stdout *cliOutput) (result response, err error) {
+	var topic, diagnostic string
 	var parseErr error
 	defer func() {
 		switch {
 		case errors.Is(parseErr, flag.ErrHelp):
 			result, err = helpResponse(topic), nil
 		case errors.Is(err, invalidInput):
-			err = &argumentError{topic: topic, message: argumentDiagnostic(parseErr)}
+			if diagnostic == "" {
+				diagnostic = argumentDiagnostic(parseErr)
+			}
+			err = &argumentError{topic: topic, message: diagnostic}
 		}
 	}()
 
@@ -154,11 +164,27 @@ func run(args []string) (result response, err error) {
 	}
 	options := flag.NewFlagSet(command, flag.ContinueOnError)
 	options.SetOutput(io.Discard)
+	endpoint := options.String("server", "", "")
+	var legacy bool
+	source := "peer"
 	parse := func() bool {
 		parseErr = options.Parse(args[2:])
-		return parseErr == nil && options.NArg() == 0
+		if parseErr != nil || options.NArg() != 0 {
+			return false
+		}
+		if legacy && source == "storage" {
+			return true
+		}
+		if *endpoint == "" {
+			diagnostic = "--server is required."
+			return false
+		}
+		if agentroom.ValidateEndpoint(*endpoint) != nil {
+			diagnostic = "Invalid --server origin. Use HTTPS or literal loopback HTTP."
+			return false
+		}
+		return true
 	}
-	endpoint := options.String("server", "", "")
 	if command == "room create" {
 		token := options.String("create-token-file", "", "")
 		invite := options.String("invite-out", "", "")
@@ -169,7 +195,6 @@ func run(args []string) (result response, err error) {
 		return createRoom(*endpoint, *token, *invite, *seed)
 	}
 	invitePath := options.String("invite-file", "", "")
-	var legacy bool
 	var timeout time.Duration
 	var target, sessionFile string
 	if command == "room join" || command == "room members" || command == "room watch" || command == "scene list" ||
@@ -177,7 +202,7 @@ func run(args []string) (result response, err error) {
 		options.BoolVar(&legacy, "legacy", false, "")
 	}
 	if command == "room join" || command == "room members" || command == "room watch" || command == "scene list" ||
-		command == "scene get" || command == "scene apply" || command == "scene export" || command == "request status" {
+		command == "scene get" || command == "scene apply" || command == "scene export" || command == "asset get" || command == "request status" {
 		options.DurationVar(&timeout, "timeout", 0, "")
 	}
 	if command == "scene apply" || command == "request status" {
@@ -192,7 +217,6 @@ func run(args []string) (result response, err error) {
 	if command == "scene apply" || command == "scene undo" || command == "request status" {
 		options.StringVar(&sessionFile, "session-file", "", "")
 	}
-	source := "peer"
 	var storageOrigin string
 	switch command {
 	case "scene list", "scene get", "scene export", "asset get":
@@ -266,12 +290,12 @@ func run(args []string) (result response, err error) {
 			return invalid()
 		}
 		if legacy {
-			if !validLegacySource(true) {
+			if !validLegacySource(true) || (source != "storage" && flagProvided(options, "timeout")) {
 				return invalid()
 			}
 			return getLegacyAsset(legacyReader(0), *id, *output)
 		}
-		if storageOrigin != "" || flagProvided(options, "source") {
+		if storageOrigin != "" || flagProvided(options, "source") || flagProvided(options, "timeout") {
 			return invalid()
 		}
 		return getAsset(*endpoint, *invitePath, *id, *output)
@@ -292,7 +316,7 @@ func run(args []string) (result response, err error) {
 		if *session == "" {
 			return read(*endpoint, *invitePath, command, "", "")
 		}
-		return sessionCommand(*endpoint, *invitePath, *session, "join", "", 0, false)
+		return sessionCommand(*endpoint, *invitePath, *session, "join", "", false)
 	case "room members":
 		if !parse() {
 			return invalid()
@@ -306,7 +330,7 @@ func run(args []string) (result response, err error) {
 		if flagProvided(options, "timeout") {
 			return invalid()
 		}
-		return sessionCommand(*endpoint, *invitePath, "", "members", "", 0, false)
+		return sessionCommand(*endpoint, *invitePath, "", "members", "", false)
 	case "room reconnect", "room leave", "room watch", "session serve":
 		session := options.String("session-file", "", "")
 		request := options.String("request-id", "", "")
@@ -324,14 +348,17 @@ func run(args []string) (result response, err error) {
 				flagProvided(options, "request-scope") || (timeout == 0 && flagProvided(options, "timeout")) {
 				return invalid()
 			}
-			return watchLegacyRoom(*endpoint, *invitePath, timeout, *count)
+			return watchLegacyRoom(stdout, *endpoint, *invitePath, timeout, *count)
 		}
 		if *session == "" || flagProvided(options, "timeout") ||
 			(*request != "" && action != "reconnect") || (*count > 0 && action != "watch") ||
 			(*requestScope != "room" && (*requestScope != "actor" || *request == "")) {
 			return invalid()
 		}
-		return sessionCommand(*endpoint, *invitePath, *session, action, *request, *count, *requestScope == "actor")
+		if action == "watch" {
+			return watchRoom(stdout, *endpoint, *invitePath, *session, *count)
+		}
+		return sessionCommand(*endpoint, *invitePath, *session, action, *request, *requestScope == "actor")
 	case "scene undo":
 		id := options.String("id", "", "")
 		history := options.String("history", "", "")

@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
@@ -37,7 +35,7 @@ func createSession(path string, invite agentroom.Invite) (agentroom.Session, err
 	return session, err
 }
 
-func sessionCommand(endpoint, invitePath, path, command, request string, count int, actorScope bool) (response, error) {
+func sessionCommand(endpoint, invitePath, path, command, request string, actorScope bool) (response, error) {
 	client, invite, err := openRoom(endpoint, invitePath)
 	if err != nil {
 		return nil, err
@@ -50,7 +48,7 @@ func sessionCommand(endpoint, invitePath, path, command, request string, count i
 			return nil, err
 		}
 		session, err = createSession(path, invite)
-	case "reconnect", "leave", "watch":
+	case "reconnect", "leave":
 		session, err = loadSession(path, invite)
 	}
 	if err != nil {
@@ -65,9 +63,6 @@ func sessionCommand(endpoint, invitePath, path, command, request string, count i
 		// Keep the credential file as an explicit handle for identifying this
 		// left lease. Its server-side record prevents an automatic rejoin.
 		return result, nil
-	}
-	if command == "watch" {
-		return watchRoom(client, invite, session, count)
 	}
 	root, doc, err := client.Read(invite)
 	if err != nil {
@@ -118,22 +113,24 @@ func sessionCommand(endpoint, invitePath, path, command, request string, count i
 	return result, nil
 }
 
-func watchContext() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-}
-
-func watchRoom(client *agentroom.Client, invite agentroom.Invite, s agentroom.Session, count int) (response, error) {
-	ctx, stop := watchContext()
-	defer stop()
-	result, err := streamRoom(ctx, client, invite, s, count)
+func watchRoom(output *cliOutput, endpoint, invitePath, sessionPath string, count int) (response, error) {
+	ctx := output.startWatch()
+	client, invite, err := openRoom(endpoint, invitePath)
+	if err != nil {
+		return nil, err
+	}
+	session, err := loadSession(sessionPath, invite)
+	if err != nil {
+		return nil, err
+	}
+	result, err := streamRoom(ctx, output, client, invite, session, count)
 	if ctx.Err() != nil {
 		return response{"code": "OK", "state": "watch_stopped"}, nil
 	}
 	return result, err
 }
 
-func streamRoom(ctx context.Context, client *agentroom.Client, invite agentroom.Invite, s agentroom.Session, count int) (response, error) {
-	stream := json.NewEncoder(os.Stdout)
+func streamRoom(ctx context.Context, output *cliOutput, client *agentroom.Client, invite agentroom.Invite, s agentroom.Session, count int) (response, error) {
 	root, _, err := client.ReadContext(ctx, invite)
 	if err != nil {
 		return nil, err
@@ -148,7 +145,7 @@ func streamRoom(ctx context.Context, client *agentroom.Client, invite agentroom.
 			return nil, err
 		}
 	}
-	if err := stream.Encode(response{"protocol": 1, "event": "snapshot", "revision": root.Revision, "member": s.ID, "presence": presence}); err != nil {
+	if err := output.event(response{"protocol": 1, "event": "snapshot", "revision": root.Revision, "member": s.ID, "presence": presence}); err != nil {
 		return nil, err
 	}
 	cursor := presence.Sequence
@@ -174,7 +171,7 @@ func streamRoom(ctx context.Context, client *agentroom.Client, invite agentroom.
 			switch failure.Code {
 			case "SESSION_EXPIRED", "DISCONNECTED":
 				if !disconnected {
-					if err := stream.Encode(response{"protocol": 1, "event": "disconnected", "sequence": cursor}); err != nil {
+					if err := output.event(response{"protocol": 1, "event": "disconnected", "sequence": cursor}); err != nil {
 						return nil, err
 					}
 				}
@@ -211,7 +208,7 @@ func streamRoom(ctx context.Context, client *agentroom.Client, invite agentroom.
 			return nil, &agentroom.Failure{Code: "UNSYNCED"}
 		}
 		state.Gap = state.Gap || disconnected
-		if err := stream.Encode(response{"protocol": 1, "event": "changes", "revision": snapshot.Revision, "presence": state}); err != nil {
+		if err := output.event(response{"protocol": 1, "event": "changes", "revision": snapshot.Revision, "presence": state}); err != nil {
 			return nil, err
 		}
 		cursor, disconnected = state.Sequence, false
