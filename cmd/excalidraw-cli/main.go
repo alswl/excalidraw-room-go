@@ -131,11 +131,11 @@ func run(args []string, stdout *cliOutput) (result response, err error) {
 		switch {
 		case errors.Is(parseErr, flag.ErrHelp):
 			result, err = helpResponse(topic), nil
-		case errors.Is(err, invalidInput):
+		case err != nil && (diagnostic != "" || errors.Is(err, invalidInput)):
 			if diagnostic == "" {
 				diagnostic = argumentDiagnostic(parseErr)
 			}
-			err = &argumentError{topic: topic, message: diagnostic}
+			err = &argumentError{topic: topic, message: diagnostic, cause: err}
 		}
 	}()
 
@@ -167,10 +167,14 @@ func run(args []string, stdout *cliOutput) (result response, err error) {
 	endpoint := options.String("server", "", "")
 	var legacy bool
 	source := "peer"
+	var storageOrigin string
 	parse := func() bool {
 		parseErr = options.Parse(args[2:])
 		if parseErr != nil || options.NArg() != 0 {
 			return false
+		}
+		if flagProvided(options, "storage-origin") && agentroom.ValidateEndpoint(storageOrigin) != nil {
+			diagnostic = "Invalid --storage-origin. Use HTTPS or literal loopback HTTP."
 		}
 		if legacy && source == "storage" {
 			return true
@@ -217,10 +221,12 @@ func run(args []string, stdout *cliOutput) (result response, err error) {
 	if command == "scene apply" || command == "scene undo" || command == "request status" {
 		options.StringVar(&sessionFile, "session-file", "", "")
 	}
-	var storageOrigin string
 	switch command {
 	case "scene list", "scene get", "scene export", "asset get":
 		options.StringVar(&source, "source", "peer", "")
+	}
+	switch command {
+	case "scene list", "scene get", "scene export", "asset get", "scene apply", "asset add":
 		options.StringVar(&storageOrigin, "storage-origin", "", "")
 	}
 	legacyReader := func(updates int) legacyReadOptions {
@@ -268,18 +274,17 @@ func run(args []string, stdout *cliOutput) (result response, err error) {
 		input := options.String("input", "", "")
 		dryRun := options.Bool("dry-run", false, "")
 		confirm := options.String("confirm", "", "")
-		storage := options.String("storage-origin", "", "")
 		attemptDir := options.String("attempt-dir", "", "")
 		if !parse() || *request == "" || *input == "" {
 			return invalid()
 		}
 		if legacy {
-			if *dryRun || *confirm != "storage" || *storage == "" || *attemptDir == "" {
+			if *dryRun || *confirm != "storage" || storageOrigin == "" || *attemptDir == "" {
 				return invalid()
 			}
-			return addLegacyAsset(*endpoint, *invitePath, *storage, *request, *input, *attemptDir)
+			return addLegacyAsset(*endpoint, *invitePath, storageOrigin, *request, *input, *attemptDir)
 		}
-		if *storage != "" || *attemptDir != "" || (*dryRun && *confirm != "") || (!*dryRun && *confirm != "room") {
+		if storageOrigin != "" || *attemptDir != "" || (*dryRun && *confirm != "") || (!*dryRun && *confirm != "room") {
 			return invalid()
 		}
 		return addAsset(*endpoint, *invitePath, *request, *input, *dryRun)
@@ -405,7 +410,6 @@ func run(args []string, stdout *cliOutput) (result response, err error) {
 		confirm := options.String("confirm", "", "")
 		history := options.String("history", "", "")
 		attemptDir := options.String("attempt-dir", "", "")
-		storage := options.String("storage-origin", "", "")
 		if !parse() {
 			return invalid()
 		}
@@ -418,9 +422,9 @@ func run(args []string, stdout *cliOutput) (result response, err error) {
 				(!*dryRun && (*confirm != "peer" || *attemptDir == "")) {
 				return invalid()
 			}
-			return applyLegacy(*endpoint, *invitePath, *storage, *input, *attemptDir, timeout, *dryRun)
+			return applyLegacy(*endpoint, *invitePath, storageOrigin, *input, *attemptDir, timeout, *dryRun)
 		}
-		if *input == "" || *attemptDir != "" || *storage != "" {
+		if *input == "" || *attemptDir != "" || storageOrigin != "" {
 			return invalid()
 		}
 		confirmation := browserConfirmationFromFlags(options, target, timeout)

@@ -93,6 +93,10 @@ func TestLegacyStoredSceneCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	fileWire := legacyHTTPFile(t, aead, `{"id":"stored-png","mimeType":"image/png","created":54}`, "data:image/png;base64,"+pngBase64)
+	const metadata = `{"id":"stored-png","mimeType":"image/png","created":54}`
+	emptyURLWire := legacyHTTPFile(t, aead, metadata, "")
+	emptyRasterWire := legacyHTTPFile(t, aead, metadata, "data:image/png;base64,")
+
 	var mode atomic.Value
 	mode.Store("stored")
 	var sceneGETs, fileGETs atomic.Int32
@@ -152,6 +156,15 @@ func TestLegacyStoredSceneCLI(t *testing.T) {
 			switch mode.Load().(string) {
 			case "missing-file":
 				w.WriteHeader(http.StatusNotFound)
+				return
+			case "gone-file":
+				w.WriteHeader(http.StatusGone)
+				return
+			case "empty-data-url":
+				_, _ = w.Write(emptyURLWire)
+				return
+			case "empty-raster":
+				_, _ = w.Write(emptyRasterWire)
 				return
 			case "invalid-file":
 				_, _ = w.Write([]byte{0, 0})
@@ -344,6 +357,32 @@ func TestLegacyStoredSceneCLI(t *testing.T) {
 			}
 		}
 		mode.Store("stored")
+	})
+
+	t.Run("empty_authenticated_file", func(t *testing.T) {
+		defer mode.Store("stored")
+		for _, tc := range []struct {
+			mode, code, state string
+			exit              int
+		}{
+			{"empty-data-url", "INVALID_INPUT", "unverified", 2},
+			{"empty-raster", "INVALID_INPUT", "unverified", 2},
+			{"gone-file", "RESOURCE_UNAVAILABLE", "storage_missing", 3},
+		} {
+			t.Run(tc.mode, func(t *testing.T) {
+				mode.Store(tc.mode)
+				output := filepath.Join(dir, tc.mode+".png")
+				got := runCLI(t, tc.exit, tc.code, fromStorage("asset", "get", invite,
+					"--id", "stored-png", "--output", output)...)
+				if got.Source != "http_storage" || got.State != "ready" || got.AssetState != tc.state ||
+					got.SceneAuthenticated == nil || !*got.SceneAuthenticated {
+					t.Fatal("storage result lost the authenticated scene or file outcome")
+				}
+				if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("failed asset read published an output")
+				}
+			})
+		}
 	})
 
 	t.Run("storage_budget", func(t *testing.T) {

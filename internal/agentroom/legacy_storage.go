@@ -7,6 +7,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -212,6 +213,11 @@ func decodeLegacyAsset(body []byte, aead cipher.AEAD, id string) (legacyAssetRec
 	}
 	data, err := file.bytes()
 	if err != nil {
+		var failure *Failure
+		if errors.As(err, &failure) && failure.Code == "RESOURCE_UNAVAILABLE" {
+			// The envelope authenticated. An empty image is invalid content.
+			return legacyAssetRecord{}, &Failure{"INVALID_INPUT"}
+		}
 		return legacyAssetRecord{}, err
 	}
 	if _, err := assetRasterMIME(data, file.MIME, legacyAssetMaxSide, legacyAssetMaxPixels); err != nil {
