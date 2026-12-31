@@ -336,6 +336,55 @@ func TestCORSPreflight(t *testing.T) {
 	}
 }
 
+func TestWebSocketCORSOrigin(t *testing.T) {
+	const appOrigin = "http://127.0.0.1:3000"
+	t.Setenv("CORS_ORIGIN", appOrigin)
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := New(cfg)
+	defer func() {
+		if err := app.Close(); err != nil {
+			t.Errorf("close socket.io: %v", err)
+		}
+	}()
+	ts := httptest.NewServer(app.Handler)
+	defer ts.Close()
+	httpClient := ts.Client()
+	httpClient.Timeout = 3 * time.Second
+
+	for _, test := range []struct {
+		name       string
+		origin     string
+		wantStatus int
+	}{
+		{"application origin", appOrigin, http.StatusSwitchingProtocols},
+		{"relay origin", ts.URL, http.StatusBadRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/socket.io/?EIO=4&transport=websocket", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Origin", test.origin)
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+			req.Header.Set("Sec-WebSocket-Version", "13")
+			req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != test.wantStatus {
+				t.Errorf("WebSocket handshake with Origin %q returned %d, want %d", test.origin, resp.StatusCode, test.wantStatus)
+			}
+		})
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
