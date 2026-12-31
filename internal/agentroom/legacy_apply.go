@@ -372,8 +372,8 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 		broadcast := !r.localOnly || len(r.snapshot.Members) > 1
 		result.SubmittedAt = &submittedAt
 		if broadcast {
-			result.Frames = 1
-			result.Gap = "Verify the native update on a separate connection."
+			result.QueuePending = true
+			result.Gap = "The operation was reserved. Reread before retrying an uncertain submission."
 		} else {
 			result.Gap = localCommitGap
 			result.LocalApplied = true
@@ -382,7 +382,7 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			result.SemanticSatisfied = &satisfied
 		}
 		if err := reserve(result); err != nil {
-			result.Frames = 0
+			result.QueuePending = false
 			result.LocalApplied = false
 			result.localScene = nil
 			result.SemanticSatisfied = nil
@@ -390,11 +390,15 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			return err
 		}
 		if broadcast {
+			result.QueuePending = false
 			if _, err := r.native.broadcast(s.invite.aead, s.invite.room, "SCENE_UPDATE", result.Sender, patch); err != nil {
-				result.Gap = "Send failed. Reconcile the operation before further edits."
+				result.Gap = "No native update was queued. Reread before previewing a new operation."
+				result.Undo = nil
 				s.stop(r, err)
 				return nil
 			}
+			result.Frames = 1
+			result.Gap = "Verify the native update on a separate connection."
 			r.snapshot.WriteFrames++
 		}
 		r.scene = next

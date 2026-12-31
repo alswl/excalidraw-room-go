@@ -1,0 +1,133 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+)
+
+func TestNativeUnreadableReceiptKeepsOperationID(t *testing.T) {
+	a, _, _ := startP1Creator(t, "testdata/native-loop.excalidraw", "")
+	const operation = "unreadable-receipt"
+	if err := os.WriteFile(operationJournalPath(a, operation), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	recovered := a.command("commit", 6, map[string]string{"operation_id": operation})
+	t.Logf("unreadable receipt exit 6: %s", recovered.Data)
+	if recovered.Code != "UNCONFIRMED" || decode[agentroom.Outcome](t, recovered.Data).Operation != operation ||
+		a.inspect().Snapshot.WriteFrames != 0 {
+		t.Fatal("unreadable receipt lost identity or emitted an update")
+	}
+}
+
+func TestNativeElbowTranslateAndRotation(t *testing.T) {
+	p := startNativePair(t, false)
+	drawing := json.RawMessage(`{"type":"excalidraw","version":2,"elements":[
+	  {"id":"left","type":"rectangle","x":10,"y":50,"width":100,"height":40,"index":"a0","version":1,"versionNonce":1,"isDeleted":false,"groupIds":[],"boundElements":[{"id":"elbow","type":"arrow"}]},
+	  {"id":"right","type":"rectangle","x":300,"y":150,"width":100,"height":40,"index":"a1","version":1,"versionNonce":2,"isDeleted":false,"groupIds":[],"boundElements":[{"id":"elbow","type":"arrow"}]},
+	  {"id":"elbow","type":"arrow","x":116,"y":70,"width":178,"height":100,"angle":0,"index":"a2","version":1,"versionNonce":3,"isDeleted":false,"groupIds":[],"elbowed":true,
+	   "points":[[0,0],[80,0],[80,100],[178,100]],"fixedSegments":[{"index":2,"start":[80,0],"end":[80,100],"extension":"keep"}],
+	   "startBinding":{"elementId":"left","fixedPoint":[1,0.5],"mode":"orbit"},"endBinding":{"elementId":"right","fixedPoint":[0,0.5],"mode":"orbit"}},
+	  {"id":"free","type":"arrow","x":340,"y":420,"width":100,"height":80,"angle":0,"index":"a3","version":1,"versionNonce":4,"isDeleted":false,"groupIds":[],"elbowed":true,
+	   "points":[[0,0],[40,0],[40,80],[100,80]]}],"files":{}}`)
+	imported := p.preview("import", "followup-elbows", map[string]any{"drawing": drawing})
+	p.apply(imported.Operation)
+	ids := imported.Remapped.Elements
+	t.Run("translation", func(t *testing.T) {
+		q := p
+		q.a.t = t
+		current := q.a.inspect()
+		targets := []string{ids["left"], ids["elbow"], ids["right"]}
+		dependencies := make(map[string]string)
+		for _, key := range targets {
+			dependencies[key] = current.Depends[key]
+		}
+		q.preview("edit", "translate-together", map[string]any{"kind": "move", "ids": targets, "dx": 22, "dy": 25, "dependencies": dependencies})
+		q.apply("translate-together")
+		view := p.b.inspect()
+		assertField(t, view, ids["elbow"], "x", 138)
+		assertField(t, view, ids["elbow"], "y", 95)
+		assertField(t, view, ids["left"], "x", 32)
+		assertField(t, view, ids["right"], "x", 322)
+		assertField(t, view, ids["elbow"], "points", elementField(current, ids["elbow"], "points"))
+		assertField(t, view, ids["elbow"], "fixedSegments", elementField(current, ids["elbow"], "fixedSegments"))
+		t.Log("both endpoints and the elbow translated by (22,25), retaining the local fixed run")
+		q.preview("edit", "translate-only-nodes", map[string]any{"kind": "move",
+			"ids": []string{ids["left"], ids["right"]}, "dx": 10, "dy": 15,
+			"dependencies": map[string]string{ids["left"]: view.Depends[ids["left"]], ids["right"]: view.Depends[ids["right"]]}})
+		q.apply("translate-only-nodes")
+		after := p.b.inspect()
+		assertField(t, after, ids["elbow"], "x", 148)
+		assertField(t, after, ids["elbow"], "y", 110)
+		assertField(t, after, ids["elbow"], "fixedSegments", elementField(current, ids["elbow"], "fixedSegments"))
+	})
+	t.Run("rotation", func(t *testing.T) {
+		q := p
+		q.a.t = t
+		before := q.a.inspect()
+		q.preview("edit", "rotate-free-elbow", map[string]any{"kind": "rotate", "id": ids["free"], "angle": 1.57,
+			"dependencies": map[string]string{ids["free"]: before.Depends[ids["free"]]}})
+		result := decode[agentroom.Outcome](t, q.a.command("commit", 0, map[string]string{"operation_id": "rotate-free-elbow"}).Data)
+		after := q.a.inspect()
+		if result.Code != "NOOP" || result.Frames != 0 || after.Depends[ids["free"]] != before.Depends[ids["free"]] {
+			t.Fatal("single elbow rotation changed the path")
+		}
+	})
+}
+
+func TestNativeSeedFIFOAndSubcommandHelp(t *testing.T) {
+	a, gate, _ := startP1Creator(t, "testdata/native-loop.excalidraw", "")
+	dir := filepath.Dir(a.socket)
+	t.Run("fifo", func(t *testing.T) {
+		path := filepath.Join(dir, "pending-seed")
+		if output, err := exec.Command("mkfifo", path).CombinedOutput(); err != nil {
+			t.Fatalf("mkfifo: %v %s", err, output)
+		}
+		cmd := exec.CommandContext(a.ctx, a.binary, "serve", "--socket", filepath.Join(dir, "pending.sock"), "--relay", gate.url,
+			"--create", "--invite-out", filepath.Join(dir, "pending.invite"), "--seed", path)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		time.Sleep(100 * time.Millisecond)
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Fatalf("cancelled seed exit: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "pending.invite")); !os.IsNotExist(err) {
+				t.Fatalf("cancelled seed created an invite: %v", err)
+			}
+			t.Log("seed FIFO cancelled with exit 1 before creating a room or invitation")
+		case <-time.After(time.Second):
+			_ = cmd.Process.Kill()
+			<-done
+			t.Fatal("seed FIFO ignored SIGINT")
+		}
+	})
+	t.Run("help", func(t *testing.T) {
+		for _, test := range []struct{ command, want, omit string }{
+			{"status", "excalidraw-cli status --socket", "--selector"},
+			{"serve", "excalidraw-cli serve --socket", "--selector"},
+			{"export", "excalidraw-cli export --input", "--after"},
+			{"storage-snapshot", "excalidraw-cli storage-snapshot --storage-url", "--selector"},
+		} {
+			out, err := exec.CommandContext(a.ctx, a.binary, test.command, "--help").CombinedOutput()
+			if err != nil || !strings.Contains(string(out), test.want) || strings.Contains(string(out), test.omit) {
+				t.Errorf("help for %s: %v\n%s", test.command, err, out)
+			}
+		}
+	})
+}

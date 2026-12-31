@@ -19,6 +19,19 @@ func (e *nativeEditor) addFrameChildren(selected map[string]bool) {
 }
 
 func (e *nativeEditor) transform(n NativeEdit, selected map[string]bool) error {
+	if n.Kind == "rotate" && len(selected) == 1 {
+		for key := range selected {
+			item := e.before[key]
+			if field[string](item, "type") == "arrow" && field[bool](item, "elbowed") {
+				if n.Angle == nil || math.Abs(*n.Angle) > 2*math.Pi {
+					return failure("INVALID_TARGET")
+				}
+				// Like the native single-selection rotation path, keep an
+				// elbow orthogonal instead of applying an element angle.
+				return nil
+			}
+		}
+	}
 	e.addFrameChildren(selected)
 	e.dependentLabels(selected)
 	x0, y0, x1, y1 := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
@@ -127,10 +140,10 @@ func (e *nativeEditor) transform(n NativeEdit, selected map[string]bool) error {
 		arrow := e.change(key)
 		var err error
 		if field[bool](arrow, "elbowed") {
-			if n.Kind != "move" || selected[key] {
+			if n.Kind != "move" || selected[key] && (!selected[boundID(item, "startBinding")] || !selected[boundID(item, "endBinding")]) {
 				return failure("UNSUPPORTED_BINDING")
 			}
-			err = rerouteNativeElbow(arrow, e.before, e.after)
+			err = rerouteNativeElbow(arrow, item, e.before, e.after)
 		} else {
 			err = rerouteNativeArrow(arrow, e.after)
 		}

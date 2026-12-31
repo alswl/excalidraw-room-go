@@ -93,6 +93,7 @@ func execute(ctx context.Context, args []string) int {
 	budget := flags.Int("budget-ms", 0, "Total selector waiting budget in milliseconds")
 	decisionBudget := flags.Int("decision-ms", 0, "Decision per-attempt limit in milliseconds")
 	agentBudget := flags.Int("agent-ms", 0, "Host per-attempt limit in milliseconds")
+	commandHelp(flags)
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -212,6 +213,7 @@ func serve(parent context.Context, args []string) int {
 	inviteOut := flags.String("invite-out", "", "New private file for the generated invitation")
 	seedPath := flags.String("seed", "", "Native drawing file for a newly created room")
 	storageURL := flags.String("storage-url", "", "Self-hosted HTTP storage API base, including its prefix")
+	commandHelp(flags)
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -253,12 +255,14 @@ func serve(parent context.Context, args []string) int {
 	}
 	var seed agentroom.SeedDrawing
 	if *seedPath != "" {
-		file, err := os.Open(*seedPath)
-		if err != nil {
-			return writeLocalError(os.Stderr, "Cannot read the seed drawing.")
+		source := *seedPath
+		if source == "-" {
+			source = "./-"
 		}
-		err = readJSON(file, &seed)
-		_ = file.Close()
+		seed, err = readCommandJSON[agentroom.SeedDrawing](parent, source)
+		if parent.Err() != nil {
+			return writeLocalError(os.Stderr, "Seed input was cancelled.")
+		}
 		if err != nil || seed.Elements == nil {
 			return writeLocalError(os.Stderr, "Provide a drawing with an elements array.")
 		}
@@ -452,8 +456,9 @@ func (s *service) write(ctx context.Context, req request) response {
 			return conflictIntent("This operation ID already has a submission record.")
 		}
 		var result agentroom.Outcome
-		if readJSON(file, &result) != nil {
-			return response{Code: "UNCONFIRMED", Message: "Operation journal entry is incomplete."}
+		if readJSON(file, &result) != nil || result.Operation != draft.Operation || result.Code == "" {
+			const message = "Operation journal entry is incomplete. Reread before previewing a new operation."
+			return response{Code: "UNCONFIRMED", Message: message, Data: map[string]string{"operation_id": draft.Operation}}
 		}
 		if result.RoomTag != s.session.RoomTag() {
 			return response{Code: "CONFLICT", Message: "This operation ID belongs to a different room in this journal."}
@@ -520,10 +525,11 @@ func (s *service) write(ctx context.Context, req request) response {
 		}
 		return response{Code: ready.Code, Data: ready}
 	}
-	recorded := false
+	recorded, pending := false, false
 	result, err := s.session.Commit(ctx, plan, func(outcome agentroom.Outcome) error {
 		err := saveOutcome(record, outcome)
 		recorded = err == nil
+		pending = recorded && outcome.QueuePending
 		return err
 	})
 	delete(s.plans, draft.Operation)
@@ -535,8 +541,26 @@ func (s *service) write(ctx context.Context, req request) response {
 		if err := saveOutcome(record, result); err != nil {
 			return response{Code: "JOURNAL_UNAVAILABLE", Data: result}
 		}
+	} else if pending {
+		payload, err := json.Marshal(result)
+		if err != nil || replacePrivate(record, payload) != nil {
+			return response{Code: "UNCONFIRMED", Message: "The submission remains reserved. Reread before previewing another edit.", Data: result}
+		}
 	}
 	return response{Code: result.Code, Data: result}
+}
+
+func replacePrivate(path string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".operation-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(file.Name()) }()
+	_, err = file.Write(data)
+	if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }
 
 func saveOutcome(path string, outcome agentroom.Outcome) error {

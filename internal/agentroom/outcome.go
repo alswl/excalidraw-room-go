@@ -33,6 +33,7 @@ type Outcome struct {
 	Items             []ItemObservation  `json:"items,omitempty"`
 	Conflicts         []string           `json:"conflict_ids,omitempty"`
 	Frames            int                `json:"write_frames"`
+	QueuePending      bool               `json:"write_pending,omitempty"`
 	OriginalFrames    *int               `json:"original_write_frames,omitempty"`
 	SubmittedAt       *time.Time         `json:"submitted_at,omitempty"`
 	Gap               string             `json:"gap,omitempty"`
@@ -53,6 +54,8 @@ const localCommitGap = "Local scene changed. Export before leaving or keep this 
 func (o Outcome) IsLocalEdit() bool {
 	return o.submittedFrames() == 0 && len(o.Effects) > 0 && (o.LocalApplied || o.Gap == localCommitGap)
 }
+
+func (o Outcome) MayHaveQueuedUpdate() bool { return o.submittedFrames() == 1 || o.QueuePending }
 
 func (o Outcome) submittedFrames() int {
 	if o.OriginalFrames != nil {
@@ -107,7 +110,7 @@ func (s *Session) Readback(ctx context.Context, sent Outcome, initial *InitialRe
 	err := s.call(ctx, func(r *replica) error {
 		result.Observer = r.snapshot.Connection
 		if sent.RoomTag != roomTag(s.invite.room) || !operationPattern.MatchString(sent.Operation) ||
-			len(sent.Effects) == 0 || sent.Sender == "" || sent.submittedFrames() != 1 && !sent.IsLocalEdit() {
+			len(sent.Effects) == 0 || sent.Sender == "" || !sent.MayHaveQueuedUpdate() && !sent.IsLocalEdit() {
 			result.Gap = "No attributable native update."
 			return nil
 		}
@@ -135,7 +138,7 @@ func (s *Session) Readback(ctx context.Context, sent Outcome, initial *InitialRe
 				}
 				row.ObservedToken = token(wire[expected.ID])
 				w := r.witnesses[expected.ID]
-				direct := sent.submittedFrames() == 1 && w.sender == sent.Sender && w.token == expected.Token
+				direct := sent.MayHaveQueuedUpdate() && w.sender == sent.Sender && w.token == expected.Token
 				row.Independent = row.Satisfied && row.ObservedToken == expected.Token && (direct || initialProof)
 				if row.Independent {
 					if direct {

@@ -33,14 +33,15 @@ func elbowPath(arrow Element) ([]point, error) {
 	return path, nil
 }
 
-func rerouteNativeElbow(arrow Element, before, after map[string]Element) error {
-	old, err := elbowPath(arrow)
+func rerouteNativeElbow(arrow, original Element, before, after map[string]Element) error {
+	old, err := elbowPath(original)
 	if err != nil {
 		return err
 	}
 	last := len(old) - 1
 	ends := [2]point{old[0], old[last]}
 	var targets [2]Element
+	var displacement [2]point
 	for i, key := range []string{"startBinding", "endBinding"} {
 		if !present(arrow, key) {
 			continue
@@ -56,8 +57,10 @@ func rerouteNativeElbow(arrow Element, before, after map[string]Element) error {
 		}
 		targets[i] = next
 		// A translation preserves the existing native anchor and its gap.
-		ends[i][0] += field[float64](next, "x") - field[float64](prev, "x")
-		ends[i][1] += field[float64](next, "y") - field[float64](prev, "y")
+		displacement[i] = point{field[float64](next, "x") - field[float64](prev, "x"),
+			field[float64](next, "y") - field[float64](prev, "y")}
+		ends[i][0] += displacement[i][0]
+		ends[i][1] += displacement[i][1]
 	}
 	if ends[0] == old[0] && ends[1] == old[last] {
 		return nil
@@ -68,6 +71,23 @@ func rerouteNativeElbow(arrow Element, before, after map[string]Element) error {
 	fixed := field[[]Element](arrow, "fixedSegments")
 	if present(arrow, "fixedSegments") && fixed == nil {
 		return failure("UNSUPPORTED_BINDING")
+	}
+	if targets[0] != nil && targets[1] != nil && sameElbowPoint(displacement[0], displacement[1]) {
+		delta := displacement[0]
+		shifted := make([]point, len(old))
+		for i, p := range old {
+			shifted[i] = point{p[0] + delta[0], p[1] + delta[1]}
+			if !validPosition(shifted[i][0], shifted[i][1]) {
+				return failure("INVALID_POINTS")
+			}
+		}
+		if _, ok := rebaseElbowSegments(fixed, old, old); !ok ||
+			!validElbowRoute(shifted, startAxis, endAxis, startDirection, endDirection, targets) {
+			return failure("UNSUPPORTED_BINDING")
+		}
+		arrow.set("x", field[float64](original, "x")+delta[0])
+		arrow.set("y", field[float64](original, "y")+delta[1])
+		return nil
 	}
 
 	if last > 1 {

@@ -65,6 +65,7 @@ func storageSnapshot(ctx context.Context, args []string) int {
 	flags := flag.NewFlagSet("storage-snapshot", flag.ContinueOnError)
 	base := flags.String("storage-url", "", "Self-hosted HTTP storage API base")
 	source := flags.String("invite", "", "Private invitation file or stdin")
+	commandHelp(flags)
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0

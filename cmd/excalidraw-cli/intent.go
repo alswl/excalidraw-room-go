@@ -81,16 +81,7 @@ func (s *service) saveIntents(store intentStore) error {
 	if len(data) > 8<<20 {
 		return errors.New("intent journal limit")
 	}
-	path, err := os.CreateTemp(s.journal, ".intent-state-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(path.Name()) }()
-	_, err = path.Write(data)
-	if err = errors.Join(err, path.Sync(), path.Close()); err != nil {
-		return err
-	}
-	return os.Rename(path.Name(), s.intentPath())
+	return replacePrivate(s.intentPath(), data)
 }
 
 func exactJSON(data []byte, result any) error {
@@ -236,7 +227,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 func (s *service) intentWrite(ctx context.Context, command string, draft agentroom.Draft) (response, bool) {
 	state, err := s.loadIntents()
 	if err != nil {
-		return response{Code: "JOURNAL_UNAVAILABLE"}, true
+		return response{Code: "JOURNAL_UNAVAILABLE", Data: map[string]string{"operation_id": draft.Operation}}, true
 	}
 	if op, ok := state.Operations[draft.Operation]; ok {
 		if command != "commit" || len(draft.Edits) != 0 || len(draft.Depends) != 0 || op.Result.RoomTag != s.session.RoomTag() {
@@ -256,7 +247,9 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 	}
 	drawing := s.session.RoomTag() + "/" + staged.Input.Drawing
 	written := false
+	pending := false
 	reserveFailed := false
+	previous := state.Drawings[drawing]
 	addMetadata := func(outcome agentroom.Outcome) agentroom.Outcome {
 		outcome.IntentIDs = staged.Preview.Identities
 		outcome.IntentTargets = staged.Preview.Targets
@@ -300,6 +293,7 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 		delete(state.Resolved, draft.Operation)
 		err := s.saveIntents(state)
 		written = err == nil
+		pending = written && outcome.QueuePending
 		reserveFailed = err != nil
 		return err
 	})
@@ -311,12 +305,22 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 		}
 		return response{Code: code, Data: commit}, true
 	}
-	if !written {
+	if !written || pending {
 		// A stale preflight or disconnect consumes the operation ID without
 		// promoting any declaration or establishing a verified baseline.
+		if pending && commit.Frames == 0 {
+			if previous == nil {
+				delete(state.Drawings, drawing)
+			} else {
+				state.Drawings[drawing] = previous
+			}
+		}
 		state.Operations[draft.Operation] = intentOperation{Drawing: drawing, Input: staged.Input, Result: commit}
 		delete(state.Resolved, draft.Operation)
 		if err := s.saveIntents(state); err != nil {
+			if pending {
+				return response{Code: "UNCONFIRMED", Message: "The submission remains reserved. Reread before previewing another edit.", Data: commit}, true
+			}
 			return response{Code: "JOURNAL_UNAVAILABLE", Data: commit}, true
 		}
 	}
@@ -355,7 +359,7 @@ func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) respo
 	if op.Evidence != nil {
 		return response{Code: "OBSERVED", Message: "Returning recorded independent evidence.", Data: op.Evidence}
 	}
-	if len(op.Result.Effects) == 0 || op.Result.Frames != 1 && !op.Result.IsLocalEdit() {
+	if len(op.Result.Effects) == 0 || !op.Result.MayHaveQueuedUpdate() && !op.Result.IsLocalEdit() {
 		return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: req.Operation, Gap: "No attributable native edit batch."}}
 	}
 	data, err := json.Marshal(readbackInput{Data: op.Result, Source: req.Source})

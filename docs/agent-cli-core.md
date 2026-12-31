@@ -124,6 +124,10 @@ directory. After a lost commit reply, run `commit` with the original operation
 ID to recover its journaled result. The recovered result reports
 `write_frames: 0` and preserves the original count in
 `original_write_frames`. Pass it to `readback` for independent evidence.
+An outcome reserved before the native update is queued has
+`write_pending: true`. If the connection closes before the update is queued,
+the completed record reports zero write frames. An unreadable record still
+returns the original operation ID for reconciliation.
 Use a new operation ID for a different preview. A peer retains a direct update witness across
 reconnect when that revision was still current. Readback then checks the
 matching native version, nonce and fields in the freshly synchronized scene.
@@ -651,6 +655,21 @@ synthetic delete until the connection drops. Rejoining through the stale
 peer preserves the deleted element and rejects an edit with `UNSYNCED`.
 Scene vectors cover older revisions, losing nonces and missing tombstones.
 A qualifying initial scene unlocks writes and merges the buffered updates.
+
+### Reproduce departure follow-up fixes
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
+  -run '^TestNative(UnreadableReceiptKeepsOperationID|ElbowTranslateAndRotation|SeedFIFOAndSubcommandHelp|CommitCountsOnlyQueuedUpdate)$'
+```
+
+The tests close a connection before queuing its update, recover an
+unreadable journal record's ID, and move an elbow with equally translated
+endpoints while preserving its fixed runs. Single-selection elbow rotation
+leaves the path unchanged. SIGINT interrupts a seed FIFO before room
+creation. Subcommand help shows usage and the flags that apply to that
+command.
 
 ### Reproduce drawing and CLI review fixes
 
