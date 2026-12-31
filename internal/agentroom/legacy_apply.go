@@ -77,6 +77,14 @@ func token(e Element) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func sceneRevision(elements []Element) string {
+	revision := make(Element, len(elements))
+	for _, element := range elements {
+		revision.set(id(element), token(element))
+	}
+	return token(revision)
+}
+
 func roomTag(room string) string {
 	sum := sha256.Sum256([]byte(room))
 	return hex.EncodeToString(sum[:])
@@ -247,6 +255,8 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 		}
 		if len(plan.Changes) == 0 {
 			result.Code = "NOOP"
+			satisfied := true
+			result.SemanticSatisfied = &satisfied
 			return reserve(result)
 		}
 		if err := checkOrder(r.elements); err != nil {
@@ -275,6 +285,7 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 		}
 		patch := make([]Element, 0, len(plan.Changes))
 		inverse := make([]Edit, 0, len(plan.Changes))
+		wire := byID(r.wire)
 		now := time.Now().UnixMilli()
 		for _, change := range plan.Changes {
 			next := maps.Clone(current[change.ID])
@@ -282,6 +293,11 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			if change.Create != nil {
 				next = maps.Clone(change.Create)
 				expected = maps.Clone(next)
+				// The allocated index can be normalized during reconciliation.
+				delete(expected, "index")
+				state := Element{}
+				state.set("isDeleted", true)
+				inverse = append(inverse, Edit{ID: change.ID, Set: state})
 			} else {
 				maps.Copy(next, change.Set)
 				expected = maps.Clone(change.Set)
@@ -291,14 +307,9 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 				for _, key := range change.Remove {
 					delete(next, key)
 				}
-			}
-			{
-				if change.Create != nil {
-					state := Element{}
-					state.set("isDeleted", true)
-					inverse = append(inverse, Edit{ID: change.ID, Set: state})
-				} else {
-					inverse = append(inverse, changedElement(change.ID, next, current[change.ID]))
+				inverse = append(inverse, changedElement(change.ID, next, current[change.ID]))
+				if change.Set["index"] == nil && !slices.Contains(change.Remove, "index") {
+					next["index"] = wire[change.ID]["index"]
 				}
 			}
 			next.set("version", field[int64](current[change.ID], "version")+1)
@@ -330,6 +341,19 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			if err := validateNativeScope(current, plan.scope); err != nil {
 				return err
 			}
+			if plan.checkOrder {
+				proposed := slices.Collect(maps.Values(plannedElements(byID(r.elements), plan.Changes)))
+				sortScene(proposed)
+				if !slices.Equal(ids(proposed), ids(next.elements)) {
+					for _, change := range plan.Changes {
+						result.Conflicts = append(result.Conflicts, change.ID)
+					}
+					result.Code = "CONFLICT"
+					result.Effects = nil
+					result.Gap = "The current native indices cannot represent the proposed layer order."
+					return nil
+				}
+			}
 		} else if err := checkPlannedScene(current, plan.Changes); err != nil {
 			return err
 		}
@@ -337,7 +361,7 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 		guard := dependencyScope(before, current, plan.Changes)
 		maps.Copy(guard, plan.Depends)
 		for _, e := range patch {
-			guard[id(e)] = token(e)
+			guard[id(e)] = token(current[id(e)])
 		}
 		result.Undo = &UndoRecord{Edits: inverse, Depends: guard, CheckOrder: plan.checkOrder}
 		if plan.checkOrder {
@@ -349,10 +373,17 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			result.Frames = 1
 			result.Gap = "Verify the native update on a separate connection."
 		} else {
-			result.Gap = "Local scene changed. Export before leaving or keep this replica online."
+			result.Gap = localCommitGap
+			result.LocalApplied = true
+			result.localScene = current
+			satisfied := true
+			result.SemanticSatisfied = &satisfied
 		}
 		if err := reserve(result); err != nil {
 			result.Frames = 0
+			result.LocalApplied = false
+			result.localScene = nil
+			result.SemanticSatisfied = nil
 			result.Gap = "Operation journal was unavailable."
 			return err
 		}

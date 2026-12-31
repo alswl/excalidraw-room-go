@@ -181,7 +181,7 @@ func testNativeDrawingLoop(t *testing.T, withImage bool) {
 	if withImage {
 		checkNativeImageExport(t, a, fileID)
 	}
-	b.command("leave", 0, nil)
+	b.command("leave", 0, nil, "--allow-last-copy")
 	a.checkReady("scene_init", 1)
 	if a.command("leave", 1, nil).Code != "LAST_COMPLETE_COPY" {
 		t.Fatal("missing last-copy warning")
@@ -544,7 +544,7 @@ func TestNativeIntentConvergence(t *testing.T) {
 	// Save an offset's absolute target before reconnect and a fresh preview.
 	relative := intent("relative-once", map[string]any{"id": "worker", "dx": 8.0})
 	a.command("intent", 0, relative)
-	a.command("leave", 0, nil)
+	a.command("leave", 0, nil, "--allow-last-copy")
 	waitSocketGone(t, a)
 	a = startParticipant(t, ctx, binary, gate.url, temp, "a", "--invite", invite)
 	a.checkReady("scene_init", 2)
@@ -819,7 +819,7 @@ func exerciseLostReadback(t *testing.T, a, b participant, gate *nativeGate, invi
 	case <-time.After(3 * time.Second):
 		t.Fatal("the relay gate did not see the update")
 	}
-	b.command("leave", 0, nil)
+	b.command("leave", 0, nil, "--allow-last-copy")
 	waitSocketGone(t, b)
 	a.checkReady("scene_init", 1)
 	release()

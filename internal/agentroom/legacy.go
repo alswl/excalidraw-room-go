@@ -150,14 +150,17 @@ func validateElements(elements []Element) error {
 	return nil
 }
 
-type scene struct{ elements []Element }
+type scene struct {
+	elements []Element
+	wire     []Element
+}
 
 func (s *scene) merge(incoming []Element, editing map[string]bool) error {
-	local := make(map[string]Element, len(s.elements))
-	for _, e := range s.elements {
+	local := make(map[string]Element, len(s.wire))
+	for _, e := range s.wire {
 		local[id(e)] = e
 	}
-	next := make([]Element, 0, len(s.elements)+len(incoming))
+	next := make([]Element, 0, len(s.wire)+len(incoming))
 	for _, e := range incoming {
 		key := id(e)
 		if current := local[key]; current != nil && (editing[key] || !newer(current, e)) {
@@ -166,7 +169,7 @@ func (s *scene) merge(incoming []Element, editing map[string]bool) error {
 		next = append(next, e)
 		delete(local, key)
 	}
-	for _, e := range s.elements {
+	for _, e := range s.wire {
 		if local[id(e)] != nil {
 			next = append(next, e)
 		}
@@ -179,7 +182,8 @@ func (s *scene) merge(incoming []Element, editing map[string]bool) error {
 		return failure("LIMIT_EXCEEDED")
 	}
 	sortScene(next)
-	s.elements = next
+	s.wire = next
+	s.elements = repairDuplicateIndices(next)
 	return nil
 }
 

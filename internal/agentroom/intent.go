@@ -28,8 +28,19 @@ type IntentNode struct {
 type IntentRecord struct {
 	Native   string  `json:"native_id"`
 	Baseline Element `json:"verified_baseline,omitempty"`
+	Local    Element `json:"local_baseline,omitempty"`
 	Last     Element `json:"last_declaration,omitempty"`
 	Pending  string  `json:"pending_operation,omitempty"`
+}
+
+func (r IntentRecord) comparisonBaseline() Element {
+	if r.Pending != "" {
+		return nil
+	}
+	if r.Local != nil {
+		return r.Local
+	}
+	return r.Baseline
 }
 
 type IntentDifference struct {
@@ -96,7 +107,7 @@ func (intent Intent) Resolve(snapshot Snapshot, records map[string]IntentRecord)
 		relative = true
 		record, exists := records[item.ID]
 		live := current[record.Native]
-		if !exists || record.Pending != "" || record.Baseline == nil || live == nil || field[bool](live, "isDeleted") ||
+		if !exists || record.comparisonBaseline() == nil || live == nil || field[bool](live, "isDeleted") ||
 			item.X != nil && item.DX != nil || item.Y != nil && item.DY != nil {
 			return Intent{}, false, failure("INVALID_RELATIVE_TARGET")
 		}
@@ -160,7 +171,8 @@ func (intent Intent) Prepare(snapshot Snapshot, room string, records map[string]
 			preview.Next[item.ID] = IntentRecord{Native: key, Last: desired}
 			continue
 		}
-		if record.Native != key || record.Pending != "" || record.Baseline == nil || e == nil ||
+		baseline := record.comparisonBaseline()
+		if record.Native != key || baseline == nil || e == nil ||
 			field[bool](e, "isDeleted") || field[bool](e, "locked") {
 			preview.Conflicts = append(preview.Conflicts, IntentDifference{ID: key, Field: "identity"})
 			continue
@@ -178,7 +190,7 @@ func (intent Intent) Prepare(snapshot Snapshot, room string, records map[string]
 		patch := Element{}
 		for _, attr := range slices.Sorted(maps.Keys(desired)) {
 			want := desired[attr]
-			diff := IntentDifference{key, attr, record.Baseline[attr], live[attr], want}
+			diff := IntentDifference{key, attr, baseline[attr], live[attr], want}
 			switch compareIntentField(attr, diff.Baseline, diff.Live, want, record.Last[attr]) {
 			case "satisfied":
 				record.Last[attr] = want

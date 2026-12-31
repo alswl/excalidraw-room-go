@@ -479,7 +479,7 @@ func TestNativeRelativeEditSurvivesRestart(t *testing.T) {
 	input := map[string]any{"kind": "move", "id": "original-shape", "dx": 12,
 		"dependencies": map[string]string{"original-shape": p.a.inspect().Depends["original-shape"]}}
 	first := p.preview("edit", "relative-durable", input)
-	p.a.command("leave", 0, nil)
+	p.a.command("leave", 0, nil, "--allow-last-copy")
 	waitSocketGone(t, p.a)
 	p.a = startParticipant(t, p.a.ctx, p.a.binary, p.relay, p.dir, "a", "--invite", filepath.Join(p.dir, "invite"))
 	p.a.checkReady("scene_init", 2)

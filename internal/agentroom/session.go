@@ -18,6 +18,7 @@ type Snapshot struct {
 	Revision         uint64    `json:"revision"`
 	WriteFrames      uint64    `json:"write_frames"`
 	Warning          string    `json:"warning,omitempty"`
+	LastCompleteCopy bool      `json:"last_known_complete_copy"`
 	UnverifiedImages []string  `json:"unverified_image_ids,omitempty"`
 	verifiedFiles    map[string]string
 }
@@ -39,6 +40,8 @@ type replica struct {
 	buffered      []sceneFrame
 	bufferSize    int
 	verifiedFiles map[string]string
+	completePeer  string
+	completeScene string
 }
 
 type request struct {
@@ -201,6 +204,9 @@ func (s *Session) accept(r *replica, event legacyEvent) error {
 			return err
 		}
 		r.snapshot.Members = members
+		if !slices.Contains(members, r.completePeer) {
+			r.completePeer, r.completeScene = "", ""
+		}
 		if !r.ready {
 			r.snapshot.State = "awaiting_initial"
 		}
@@ -219,20 +225,9 @@ func (s *Session) accept(r *replica, event legacyEvent) error {
 		if !ok || recipient == "" || recipient == self {
 			return failure("INVALID_RECIPIENT")
 		}
-		refs, err := imageReferences(r.elements)
-		if err == nil {
-			var verified map[string]string
-			_, verified, err = s.coldFiles(s.ctx, refs, r.verifiedFiles)
-			if err == nil {
-				maps.Copy(r.verifiedFiles, verified)
-			}
-		}
-		if err != nil {
-			r.snapshot.Warning = Code(err)
-			break
-		}
-		r.snapshot.Warning = ""
-		if err := r.native.broadcast(s.invite.aead, recipient, "SCENE_INIT", "", r.elements); err != nil {
+		// Handoff forwards the complete known scene and its file references.
+		// Storage availability is checked separately by asset and export.
+		if err := r.native.broadcast(s.invite.aead, recipient, "SCENE_INIT", "", r.wire); err != nil {
 			return err
 		}
 		r.localOnly = false
@@ -280,6 +275,11 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 			r.bufferSize += size
 		} else if err := mergeUpdate(&r.scene, r.witnesses, frame); err != nil {
 			return err
+		} else if sender := frame.Payload.SocketID; sender != "" && sender != r.snapshot.Connection &&
+			slices.Contains(r.snapshot.Members, sender) && len(r.wire) == len(frame.Payload.Elements) {
+			if digest := sceneRevision(r.wire); digest == sceneRevision(frame.Payload.Elements) {
+				r.completePeer, r.completeScene = sender, digest
+			}
 		}
 	case "JOIN_ANSWERED", "MOUSE_LOCATION", "IDLE_STATUS", "USER_VISIBLE_SCENE_BOUNDS":
 		return nil
@@ -318,10 +318,10 @@ func mergeUpdate(s *scene, witnesses map[string]witness, frame sceneFrame) error
 	}
 	if frame.Payload.SocketID != "" {
 		now := time.Now().UTC()
-		live := byID(s.elements)
+		live := byID(s.wire)
 		for _, e := range frame.Payload.Elements {
 			received := token(e)
-			if received == token(live[id(e)]) {
+			if received == token(live[id(e)]) && witnesses[id(e)].token != received {
 				witnesses[id(e)] = witness{received, frame.Payload.SocketID, now}
 			}
 		}
@@ -340,10 +340,22 @@ func (s *Session) Reconnect(ctx context.Context) error {
 		r.native = conn
 		r.ready, r.localOnly, r.create = false, false, false
 		r.buffered, r.bufferSize = nil, 0
-		r.witnesses = make(map[string]witness)
+		r.completePeer, r.completeScene = "", ""
+		// Keep witnesses for revisions that were still current. A stale
+		// initial scene must not revive a superseded witness.
+		r.retainCurrentWitnesses()
 		r.snapshot = Snapshot{State: "connecting", Revision: r.snapshot.Revision + 1, WriteFrames: r.snapshot.WriteFrames}
 		return nil
 	})
+}
+
+func (r *replica) retainCurrentWitnesses() {
+	current := byID(r.wire)
+	for key, observed := range r.witnesses {
+		if token(current[key]) != observed.token {
+			delete(r.witnesses, key)
+		}
+	}
 }
 
 func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
@@ -363,7 +375,9 @@ func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
 				snapshot.UnverifiedImages = append(snapshot.UnverifiedImages, id(e))
 			}
 		}
-		if r.ready && (r.localOnly || len(r.snapshot.Members) <= 1) {
+		snapshot.LastCompleteCopy = len(r.elements) > 0 &&
+			(r.completePeer == "" || !r.ready || r.completeScene != sceneRevision(r.wire))
+		if snapshot.LastCompleteCopy && snapshot.Warning == "" {
 			snapshot.Warning = "Export before leaving if this is the last complete replica."
 		}
 		return nil

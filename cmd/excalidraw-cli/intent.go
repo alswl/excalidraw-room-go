@@ -166,7 +166,19 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 		return response{Code: "UNSYNCED"}
 	}
 	room := s.session.RoomTag()
-	records := state.Drawings[room+"/"+wanted.Drawing]
+	original := state.Drawings[room+"/"+wanted.Drawing]
+	records := maps.Clone(original)
+	for _, node := range wanted.Nodes {
+		logical := node.ID
+		record := records[logical]
+		op, exists := state.Operations[record.Pending]
+		if exists && op.Result.RoomTag == room && op.Result.IntentIDs[logical] == record.Native {
+			if fields := op.Result.RecoverLocalIntentFields(snapshot, record.Native, record.Baseline); fields != nil {
+				record.Local, record.Pending = fields, ""
+				records[logical] = record
+			}
+		}
+	}
 	var absolute agentroom.Intent
 	var relative bool
 	if saved, ok := state.Resolved[wanted.Operation]; ok {
@@ -209,7 +221,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 	}
 	prior := make(map[string]agentroom.IntentRecord, len(next.Next))
 	for logical := range next.Next {
-		prior[logical] = records[logical]
+		prior[logical] = original[logical]
 	}
 	s.intentPlans[wanted.Operation] = stagedIntent{wanted, plan, next, prior}
 	return previewResponse(plan, next, "OK")
@@ -242,7 +254,7 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 	addMetadata := func(outcome agentroom.Outcome) agentroom.Outcome {
 		outcome.IntentIDs = staged.Preview.Identities
 		outcome.Preserved = staged.Preview.Preserved
-		if outcome.Code == "NOOP" {
+		if outcome.Code == "NOOP" || outcome.LocalApplied {
 			satisfied := len(outcome.Preserved) == 0
 			outcome.SemanticSatisfied = &satisfied
 		}
@@ -264,7 +276,13 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 			current = make(map[string]agentroom.IntentRecord)
 		}
 		for logical, value := range staged.Preview.Next {
-			if len(outcome.Effects) != 0 {
+			if outcome.LocalApplied {
+				value.Local = outcome.LocalIntentFields(value.Native)
+				if value.Local == nil {
+					return errors.New("missing local intent fields")
+				}
+				value.Pending = ""
+			} else if len(outcome.Effects) != 0 {
 				value.Pending = outcome.Operation
 			}
 			current[logical] = value
@@ -328,7 +346,7 @@ func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) respo
 	if op.Evidence != nil {
 		return response{Code: "OBSERVED", Message: "Returning recorded independent evidence.", Data: op.Evidence}
 	}
-	if op.Result.Frames != 1 || len(op.Result.Effects) == 0 {
+	if len(op.Result.Effects) == 0 || op.Result.Frames != 1 && !op.Result.IsLocalEdit() {
 		return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: req.Operation, Gap: "No attributable native edit batch."}}
 	}
 	data, err := json.Marshal(op.Result)
@@ -358,6 +376,7 @@ func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) respo
 			return conflictIntent("Intent ownership or observed dependencies changed before verification.")
 		}
 		record.Baseline = fields
+		record.Local = nil
 		record.Pending = ""
 		state.Drawings[op.Drawing][logical] = record
 	}

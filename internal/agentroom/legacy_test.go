@@ -87,6 +87,67 @@ func TestLegacyOrderEditingAndBindings(t *testing.T) {
 	}
 }
 
+func TestNativeP1IndexRepairVectors(t *testing.T) {
+	base := []Element{vectorElement("base", "a0", 2, 1, false), vectorElement("top", "a2", 3, 2, false)}
+	overlap := []Element{
+		vectorElement("b", "a1", 1, 0, false),
+		vectorElement("c", "a1", 1, 0, true),
+		vectorElement("d", "a1", 1, 0, false),
+	}
+	for _, arrival := range [][]Element{overlap, {overlap[2], overlap[0], overlap[1]}} {
+		s := scene{}
+		if err := s.merge(base, nil); err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range arrival {
+			if err := s.merge([]Element{item}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := checkOrder(s.elements); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ids(s.elements), []string{"base", "b", "c", "d", "top"}) {
+			t.Fatalf("native layer order changed: %v", ids(s.elements))
+		}
+		for i, want := range []string{"a0", "a0V", "a1", "a1V", "a2"} {
+			if got := field[string](s.elements[i], "index"); got != want {
+				t.Fatalf("index at %d = %s, want %s", i, got, want)
+			}
+		}
+		if !field[bool](s.elements[2], "isDeleted") || field[string](s.wire[3], "index") != "a1" {
+			t.Fatal("index normalization changed a tombstone or wire revision")
+		}
+	}
+}
+
+func TestNativeP1HistoricalInitCannotReviveWitness(t *testing.T) {
+	r := replica{ready: true, witnesses: make(map[string]witness)}
+	update := sceneFrame{Type: "SCENE_UPDATE"}
+	update.Payload.SocketID = "submitting-connection"
+	old := vectorElement("a", "a0", 1, 0, false)
+	update.Payload.Elements = []Element{old}
+	if err := r.acceptScene(update, 0); err != nil {
+		t.Fatal(err)
+	}
+	if r.witnesses["a"].token != token(old) {
+		t.Fatal("missing original direct witness")
+	}
+	if err := r.merge([]Element{vectorElement("a", "a0", 2, 1, false)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.ready = false
+	r.retainCurrentWitnesses()
+	initial := sceneFrame{Type: "SCENE_INIT"}
+	initial.Payload.Elements = []Element{old}
+	if err := r.acceptScene(initial, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !r.ready || r.witnesses["a"].token != "" {
+		t.Fatal("historical snapshot recreated a superseded independent witness")
+	}
+}
+
 func TestLegacyInitialBuffersAndAuthenticates(t *testing.T) {
 	invite, err := ParseInvite(NewInvite())
 	if err != nil {

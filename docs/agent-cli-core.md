@@ -113,11 +113,16 @@ group configurations before sending a change.
 
 Keep one full replica online during each reconnect. `export` wraps the
 drawing in `.data`. Save that field to an `.excalidraw` file before leaving the
-last known complete replica. A journal entry is scoped to its local session
+last known complete replica. Membership alone does not establish a second
+complete copy. `leave` requires `--allow-last-copy` when the CLI cannot verify
+that another connected participant holds the current complete scene.
+A journal entry is scoped to its local session
 directory. Repeating a submitted operation ID returns the historical record
-with zero new frames. Peer readback currently attributes matching live update
-frames. Matching state after reconnect can aid reconciliation, while a fresh
-initial scene alone leaves the write outcome uncertain.
+without sending a new frame. A peer retains a direct update witness across
+reconnect when that revision was still current. Readback then checks the
+matching native version, nonce and fields in the freshly synchronized scene.
+An unattributed initial snapshot can show semantic satisfaction and leaves
+independent observation uncertain.
 
 ## Two-CLI self-test and browser rerun
 
@@ -220,6 +225,12 @@ observed node fields. Run it once that participant has received the update.
 A timeout, partial match, or unavailable peer keeps the operation
 `UNCONFIRMED`. A matching initial scene served by the submitting session
 can reconcile actual fields and still leave the write unconfirmed.
+
+In a newly created solo room, a local intent commit exits 6 with
+`local_applied: true`, `semantic_satisfied: true` and zero write frames.
+Continue from its journaled local fields. The independently verified baseline
+is only advanced by an observed operation. Repeating satisfied intent with
+a new operation ID exits 0 with `NOOP`.
 
 The local journal beside the session socket persists the room, drawing,
 stable object mapping, verified field baseline, last explicit declaration
@@ -389,6 +400,11 @@ also checks the reverse relationships, so new frame members, bindings and
 group members can invalidate an older plan. Native races remain possible
 after preflight and require peer readback.
 
+Concurrent creates can propose the same layer index. The CLI orders ties
+by element ID and fills the colliding range between the neighboring native
+indices. This updates the local ordered view without submitting a repair
+batch or changing native versions. Edit dependencies use the ordered view.
+
 To reverse an operation submitted by the same local session, use `undo`
 with a new `operation_id` and the recorded `original_operation_id`. This
 previews the inverse from the local journal. Commit checks the post-edit
@@ -484,7 +500,10 @@ Commit the reviewed import before exporting the merged room. The export
 commands require a new output file and preserve an existing destination.
 Local export reads embedded file bytes directly. Room export cold-reads
 referenced resources first. When an image resource is unavailable, room
-export reports the gap and an image import cannot submit a batch. PNG and
+export reports the gap and an image import cannot submit a batch. An
+initial-scene handoff sends existing references without cold-reading them
+again. The receiver can inspect the scene and check resource availability
+with `asset` or `export`. PNG and
 SVG use the bounded CLI renderer. It reports approximations for typography,
 rough strokes, frame clipping and related presentation details. Original
 embedded bytes are kept in the native drawing and SVG data resource.
@@ -540,6 +559,24 @@ a reread instruction and zero new write frames. The test covers bound node
 translation. Direct elbow transforms and specialized endpoint geometries
 still require a supported route. Browser parity and real provider checks
 remain separate.
+
+### Reproduce the index, intent and scene handoff fixes
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom -run '^TestNativeP1'
+```
+
+Two CLI processes submit creates against the same tail and converge on
+distinct indices while preserving both elements and the seed layers. The
+solo intent fixture continues with zero write frames and rejects the
+submitting session's initial scene as independent evidence. The reconnect
+fixture retains the peer's actual update witness and rejects superseded
+state and self-verification. The storage fixture fails file reads after
+seed verification. The receiver accepts the initial scene during the
+outage, and export reports unavailable bytes. A separate delayed join
+keeps the sender's last-copy guard active until there is evidence that
+the other participant holds the complete scene.
 
 ## Optional arrow-label selection
 

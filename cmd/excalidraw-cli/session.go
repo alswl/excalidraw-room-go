@@ -32,7 +32,7 @@ const helpText = `excalidraw-cli keeps an independent native room session for ea
 Use --invite - for a secret on stdin. Session socket directories must be private.
 Commands: status, members, watch, inspect, query, draw, preview, intent, layout, choose, commit, readback, verify, edit, undo, import, asset, export, storage-snapshot,
           reconnect, leave. JSON input defaults to stdin where required.
-Watch accepts --after REVISION. Use leave --allow-last-copy to leave a sole replica.
+Watch accepts --after REVISION. Use leave --allow-last-copy to waive the last-copy warning.
 `
 
 type request struct {
@@ -415,7 +415,7 @@ func (s *service) handle(ctx context.Context, req request) response {
 		status.Elements = nil
 		return response{Code: "OK", Data: status}
 	case "leave":
-		if !req.AllowLast && len(status.Elements) > 0 && status.Warning != "" {
+		if !req.AllowLast && status.LastCompleteCopy {
 			return response{Code: "LAST_COMPLETE_COPY", Message: "Export before leaving. Use --allow-last-copy to accept possible loss."}
 		}
 		return response{Code: "OK"}

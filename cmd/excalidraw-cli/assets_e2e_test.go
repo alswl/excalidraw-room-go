@@ -221,9 +221,10 @@ func checkNativeImageExport(t *testing.T, peer participant, fileID string) {
 }
 
 type fileAPIFixture struct {
-	server *httptest.Server
-	puts   atomic.Int64
-	gets   atomic.Int64
+	server      *httptest.Server
+	puts        atomic.Int64
+	gets        atomic.Int64
+	unavailable atomic.Bool
 }
 
 // Implements the pinned opaque GET and PUT contract for integration tests.
@@ -243,6 +244,10 @@ func startFileAPIFixture(t *testing.T, mode string) *fileAPIFixture {
 		switch r.Method {
 		case http.MethodGet:
 			fixture.gets.Add(1)
+			if fixture.unavailable.Load() {
+				http.Error(w, "temporary storage outage", http.StatusServiceUnavailable)
+				return
+			}
 			content := files[r.URL.Path]
 			if content == nil || mode == "readback-missing" {
 				http.NotFound(w, r)
