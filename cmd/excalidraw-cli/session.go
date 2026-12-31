@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"net"
 	"os"
@@ -21,19 +20,6 @@ import (
 const commandTimeout = 10 * time.Second
 
 var errLocalReply = errors.New("no valid reply from the local session")
-
-const helpText = `excalidraw-cli keeps an independent native room session for each participant.
-
-  excalidraw-cli --version
-  excalidraw-cli serve --socket PATH --relay URL --invite FILE
-  excalidraw-cli serve --socket PATH --relay URL --create --invite-out FILE [--seed FILE] [--storage-url URL]
-  excalidraw-cli COMMAND --socket PATH [--input FILE]
-
-Use --invite - for a secret on stdin. Session socket directories must be private.
-Commands: status, members, watch, inspect, query, draw, preview, intent, layout, choose, commit, readback, verify, edit, undo, import, asset, export, storage-snapshot,
-          reconnect, leave. JSON input defaults to stdin where required.
-Watch accepts --after REVISION. Use leave --allow-last-copy to waive the last-copy warning.
-`
 
 type request struct {
 	Command   string          `json:"command"`
@@ -58,87 +44,30 @@ type service struct {
 	fastProvider  string
 }
 
-func execute(ctx context.Context, args []string) int {
-	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		if len(args) > 1 {
-			return argumentError("Help accepts no extra arguments.")
-		}
-		fmt.Print(helpText)
-		return 0
+func runClient(ctx context.Context, io commandIO, command string, opts clientOptions) int {
+	if command == "export" && opts.socket == "" {
+		return exportLocal(ctx, io, opts.input, opts.format, opts.output, opts.preview)
 	}
-	if args[0] == "--version" || args[0] == "version" {
-		if len(args) != 1 {
-			return argumentError("Version accepts no extra arguments.")
-		}
-		fmt.Println(cliVersion())
-		return 0
+	if opts.socket == "" {
+		return argumentError(io.err, "Provide --socket and the command flags.")
 	}
-	if args[0] == "serve" {
-		return serve(ctx, args[1:])
-	}
-	if args[0] == "storage-snapshot" {
-		return storageSnapshot(ctx, args[1:])
-	}
-	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	socket := flags.String("socket", "", "Private session socket")
-	input := flags.String("input", "-", "JSON input file or stdin")
-	after := flags.Uint64("after", 0, "Watch for the next revision after this value")
-	allowLast := flags.Bool("allow-last-copy", false, "Leave after accepting the last-copy warning")
-	format := flags.String("format", "excalidraw", "Export format: excalidraw, png, or svg")
-	out := flags.String("output", "", "New export file")
-	previewFile := flags.Bool("preview", false, "Validate a proposed export without creating the file")
-	selector := flags.String("selector", "", "Label selector: fast (default), local, or agent")
-	decision := flags.String("decision", "", "Authorize one provider for this layout: openai or typesafe")
-	previewChoice := flags.Bool("decision-preview", false, "Authorize sanitized candidate PNG previews")
-	host := flags.Bool("host", false, "Enable a candidate exchange with the current host agent")
-	fallback := flags.Bool("fallback-agent", false, "Allow the host inside the shared Decision fallback budget")
-	budget := flags.Int("budget-ms", 0, "Total selector waiting budget in milliseconds")
-	decisionBudget := flags.Int("decision-ms", 0, "Decision per-attempt limit in milliseconds")
-	agentBudget := flags.Int("agent-ms", 0, "Host per-attempt limit in milliseconds")
-	commandHelp(flags)
-	if err := flags.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-	if flags.NArg() != 0 {
-		return argumentError("Unexpected positional arguments.")
-	}
-	if invalid := validateFlags(args[0], flags, *socket != ""); invalid != "" {
-		return argumentError(invalid)
-	}
-	if args[0] == "export" && *socket == "" {
-		return exportLocal(ctx, *input, *format, *out, *previewFile)
-	}
-	if *socket == "" {
-		return argumentError("Provide --socket and the command flags.")
-	}
-	policy := selectionFlags{Mode: *selector, Decision: *decision, Preview: *previewChoice, Host: *host, FallbackAgent: *fallback,
-		BudgetMS: *budget, DecisionMS: *decisionBudget, AgentMS: *agentBudget}
-	req := request{Command: args[0], After: *after, AllowLast: *allowLast, Selection: policy}
-	if takesJSON(req.Command) {
+	req := request{Command: command, After: opts.after, AllowLast: opts.allowLast, Selection: opts.selection}
+	if opts.payload {
 		var err error
-		req.Input, err = readCommandJSON[json.RawMessage](ctx, *input)
+		req.Input, err = readCommandJSON[json.RawMessage](ctx, io.in, opts.input)
 		if ctx.Err() != nil {
-			return writeLocalError(os.Stderr, "Command input was cancelled.")
+			return writeLocalError(io.err, "Command input was cancelled.")
 		}
 		if err != nil {
-			return writeLocalError(os.Stderr, "Provide a valid JSON command input.")
-		}
-	} else {
-		switch req.Command {
-		case "status", "members", "watch", "inspect", "export", "reconnect", "leave":
-		default:
-			return argumentError("Unknown command. See --help.")
+			return writeLocalError(io.err, "Provide a valid JSON command input.")
 		}
 	}
-	raw, err := exchangeLocal(ctx, *socket, req)
+	raw, err := exchangeLocal(ctx, opts.socket, req)
 	if err != nil {
 		if req.Command == "commit" && errors.Is(err, errLocalReply) {
-			return unconfirmedCommitReply(req.Input)
+			return unconfirmedCommitReply(io, req.Input)
 		}
-		return writeLocalError(os.Stderr, err.Error())
+		return writeLocalError(io.err, err.Error())
 	}
 	var result struct {
 		Code string          `json:"code"`
@@ -146,19 +75,19 @@ func execute(ctx context.Context, args []string) int {
 	}
 	if json.Unmarshal(raw, &result) != nil || result.Code == "" {
 		if req.Command == "commit" {
-			return unconfirmedCommitReply(req.Input)
+			return unconfirmedCommitReply(io, req.Input)
 		}
-		return writeLocalError(os.Stderr, errLocalReply.Error())
+		return writeLocalError(io.err, errLocalReply.Error())
 	}
-	if req.Command == "export" && *out != "" {
+	if req.Command == "export" && opts.output != "" {
 		if result.Code == "OK" {
-			return saveDrawing(result.Data, *format, *out, *previewFile)
+			return saveDrawing(io, result.Data, opts.format, opts.output, opts.preview)
 		}
 	}
-	if req.Command == "export" && (*format != "excalidraw" || *previewFile) && *out == "" {
-		return writeLocalError(os.Stderr, "Provide --output for a rendered export.")
+	if req.Command == "export" && (opts.format != "excalidraw" || opts.preview) && opts.output == "" {
+		return writeLocalError(io.err, "Provide --output for a rendered export.")
 	}
-	fmt.Println(string(raw))
+	_, _ = fmt.Fprintln(io.out, string(raw))
 	return exitCode(result.Code)
 }
 
@@ -194,136 +123,105 @@ func exchangeLocal(ctx context.Context, path string, req request) (json.RawMessa
 	return raw, nil
 }
 
-func unconfirmedCommitReply(raw json.RawMessage) int {
+func unconfirmedCommitReply(io commandIO, raw json.RawMessage) int {
 	var input struct {
 		Operation string `json:"operation_id"`
 	}
 	if exactJSON(raw, &input) != nil || !journalID.MatchString(input.Operation) {
-		return writeLocalError(os.Stderr, errLocalReply.Error())
+		return writeLocalError(io.err, errLocalReply.Error())
 	}
 	const message = "The local commit reply was lost. Recover the original operation ID or independently reread before making a new edit."
-	return writeResponse(os.Stdout, response{Code: "UNCONFIRMED", Message: message,
+	return writeResponse(io.out, response{Code: "UNCONFIRMED", Message: message,
 		Data: map[string]string{"operation_id": input.Operation}})
 }
 
-func serve(parent context.Context, args []string) int {
-	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
-	socket := flags.String("socket", "", "Private session socket")
-	relay := flags.String("relay", "", "Native room relay URL")
-	create := flags.Bool("create", false, "Create and initialize a random new room")
-	invitePath := flags.String("invite", "", "Private invitation file or stdin")
-	inviteOut := flags.String("invite-out", "", "New private file for the generated invitation")
-	seedPath := flags.String("seed", "", "Native drawing file for a newly created room")
-	storageURL := flags.String("storage-url", "", "Self-hosted HTTP storage API base, including its prefix")
-	fastProvider := flags.String("fast-provider", "", "Authorize openai or typesafe to receive fast layout geometry in this session")
-	commandHelp(flags)
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-	var wrongModeFlag string
-	flags.Visit(func(f *flag.Flag) {
-		if (*create && f.Name == "invite") || (!*create && (f.Name == "invite-out" || f.Name == "seed")) {
-			wrongModeFlag = f.Name
-		}
-	})
-	if wrongModeFlag == "invite" {
-		return argumentError("Use --invite only when joining an existing room.")
-	}
-	if wrongModeFlag != "" {
-		return argumentError("Use --" + wrongModeFlag + " only with serve --create.")
-	}
-	if *fastProvider != "" && !validDecisionProvider(*fastProvider) {
-		return argumentError("Use --fast-provider openai or --fast-provider typesafe.")
-	}
-	if *socket == "" || *relay == "" || flags.NArg() != 0 || !privateDirectory(filepath.Dir(*socket)) ||
-		(*create && *inviteOut == "") || (!*create && *invitePath == "") {
-		return writeLocalError(os.Stderr, "Provide --relay, a socket in a private directory, and either --invite or --create with --invite-out.")
+func serve(parent context.Context, io commandIO, opts serveOptions) int {
+	if opts.socket == "" || opts.relay == "" || !privateDirectory(filepath.Dir(opts.socket)) ||
+		(opts.create && opts.inviteOut == "") || (!opts.create && opts.invite == "") {
+		return writeLocalError(io.err, "Provide --relay, a socket in a private directory, and either --invite or --create with --invite-out.")
 	}
 	var input string
 	var err error
-	if *create {
+	if opts.create {
 		input = agentroom.NewInvite()
 	} else {
-		input, err = readInvite(parent, *invitePath)
+		input, err = readInvite(parent, io.in, opts.invite)
 	}
 	if err != nil {
 		if parent.Err() != nil {
-			return writeLocalError(os.Stderr, "Invitation input was cancelled.")
+			return writeLocalError(io.err, "Invitation input was cancelled.")
 		}
-		return writeLocalError(os.Stderr, "Read the invitation from stdin or an owner-only regular file.")
+		return writeLocalError(io.err, "Read the invitation from stdin or an owner-only regular file.")
 	}
 	invite, err := agentroom.ParseInvite(input)
 	if err != nil {
-		return writeResponse(os.Stdout, responseError(err))
+		return writeResponse(io.out, responseError(err))
 	}
 	var storage *agentroom.HTTPStorage
-	if *storageURL != "" {
-		storage, err = agentroom.NewHTTPStorage(*storageURL)
+	if opts.storageURL != "" {
+		storage, err = agentroom.NewHTTPStorage(opts.storageURL)
 		if err != nil {
-			return writeResponse(os.Stdout, responseError(err))
+			return writeResponse(io.out, responseError(err))
 		}
 	}
-	if *create {
-		if _, err := os.Lstat(*inviteOut); !errors.Is(err, os.ErrNotExist) {
-			return writeLocalError(os.Stderr, "Choose a new private invitation path.")
+	if opts.create {
+		if _, err := os.Lstat(opts.inviteOut); !errors.Is(err, os.ErrNotExist) {
+			return writeLocalError(io.err, "Choose a new private invitation path.")
 		}
 	}
 	var seed agentroom.SeedDrawing
-	if *seedPath != "" {
-		source := *seedPath
+	if opts.seed != "" {
+		source := opts.seed
 		if source == "-" {
 			source = "./-"
 		}
-		seed, err = readCommandJSON[agentroom.SeedDrawing](parent, source)
+		seed, err = readCommandJSON[agentroom.SeedDrawing](parent, io.in, source)
 		if parent.Err() != nil {
-			return writeLocalError(os.Stderr, "Seed input was cancelled.")
+			return writeLocalError(io.err, "Seed input was cancelled.")
 		}
 		if err != nil || seed.Elements == nil {
-			return writeLocalError(os.Stderr, "Provide a drawing with an elements array.")
+			return writeLocalError(io.err, "Provide a drawing with an elements array.")
 		}
 	}
 
-	journal := *socket + ".operations"
+	journal := opts.socket + ".operations"
 	if err := os.Mkdir(journal, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return writeLocalError(os.Stderr, "Cannot create the operation journal.")
+		return writeLocalError(io.err, "Cannot create the operation journal.")
 	}
 	if !privateDirectory(journal) {
-		return writeLocalError(os.Stderr, "Operation journal must be private.")
+		return writeLocalError(io.err, "Operation journal must be private.")
 	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: *socket, Net: "unix"})
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: opts.socket, Net: "unix"})
 	if err != nil {
-		return writeLocalError(os.Stderr, "Cannot open the session socket. Use a separate path for each participant.")
+		return writeLocalError(io.err, "Cannot open the session socket. Use a separate path for each participant.")
 	}
 	defer func() { _ = listener.Close() }()
-	if err := os.Chmod(*socket, 0600); err != nil {
-		return writeLocalError(os.Stderr, "Cannot restrict the session socket.")
+	if err := os.Chmod(opts.socket, 0600); err != nil {
+		return writeLocalError(io.err, "Cannot restrict the session socket.")
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
-	session, err := agentroom.StartSessionWithStorage(ctx, *relay, invite, *create, seed, storage)
+	session, err := agentroom.StartSessionWithStorage(ctx, opts.relay, invite, opts.create, seed, storage)
 	if err != nil {
 		result := responseError(err)
 		if result.Code == "IMAGE_STORAGE_UNVERIFIED" {
 			result.Message = "Configure --storage-url with the compatible self-hosted HTTP API base to seed image references."
 		}
-		return writeResponse(os.Stdout, result)
+		return writeResponse(io.out, result)
 	}
 	defer session.Close()
-	if *create {
-		if err := privateWrite(*inviteOut, []byte(input+"\n")); err != nil {
-			return writeLocalError(os.Stderr, "Cannot create the private invitation file.")
+	if opts.create {
+		if err := privateWrite(opts.inviteOut, []byte(input+"\n")); err != nil {
+			return writeLocalError(io.err, "Cannot create the private invitation file.")
 		}
 	}
-	server := &service{session: session, socket: *socket, journal: journal, plans: make(map[string]agentroom.Plan),
-		fastProvider: *fastProvider,
+	server := &service{session: session, socket: opts.socket, journal: journal, plans: make(map[string]agentroom.Plan),
+		fastProvider: opts.fastProvider,
 		decision:     agentroom.NewOpenAIDecision(func() string { return os.Getenv("OPENAI_API_KEY") }),
 		jev:          agentroom.NewTypeSafeJev(func() string { return os.Getenv("TYPESAFE_API_KEY") })}
-	writeResponse(os.Stdout, response{Code: "OK", Message: "Local session is listening. Use status to check online readiness."})
+	writeResponse(io.out, response{Code: "OK", Message: "Local session is listening. Use status to check online readiness."})
 	var clients sync.WaitGroup
 	defer clients.Wait()
 	for {
