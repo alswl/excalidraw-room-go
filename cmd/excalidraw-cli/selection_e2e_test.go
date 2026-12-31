@@ -51,6 +51,18 @@ func TestNativeLayoutCLI(t *testing.T) {
 	}
 
 	addTrack("local-arrow", 250)
+	for _, provider := range []string{"openai", "typesafe"} {
+		t.Run("local rejects "+provider, func(t *testing.T) {
+			client := p.a
+			client.t = t
+			input := request("local-arrow", "conflicting-local-"+provider)
+			input["drawing_id"] = "conflicting-" + provider
+			result := client.command("layout", 1, input, "--selector", "local", "--decision", provider)
+			if result.Code != "INVALID_SELECTION_OPTIONS" {
+				t.Fatalf("local and %s: %s", provider, result.Code)
+			}
+		})
+	}
 	ready := p.a.command("layout", 0, request("local-arrow", "local-label"))
 	chosen := preview(ready)
 	if chosen.Selector != "local" || chosen.Choice != "c1" || chosen.ModelCalls != 0 {
@@ -273,7 +285,8 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 		t.Fatalf("fast reuse called a provider: %+v", trace)
 	}
 	trace = asTrace(s.handle(ctx, makeRequest("force-local", "fast-override-arrow", selectionFlags{Mode: "local"})))
-	if trace.Selector != "local" || trace.ModelCalls != 0 || jevCalls != 1 || openAICalls != 0 {
+	if trace.Selector != "local" || trace.ModelCalls != 0 || !slices.Equal(trace.Fallback, []string{"local_requested"}) ||
+		jevCalls != 1 || openAICalls != 0 {
 		t.Fatalf("local override called a provider: %+v", trace)
 	}
 	if result := s.handle(ctx, makeRequest("jev-preview", "fast-openai-arrow", selectionFlags{
@@ -358,4 +371,68 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 		t.Fatalf("selection wrote room state: %+v %v", view, err)
 	}
 	t.Log("loopback: Decision choice, timeout, and Decision → host → local; stale provider reply returned CONFLICT with zero writes")
+
+	t.Run("blocked saved choice", func(t *testing.T) {
+		obstacleData := []byte(`{"id":"cache-obstacle","index":"b00","type":"rectangle","x":202,"y":816,"width":16,"height":16}`)
+		obstacle := decode[agentroom.Element](t, obstacleData)
+		plan, err := b.Preview(ctx, agentroom.Draft{Operation: "block-cached-choice", Edits: []agentroom.Edit{
+			{ID: "cache-obstacle", Create: obstacle},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		written, err := b.Commit(ctx, plan, func(agentroom.Outcome) error { return nil })
+		if err != nil || written.Frames != 1 {
+			t.Fatalf("create obstacle: %+v %v", written, err)
+		}
+		for {
+			view, err = a.Snapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if view.Tokens()["cache-obstacle"] == written.Effects[0].Token {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		req := makeRequest("after-cache-obstacle", "fast-arrow", selectionFlags{Decision: "typesafe"})
+		var input agentroom.LayoutRequest
+		if err := json.Unmarshal(req.Input, &input); err != nil {
+			t.Fatal(err)
+		}
+		set, _, err := input.Build(view, a.RoomTag())
+		_, legal := set.Choice("c2")
+		if err != nil || legal || len(set.Candidates) < 2 {
+			t.Fatalf("fixture must block saved c2 and leave multiple choices: legal=%t choices=%d err=%v", legal, len(set.Candidates), err)
+		}
+		callsBefore := jevCalls
+		openAICallsBefore := openAICalls
+		trace := asTrace(s.handle(ctx, req))
+		t.Logf("blocked cached c2: alternatives=%d selector=%s choice=%s model_calls=%d provider_calls=%d fallback=%v",
+			len(set.Candidates), trace.Selector, trace.Choice, trace.ModelCalls, jevCalls-callsBefore, trace.Fallback)
+		if trace.Selector != "local" || trace.Choice != "c1" || trace.ModelCalls != 0 || jevCalls != callsBefore || openAICalls != openAICallsBefore ||
+			!slices.Contains(trace.Fallback, "saved_position_unavailable") {
+			t.Fatal("blocked cached position did not reselect locally")
+		}
+		result := s.handle(ctx, request{Command: "commit", Input: json.RawMessage(`{"operation_id":"after-cache-obstacle"}`)})
+		wire, err := json.Marshal(result.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent := decode[agentroom.Outcome](t, wire)
+		if result.Code != "UNCONFIRMED" || sent.Frames != 1 || sent.ModelCalls != 0 {
+			t.Fatalf("local reselection commit: %+v", result)
+		}
+		for {
+			seen, err := b.Readback(ctx, sent, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seen.Code == "OBSERVED" {
+				t.Logf("local reselection: commit=%s frames=%d independent_readback=%s", result.Code, sent.Frames, seen.Code)
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
 }

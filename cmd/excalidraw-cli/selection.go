@@ -27,6 +27,9 @@ type selectionFlags struct {
 }
 
 func (f selectionFlags) options(fastProvider string) (agentroom.SelectionOptions, string, error) {
+	if f.Mode == "local" && f.Decision != "" {
+		return agentroom.SelectionOptions{}, "", errors.New("use --selector local without --decision")
+	}
 	if f.Mode != "" && f.Mode != "fast" && f.Mode != "local" && f.Mode != "agent" ||
 		f.Decision != "" && (!validDecisionProvider(f.Decision) || f.Mode == "agent") ||
 		f.Decision == "" && (f.Preview || f.FallbackAgent) ||
@@ -75,7 +78,7 @@ func (s *service) layout(ctx context.Context, req request) response {
 	}
 	options, provider, err := req.Selection.options(s.fastProvider)
 	if err != nil {
-		return response{Code: "INVALID_SELECTION_OPTIONS"}
+		return response{Code: "INVALID_SELECTION_OPTIONS", Message: err.Error()}
 	}
 	_, selectionErr := os.Stat(s.selectionPath(input.Operation))
 	if selectionErr != nil && !errors.Is(selectionErr, os.ErrNotExist) {
@@ -142,6 +145,11 @@ func (s *service) layout(ctx context.Context, req request) response {
 			job.State.Result = agentroom.SelectionResult{Selector: "reused", Choice: choice}
 			return s.finishSelection(ctx, job)
 		}
+		job.State.Result = agentroom.SelectionResult{
+			Selector: "local", Choice: set.Candidates[0].Summary.ID,
+			Fallback: []string{"saved_position_unavailable"},
+		}
+		return s.finishSelection(ctx, job)
 	}
 	if len(set.Candidates) > 1 && (options.Mode == "decision" || options.Mode == "agent" && options.Host) {
 		// Reserve before any model or host receives a candidate. Reloading

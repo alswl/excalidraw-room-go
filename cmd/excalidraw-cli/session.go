@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
-	"github.com/alswl/excalidraw-room-go/pkg/version"
 )
 
 const commandTimeout = 10 * time.Second
@@ -71,7 +70,7 @@ func execute(ctx context.Context, args []string) int {
 		if len(args) != 1 {
 			return argumentError("Version accepts no extra arguments.")
 		}
-		fmt.Printf("excalidraw-cli %s (%s)\n", version.Version, version.Commit)
+		fmt.Println(cliVersion())
 		return 0
 	}
 	if args[0] == "serve" {

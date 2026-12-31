@@ -74,6 +74,10 @@ type DecisionAttempt func(context.Context, []CandidateSummary, bool) (DecisionRe
 
 func StartSelection(ctx context.Context, candidates []CandidateSummary, options SelectionOptions, start time.Time, decision DecisionAttempt) SelectionState {
 	state := SelectionState{candidates: candidates, start: start, Result: SelectionResult{Selector: "local"}}
+	if options.Mode == "local" {
+		state.Result.Fallback = []string{"local_requested"}
+		return state.local(start)
+	}
 	if len(candidates) < 2 {
 		return state.local(start)
 	}

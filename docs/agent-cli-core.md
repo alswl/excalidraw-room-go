@@ -3,6 +3,25 @@
 The CLI uses an ordinary Excalidraw room connection. Each participant keeps its
 own live replica. The relay forwards encrypted scene messages.
 
+## Install the CLI
+
+Use Go 1.26.5 or newer. Install from a checkout with
+`go install ./cmd/excalidraw-cli`, or pin the candidate commit when installing
+from the module remote.
+
+```sh
+revision=COMMIT_SHA
+GOTOOLCHAIN=local go install "github.com/alswl/excalidraw-room-go/cmd/excalidraw-cli@$revision"
+excalidraw-cli --version
+```
+
+The binary goes to `GOBIN` or to the default Go bin directory. A versioned
+install reports the resolved module version and, for a pseudo-version, its
+commit prefix. Build-time version stamps still take precedence.
+
+The collaboration Skill and its dedicated evaluation are tracked in the
+collaboration repository. [Skill and evaluation handoff](https://github.com/alswl/excalidraw-collaboration/pull/89)
+
 ## Validation inputs
 
 | Input | Revision or profile |
@@ -25,7 +44,7 @@ fixture combines unrelated text and shapes with an opaque extension field.
 The image variant requires a PNG with a recorded SHA-256 digest and a
 compatible storage backend. Derive race fixtures from the same scene using
 fixed version, nonce, index and deletion combinations. Use synthetic geometry
-and labels for selector and Skill evaluation. Record the storage, fixture
+and labels for CLI selector tests. Record the storage, fixture
 revision and actual participant versions for each qualification run.
 
 Pinned source review covers the [browser handshake](https://github.com/excalidraw/excalidraw/blob/65d0ecd9010eb5aaba3e504ca7c5bf851e36489e/excalidraw-app/collab/Portal.tsx),
@@ -222,7 +241,7 @@ fork after the upstream-browser and Go-relay run.
 A02 remains pending. The installed fork checkout used Yarn and Vite 5.0.12.
 The pinned upstream build requires pnpm and Vite 5.4.21. The configured Docker
 socket was unavailable. Official-relay runtime, existing-fork runtime, remote
-storage and independent browser and Skill acceptance remain unverified.
+storage and independent browser acceptance remain unverified.
 
 ### Recorded results
 
@@ -745,10 +764,12 @@ An optional `bounds` array supplies `[left, top, right, bottom]` in scene
 coordinates. The default `fast` selector uses deterministic local placement
 when the session has no authorized provider. A sole legal candidate is
 selected locally. An empty set returns `NO_LEGAL_CANDIDATES` with reasons.
-A previously selected
-position can be reused for the same intent while it remains legal in a
-fresh local preview. Pure style changes can reuse a position without
-starting a selector. Commit still uses the new preview's exact dependency
+A previously selected position can be reused for the same intent while it
+remains legal in a fresh local preview. If the saved position becomes
+unavailable, the CLI reselects locally from current legal candidates. This
+also applies when the new preview carries a different operation ID or
+explicitly asks for a provider. Pure style changes can reuse a position
+without starting a selector. Commit still uses the fresh preview's dependency
 tokens. A stable satisfied intent returns `NOOP` when committed. A reused
 position, sole candidate or satisfied intent needs zero provider requests.
 
@@ -762,6 +783,8 @@ default budget is 800 ms. Fast mode never escalates to a host or a
 higher-reasoning model. Use `layout --selector local` for an individual
 local-only layout, or omit `--fast-provider` when starting a local-only
 session.
+Combining `--selector local` with either `--decision openai` or
+`--decision typesafe` returns `INVALID_SELECTION_OPTIONS` before selection.
 
 Use `layout --decision openai` or `layout --decision typesafe` to authorize
 a provider for a single operation. This explicit provider takes precedence
@@ -855,7 +878,10 @@ ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
 
 The selection trace records the chosen ID, attempt mode, fallback reason,
 elapsed time, model-call count, and any usage fields returned by the
-provider. The fixture tests cover local, authorized summary, authorized
+provider. A fresh explicit local selection reports `local_requested`.
+An authorized provider without a key reports `missing_credentials`.
+A blocked saved position reports `saved_position_unavailable`.
+Each of these paths completes with zero model calls. The fixture tests cover local, authorized summary, authorized
 preview, throttling, late and invalid answers, absent credentials,
 abstention, empty and sole candidates, and stale dependencies. Real
 provider latency, billed cost, blind preference and rework require the
