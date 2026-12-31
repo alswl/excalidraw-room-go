@@ -12,8 +12,8 @@ linters:
         - (*github.com/zishang520/socket.io/servers/socket/v3.Socket).Emit
         - (*github.com/zishang520/socket.io/servers/socket/v3.RemoteSocket).Emit
         - (*github.com/zishang520/socket.io/servers/socket/v3.BroadcastOperator).Emit
-        # Test-only client calls (socket.io-client-go) follow the same pattern.
-        - (github.com/zishang520/engine.io/v2/types.EventEmitter).On
-        - (*github.com/zishang520/socket.io-client-go/socket.Socket).Emit
+        # Test-only client calls follow the same pattern.
+        - (github.com/zishang520/socket.io/v3/pkg/types.EventEmitter).On
+        - (*github.com/zishang520/socket.io/clients/socket/v3.Socket).Emit
         # HTTP body close: error ignored by convention.
         - (io.ReadCloser).Close

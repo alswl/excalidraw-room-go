@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/pkg/config"
-	"github.com/zishang520/engine.io-client-go/transports"
-	"github.com/zishang520/engine.io/v2/types"
-	client "github.com/zishang520/socket.io-client-go/socket"
+	"github.com/zishang520/socket.io/clients/engine/v3/transports"
+	client "github.com/zishang520/socket.io/clients/socket/v3"
+	"github.com/zishang520/socket.io/v3/pkg/types"
 )
 
 // startServer boots the full application handler on an ephemeral port.
@@ -77,6 +77,7 @@ func (r *clientRecorder) getBroadcastUnfollow() int {
 func newTestSocket(t *testing.T, url string, rec *clientRecorder) *client.Socket {
 	t.Helper()
 	opts := client.DefaultOptions()
+	opts.SetAutoConnect(false)
 	opts.SetReconnection(false)
 	opts.SetTransports(types.NewSet(transports.Polling, transports.WebSocket))
 
@@ -98,6 +99,7 @@ func newTestSocket(t *testing.T, url string, rec *clientRecorder) *client.Socket
 
 	connected := make(chan struct{})
 	s.On("connect", func(args ...any) { close(connected) })
+	s.Connect()
 	select {
 	case <-connected:
 	case <-time.After(5 * time.Second):
