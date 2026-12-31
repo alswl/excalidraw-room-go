@@ -367,6 +367,15 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 		result.Undo = &UndoRecord{Edits: inverse, Depends: guard, CheckOrder: plan.checkOrder}
 		if plan.checkOrder {
 			result.Undo.Order = nativeOrderToken(current)
+		} else {
+			// An unrelated append can change projected indices without
+			// editing the native revisions in the undo scope.
+			result.Undo.WireDepends = make(map[string]string, len(guard))
+			for _, element := range next.wire {
+				if scopeContains(guard, id(element)) {
+					result.Undo.WireDepends[id(element)] = token(element)
+				}
+			}
 		}
 
 		broadcast := !r.localOnly || len(r.snapshot.Members) > 1
@@ -391,8 +400,8 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 		}
 		if broadcast {
 			result.QueuePending = false
-			if _, err := r.native.broadcast(s.invite.aead, s.invite.room, "SCENE_UPDATE", result.Sender, patch); err != nil {
-				result.Gap = "No native update was queued. Reread before previewing a new operation."
+			if _, err := r.native.broadcast(ctx, s.invite.aead, s.invite.room, "SCENE_UPDATE", result.Sender, patch); err != nil {
+				result.Gap = "The complete native update was not sent. Reread before previewing a new operation."
 				result.Undo = nil
 				s.stop(r, err)
 				return nil

@@ -191,6 +191,9 @@ func testNativeDrawingLoop(t *testing.T, withImage bool) {
 
 	noInitial := startParticipant(t, ctx, binary, httpServer.URL, temp, "alone", "--invite", invite)
 	noInitial.checkReady("awaiting_initial", 1)
+	if noInitial.command("export", 1, nil).Code != "UNSYNCED" {
+		t.Fatal("a join without a full scene exported an empty drawing")
+	}
 	if noInitial.command("draw", 1, agentroom.Drawing{Operation: "unsafe", Kind: "nodes"}).Code != "UNSYNCED" {
 		t.Fatal("first-in-room for an existing invitation authorized a write")
 	}

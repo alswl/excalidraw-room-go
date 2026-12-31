@@ -101,7 +101,8 @@ type sceneFrame struct {
 		SocketID string          `json:"socketId,omitempty"`
 		Patches  json.RawMessage `json:"patches,omitempty"`
 	} `json:"payload"`
-	receipt string
+	receipt    string
+	observedAt time.Time
 }
 
 func openFrame(aead cipher.AEAD, args []any) (sceneFrame, int, error) {
@@ -444,7 +445,7 @@ func (c *legacyConnection) close() {
 	<-c.done
 }
 
-func (c *legacyConnection) broadcast(aead cipher.AEAD, recipient, kind, sender string, elements []Element) (string, error) {
+func (c *legacyConnection) broadcast(ctx context.Context, aead cipher.AEAD, recipient, kind, sender string, elements []Element) (string, error) {
 	frame := sceneFrame{Type: kind}
 	frame.Payload.Elements = elements
 	frame.Payload.SocketID = sender
@@ -458,15 +459,41 @@ func (c *legacyConnection) broadcast(aead cipher.AEAD, recipient, kind, sender s
 	if c.ctx.Err() != nil || client == nil || !client.Connected() {
 		return "", failure("DISCONNECTED")
 	}
+	transport, ok := client.Io().Engine().Transport().(*legacyWebSocket)
+	if !ok || transport.ctx.Err() != nil {
+		return "", failure("DISCONNECTED")
+	}
 	sealed := aead.Seal(nil, iv, data, nil)
 	var receipt string
 	if kind == "SCENE_INIT" {
 		receipt = frameReceipt(iv, sealed)
 	}
+	sent := &legacyBroadcast{iv: iv, written: make(chan struct{})}
+	transport.broadcast.Store(sent)
+	defer transport.broadcast.CompareAndSwap(sent, nil)
 	if err := client.Emit("server-broadcast", recipient, types.NewBytesBuffer(sealed), types.NewBytesBuffer(iv)); err != nil {
 		return "", failure("DISCONNECTED")
 	}
-	return receipt, nil
+	timeout := time.NewTimer(legacyWriteTimeout)
+	defer timeout.Stop()
+	select {
+	case <-sent.written:
+		return receipt, nil
+	case <-transport.ctx.Done():
+	case <-ctx.Done():
+	case <-timeout.C:
+	}
+	// On cancellation, close the transport and let any in-flight write
+	// settle before deciding whether the complete frame was sent.
+	transport.cancel()
+	transport.write.Lock()
+	defer transport.write.Unlock()
+	select {
+	case <-sent.written:
+		return receipt, nil
+	default:
+		return "", failure("DISCONNECTED")
+	}
 }
 
 func frameReceipt(iv, sealed []byte) string {

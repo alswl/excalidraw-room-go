@@ -1,6 +1,7 @@
 package agentroom
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -19,10 +20,11 @@ import (
 )
 
 const (
-	legacyFrameLimit  = 5 << 20
-	legacyWatchWindow = time.Minute
-	legacyWatchBytes  = 64 << 20
-	legacyWatchFrames = 4096
+	legacyFrameLimit   = 5 << 20
+	legacyWatchWindow  = time.Minute
+	legacyWatchBytes   = 64 << 20
+	legacyWatchFrames  = 4096
+	legacyWriteTimeout = 5 * time.Second
 )
 
 // The stock Engine.IO WebSocket transport reads complete messages before any
@@ -45,18 +47,25 @@ func (b legacyWebSocketBuilder) New(s engine.Socket, opts engine.SocketOptionsIn
 
 type legacyWebSocket struct {
 	engine.Transport
-	ctx    context.Context
-	cancel context.CancelFunc
-	start  <-chan struct{}
-	report func(string)
-	conn   atomic.Pointer[websocket.Conn]
-	write  sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelFunc
+	start     <-chan struct{}
+	report    func(string)
+	conn      atomic.Pointer[websocket.Conn]
+	write     sync.Mutex
+	broadcast atomic.Pointer[legacyBroadcast]
+}
+
+type legacyBroadcast struct {
+	iv      []byte
+	written chan struct{}
 }
 
 func (*legacyWebSocket) Name() string { return "websocket" }
 
 func (t *legacyWebSocket) DoOpen() {
 	go func() {
+		defer t.cancel()
 		// Engine.IO starts the transport during construction. Wait for
 		// Socket.IO Connect to install its open and error listeners before
 		// a fast relay can deliver the handshake.
@@ -144,6 +153,7 @@ func (t *legacyWebSocket) Write(packets []*packet.Packet) {
 			} else {
 				t.failed(err)
 			}
+			t.cancel()
 			return
 		}
 		t.SetWritable(true)
@@ -154,13 +164,16 @@ func (t *legacyWebSocket) Write(packets []*packet.Packet) {
 func (t *legacyWebSocket) writePackets(packets []*packet.Packet) error {
 	t.write.Lock()
 	defer t.write.Unlock()
+	if err := t.ctx.Err(); err != nil {
+		return err
+	}
 	conn := t.conn.Load()
 	if conn == nil {
 		return net.ErrClosed
 	}
 	deadline, _ := t.ctx.Deadline()
 	if deadline.IsZero() {
-		deadline = time.Now().Add(5 * time.Second)
+		deadline = time.Now().Add(legacyWriteTimeout)
 	}
 	if err := conn.SetWriteDeadline(deadline); err != nil {
 		return err
@@ -176,6 +189,12 @@ func (t *legacyWebSocket) writePackets(packets []*packet.Packet) error {
 		}
 		if err := conn.WriteMessage(kind, data.Bytes()); err != nil {
 			return err
+		}
+		// The IV is the last binary attachment of the Socket.IO event.
+		// Reaching this write distinguishes a full send from Emit's buffer.
+		if sent := t.broadcast.Load(); sent != nil && kind == websocket.BinaryMessage && bytes.Equal(data.Bytes(), sent.iv) {
+			t.broadcast.Store(nil)
+			close(sent.written)
 		}
 	}
 	return nil

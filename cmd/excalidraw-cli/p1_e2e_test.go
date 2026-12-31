@@ -50,6 +50,15 @@ func joinP1(t *testing.T, a participant, relay, label, invite string, storage ..
 }
 
 func TestNativeP1ConcurrentTail(t *testing.T) {
+	testNativeConcurrentTail(t, false)
+}
+
+func TestNativeP2UndoConcurrentTail(t *testing.T) {
+	testNativeConcurrentTail(t, true)
+}
+
+func testNativeConcurrentTail(t *testing.T, undoTail bool) {
+	t.Helper()
 	a, gate, invite := startP1Creator(t, "testdata/native-loop.excalidraw", "")
 	b := joinP1(t, a, gate.url, "b", invite)
 	b.checkReady("scene_init", 2)
@@ -95,12 +104,27 @@ func TestNativeP1ConcurrentTail(t *testing.T) {
 	}
 	b.command("readback", 0, sentA)
 	a.command("readback", 0, sentB)
+	if undoTail {
+		undo := b.command("undo", 0, map[string]string{"operation_id": "undo-append-b", "original_operation_id": two.Operation})
+		if undo.Code != "OK" {
+			t.Fatalf("undo preview returned %s", undo.Code)
+		}
+		sent := decode[agentroom.Outcome](t, b.command("commit", 6, map[string]string{"operation_id": "undo-append-b"}).Data)
+		if sent.Frames != 1 {
+			t.Fatalf("undo wrote %d frames", sent.Frames)
+		}
+		waitIntentField(t, a, "append-b", "isDeleted", true)
+		a.command("readback", 0, sent)
+		assertField(t, a.inspect(), "append-a", "isDeleted", false)
+		return
+	}
 	p := nativePair{a: a, b: b}
 	p.apply("edit-after-tail")
 	p.preview("edit", "order-after-tail", map[string]any{"kind": "order", "id": "append-a", "direction": "front",
 		"dependencies": map[string]string{"append-a": a.inspect().Depends["append-a"]}})
 	p.apply("order-after-tail")
 	assertField(t, b.inspect(), "append-a", "index", "a3")
+
 }
 
 func TestNativeP1LocalIntent(t *testing.T) {
@@ -187,9 +211,19 @@ func TestNativeP1ImageHandoff(t *testing.T) {
 	if gap.Code != "UNCONFIRMED" || gap.Message == "" || !slices.Contains(b.inspect().Snapshot.UnverifiedImages, "original-png") {
 		t.Fatal("the receiver did not report the unavailable image")
 	}
+	metadata := decode[agentroom.SeedDrawing](t, gap.Data)
+	if len(metadata.Files) != 0 || len(metadata.Elements) != len(b.inspect().Snapshot.Elements) {
+		t.Fatal("resource failure did not retain the scene metadata")
+	}
+	output := filepath.Join(dir, "missing-resource.excalidraw")
+	b.command("export", 6, nil, "--output", output)
+	if _, err := os.Stat(output); !os.IsNotExist(err) {
+		t.Fatalf("resource failure created a drawing file: %v", err)
+	}
 	t.Logf("initial scene ready with zero repeat GETs; export exit 6: %s", gap.Message)
 	storage.unavailable.Store(false)
 	checkNativeImageBytes(t, b, fileID)
+	checkNativeImageExport(t, b, fileID)
 }
 
 func TestNativeP1UnprovenPeerLeave(t *testing.T) {

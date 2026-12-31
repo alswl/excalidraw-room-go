@@ -30,7 +30,7 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 		}
 		saved, exists, readErr := s.loadNativeMove(edit.Operation)
 		if readErr != nil {
-			return response{Code: "JOURNAL_UNAVAILABLE"}
+			return journalUnavailable(edit.Operation)
 		}
 		if exists {
 			if saved.Room != s.session.RoomTag() || !reflect.DeepEqual(saved.Request, edit) {
@@ -51,7 +51,10 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 		if exactJSON(req.Input, &input) != nil || !journalID.MatchString(input.Original) || input.Original == input.Operation {
 			return response{Code: "INVALID_INPUT"}
 		}
-		original, ok := s.ownedOutcome(input.Original)
+		original, ok, err := s.submittedOutcome(input.Original)
+		if err != nil {
+			return journalUnavailable(input.Original)
+		}
 		if !ok || original.Undo == nil {
 			return response{Code: "UNDO_UNAVAILABLE", Message: "Choose an operation from this session's local journal."}
 		}
@@ -75,16 +78,16 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 	if _, err := os.Stat(filepath.Join(s.journal, draft.Operation+".json")); err == nil {
 		return response{Code: "CONFLICT", Message: "This operation ID already has a submission record."}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return response{Code: "JOURNAL_UNAVAILABLE"}
+		return journalUnavailable(draft.Operation)
 	}
 	if _, err := os.Stat(filepath.Join(s.journal, draft.Operation+".json.storage")); err == nil {
 		return conflictIntent("Operation ID already belongs to a storage attempt.")
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return response{Code: "JOURNAL_UNAVAILABLE"}
+		return journalUnavailable(draft.Operation)
 	}
 	if req.Command != "edit" {
 		if _, exists, err := s.loadNativeMove(draft.Operation); err != nil {
-			return response{Code: "JOURNAL_UNAVAILABLE"}
+			return journalUnavailable(draft.Operation)
 		} else if exists {
 			return response{Code: "CONFLICT", Message: "This operation ID belongs to a fixed relative move."}
 		}
@@ -101,15 +104,10 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 		data, err := json.Marshal(move)
 		if err != nil || privateWrite(s.nativeMovePath(draft.Operation), data) != nil {
 			delete(s.plans, draft.Operation)
-			return response{Code: "JOURNAL_UNAVAILABLE"}
+			return journalUnavailable(draft.Operation)
 		}
 	}
 	return result
-}
-
-func (s *service) ownedOutcome(operation string) (agentroom.Outcome, bool) {
-	outcome, exists, err := s.submittedOutcome(operation)
-	return outcome, exists && err == nil
 }
 
 func (s *service) submittedOutcome(operation string) (agentroom.Outcome, bool, error) {

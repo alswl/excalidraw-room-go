@@ -84,15 +84,31 @@ func (e *nativeEditor) transform(n NativeEdit, selected map[string]bool) error {
 		if !selected[key] {
 			continue
 		}
-		if field[string](item, "containerId") != "" {
-			if !selected[field[string](item, "containerId")] {
+		if parent := field[string](item, "containerId"); parent != "" {
+			if !selected[parent] {
 				return failure("BOUND_LABEL_SCOPE_REQUIRED")
 			}
-			touchedLabels[key] = true
+			if angle == 0 || !unboundElbow(e.before[parent]) {
+				touchedLabels[key] = true
+			}
 			continue
 		}
 		if frameElement(item) && angle != 0 {
 			return failure("UNSUPPORTED_FRAME_TRANSFORM")
+		}
+		if angle != 0 && unboundElbow(item) {
+			// Native multi-selection keeps free endpoints stationary.
+			// Keep the valid orthogonal route and its fixed segments.
+			path, err := elbowPath(item)
+			if err != nil {
+				return err
+			}
+			if fixed := field[[]Element](item, "fixedSegments"); present(item, "fixedSegments") {
+				if _, ok := rebaseElbowSegments(fixed, path, path); fixed == nil || !ok {
+					return failure("UNSUPPORTED_BINDING")
+				}
+			}
+			continue
 		}
 		next := e.change(key)
 		x, y, w, h := field[float64](item, "x"), field[float64](item, "y"), field[float64](item, "width"), field[float64](item, "height")
@@ -167,6 +183,11 @@ func (e *nativeEditor) transform(n NativeEdit, selected map[string]bool) error {
 		}
 	}
 	return nil
+}
+
+func unboundElbow(element Element) bool {
+	return field[string](element, "type") == "arrow" && field[bool](element, "elbowed") &&
+		!present(element, "startBinding") && !present(element, "endBinding")
 }
 
 func rerouteNativeArrow(arrow Element, scene map[string]Element) error {

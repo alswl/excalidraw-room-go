@@ -407,6 +407,9 @@ func (s *service) handle(ctx context.Context, req request) response {
 	case "query":
 		return queryScene(status, req.Input)
 	case "export":
+		if !status.HasCompleteScene {
+			return response{Code: "UNSYNCED", Message: "Wait for a complete room scene before exporting."}
+		}
 		appState := make(map[string]string)
 		if status.Background != "" {
 			appState["viewBackgroundColor"] = status.Background
@@ -469,7 +472,7 @@ func (s *service) write(ctx context.Context, req request) response {
 		}
 		return recoveredOperation(result)
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return response{Code: "JOURNAL_UNAVAILABLE"}
+		return journalUnavailable(draft.Operation)
 	}
 	attempt := record + ".storage"
 	if _, err := os.Stat(attempt); err == nil {
@@ -478,10 +481,10 @@ func (s *service) write(ctx context.Context, req request) response {
 		}
 		return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: draft.Operation, Gap: "Storage was already attempted for this operation. Reconcile its result before submitting further edits."}}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return response{Code: "JOURNAL_UNAVAILABLE"}
+		return journalUnavailable(draft.Operation)
 	}
 	if _, exists, err := s.loadNativeMove(draft.Operation); err != nil {
-		return response{Code: "JOURNAL_UNAVAILABLE"}
+		return journalUnavailable(draft.Operation)
 	} else if exists && (req.Command == "preview" || s.plans[draft.Operation].Operation == "") {
 		return response{Code: "PREVIEW_REQUIRED", Message: "Preview the original relative edit to recover its fixed target."}
 	}
@@ -501,6 +504,8 @@ func (s *service) write(ctx context.Context, req request) response {
 	}
 	if _, err := os.Stat(s.selectionPath(draft.Operation)); err == nil && s.plans[draft.Operation].Operation == "" {
 		return response{Code: "PREVIEW_REQUIRED", Message: "The earlier selection is unavailable. Do not replay the operation; use a fresh preview."}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return journalUnavailable(draft.Operation)
 	}
 	if req.Command == "preview" {
 		return s.stage(ctx, draft)
@@ -529,17 +534,22 @@ func (s *service) write(ctx context.Context, req request) response {
 		}
 		return response{Code: ready.Code, Data: ready}
 	}
-	recorded, pending := false, false
+	recorded, pending, reserveFailed := false, false, false
 	result, err := s.session.Commit(ctx, plan, func(outcome agentroom.Outcome) error {
 		err := saveOutcome(record, outcome)
 		recorded = err == nil
+		reserveFailed = err != nil
 		pending = recorded && outcome.QueuePending
 		return err
 	})
 	delete(s.plans, draft.Operation)
 	delete(s.selections, draft.Operation)
 	if err != nil {
-		return response{Code: agentroom.Code(err), Data: result}
+		code := agentroom.Code(err)
+		if reserveFailed {
+			code = "JOURNAL_UNAVAILABLE"
+		}
+		return response{Code: code, Data: result}
 	}
 	if !recorded {
 		if err := saveOutcome(record, result); err != nil {
@@ -552,6 +562,10 @@ func (s *service) write(ctx context.Context, req request) response {
 		}
 	}
 	return response{Code: result.Code, Data: result}
+}
+
+func journalUnavailable(operation string) response {
+	return response{Code: "JOURNAL_UNAVAILABLE", Data: map[string]string{"operation_id": operation}}
 }
 
 func replacePrivate(path string, data []byte) error {

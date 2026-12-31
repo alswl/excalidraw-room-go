@@ -12,6 +12,12 @@ import (
 )
 
 func TestNativeCommitCountsOnlyQueuedUpdate(t *testing.T) {
+	t.Run("before emit", func(t *testing.T) { testNativeCommitCountsOnlyQueuedUpdate(t, false) })
+	t.Run("inside emit", func(t *testing.T) { testNativeCommitCountsOnlyQueuedUpdate(t, true) })
+}
+
+func testNativeCommitCountsOnlyQueuedUpdate(t *testing.T, closeOnEmit bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	relay := server.New(config.Config{CORSOrigin: "*", StaticDir: "../../public"})
@@ -65,10 +71,19 @@ func TestNativeCommitCountsOnlyQueuedUpdate(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	interrupted := false
+	if closeOnEmit {
+		connection.socket.Load().OnAnyOutgoing(func(...any) {
+			interrupted = true
+			connection.close()
+		})
+	}
 	var reserved Outcome
 	result, err := a.Commit(ctx, p, func(outcome Outcome) error {
 		reserved = outcome
-		connection.close()
+		if !closeOnEmit {
+			connection.close()
+		}
 		return nil
 	})
 	if err != nil {
@@ -78,8 +93,8 @@ func TestNativeCommitCountsOnlyQueuedUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("connection closes before emit: reserved=%d returned=%d session=%d code=%s", reserved.Frames, result.Frames, local.WriteFrames, result.Code)
-	if reserved.Frames != 0 || result.Frames != 0 || local.WriteFrames != 0 || result.Code != "UNCONFIRMED" ||
+	t.Logf("emit started=%t reserved=%d returned=%d session=%d code=%s", interrupted, reserved.Frames, result.Frames, local.WriteFrames, result.Code)
+	if interrupted != closeOnEmit || reserved.Frames != 0 || result.Frames != 0 || local.WriteFrames != 0 || result.Code != "UNCONFIRMED" ||
 		local.Tokens()["shape"] != before.Tokens()["shape"] {
 		t.Fatal("write count advanced without a queued scene update")
 	}

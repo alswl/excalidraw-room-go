@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +25,17 @@ func TestNativeUnreadableReceiptKeepsOperationID(t *testing.T) {
 	if recovered.Code != "UNCONFIRMED" || decode[agentroom.Outcome](t, recovered.Data).Operation != operation ||
 		a.inspect().Snapshot.WriteFrames != 0 {
 		t.Fatal("unreadable receipt lost identity or emitted an update")
+	}
+	const ioFailure = "journal-open-error"
+	path := operationJournalPath(a, ioFailure)
+	if err := os.Symlink(filepath.Base(path), path); err != nil {
+		t.Fatal(err)
+	}
+	unavailable := a.command("commit", 1, map[string]string{"operation_id": ioFailure})
+	t.Logf("journal open error exit 1: code=%s data=%s", unavailable.Code, unavailable.Data)
+	if unavailable.Code != "JOURNAL_UNAVAILABLE" || decode[agentroom.Outcome](t, unavailable.Data).Operation != ioFailure ||
+		a.inspect().Snapshot.WriteFrames != 0 {
+		t.Fatal("journal open failure lost identity or emitted an update")
 	}
 }
 
@@ -78,6 +90,18 @@ func TestNativeElbowTranslateAndRotation(t *testing.T) {
 		after := q.a.inspect()
 		if result.Code != "NOOP" || result.Frames != 0 || after.Depends[ids["free"]] != before.Depends[ids["free"]] {
 			t.Fatal("single elbow rotation changed the path")
+		}
+		const box = "original-shape"
+		plan := q.preview("edit", "rotate-with-free-elbow", map[string]any{"kind": "rotate", "ids": []string{box, ids["free"]}, "angle": math.Pi / 2,
+			"dependencies": map[string]string{box: after.Depends[box], ids["free"]: after.Depends[ids["free"]]}})
+		if len(plan.Changes) != 1 || plan.Changes[0].ID != box || plan.Depends[ids["free"]] != after.Depends[ids["free"]] {
+			t.Fatalf("mixed rotation should require the elbow's baseline and only rotate the shape: %+v", plan)
+		}
+		q.apply("rotate-with-free-elbow")
+		view := q.b.inspect()
+		assertField(t, view, box, "angle", math.Pi/2)
+		if view.Depends[ids["free"]] != before.Depends[ids["free"]] {
+			t.Fatal("multi-selection applied a rigid rotation to the free elbow")
 		}
 	})
 }

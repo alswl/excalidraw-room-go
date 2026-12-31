@@ -111,7 +111,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 	}
 	state, err := s.loadIntents()
 	if err != nil {
-		return response{Code: "JOURNAL_UNAVAILABLE"}
+		return journalUnavailable(wanted.Operation)
 	}
 	if op, ok := state.Operations[wanted.Operation]; ok {
 		if op.Result.RoomTag != s.session.RoomTag() || !reflect.DeepEqual(op.Input, wanted) {
@@ -126,7 +126,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 		return previewResponse(staged.Plan, staged.Preview, "OK")
 	}
 	if _, exists, err := s.loadNativeMove(wanted.Operation); err != nil {
-		return response{Code: "JOURNAL_UNAVAILABLE"}
+		return journalUnavailable(wanted.Operation)
 	} else if exists {
 		return conflictIntent("Operation ID already names a fixed relative move.")
 	}
@@ -142,7 +142,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 	}
 	if _, err := os.Stat(filepath.Join(s.journal, wanted.Operation+".json")); !errors.Is(err, os.ErrNotExist) {
 		if err != nil {
-			return response{Code: "JOURNAL_UNAVAILABLE"}
+			return journalUnavailable(wanted.Operation)
 		}
 		return conflictIntent("Operation ID belongs to a drawing command.")
 	}
@@ -150,7 +150,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 		if err == nil {
 			return conflictIntent("Operation ID already belongs to a storage attempt.")
 		}
-		return response{Code: "JOURNAL_UNAVAILABLE"}
+		return journalUnavailable(wanted.Operation)
 	}
 	if len(s.intentPlans)+len(s.plans) >= 128 {
 		return response{Code: "PLAN_LIMIT"}
@@ -210,7 +210,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 	if relative {
 		state.Resolved[wanted.Operation] = resolvedIntent{room, wanted, absolute}
 		if err := s.saveIntents(state); err != nil {
-			return response{Code: "JOURNAL_UNAVAILABLE"}
+			return journalUnavailable(wanted.Operation)
 		}
 	}
 	if s.intentPlans == nil {
@@ -227,7 +227,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 func (s *service) intentWrite(ctx context.Context, command string, draft agentroom.Draft) (response, bool) {
 	state, err := s.loadIntents()
 	if err != nil {
-		return response{Code: "JOURNAL_UNAVAILABLE", Data: map[string]string{"operation_id": draft.Operation}}, true
+		return journalUnavailable(draft.Operation), true
 	}
 	if op, ok := state.Operations[draft.Operation]; ok {
 		if command != "commit" || len(draft.Edits) != 0 || len(draft.Depends) != 0 || op.Result.RoomTag != s.session.RoomTag() {
@@ -350,7 +350,7 @@ func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) respo
 	}
 	state, err := s.loadIntents()
 	if err != nil {
-		return response{Code: "JOURNAL_UNAVAILABLE"}
+		return journalUnavailable(req.Operation)
 	}
 	op, ok := state.Operations[req.Operation]
 	if !ok || op.Result.RoomTag != s.session.RoomTag() {
@@ -398,7 +398,7 @@ func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) respo
 	op.Evidence = &evidence
 	state.Operations[req.Operation] = op
 	if err := s.saveIntents(state); err != nil {
-		return response{Code: "JOURNAL_UNAVAILABLE"}
+		return journalUnavailable(req.Operation)
 	}
 	return response{Code: "OBSERVED", Data: evidence}
 }

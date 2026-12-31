@@ -117,24 +117,29 @@ last known complete replica. Membership alone does not establish a second
 complete copy. Ordinary `leave` can check a ready CLI in the same private
 socket directory for a matching full scene and current room connection.
 It checks again on each departure and excludes a peer whose departure is
-already in progress. When there is no fresh evidence of another complete
-copy, `leave` requires `--allow-last-copy`.
+already in progress. Once leave is approved, commands waiting to submit
+edits receive `LEAVE_IN_PROGRESS` while the service shuts down. When there is
+no fresh evidence of another complete copy, `leave` requires `--allow-last-copy`.
 A journal entry is scoped to its local session
 directory. After a lost commit reply, run `commit` with the original operation
 ID to recover its journaled result. The recovered result reports
 `write_frames: 0` and preserves the original count in
 `original_write_frames`. Pass it to `readback` for independent evidence.
-An outcome reserved before the native update is queued has
-`write_pending: true`. If the connection closes before the update is queued,
-the completed record reports zero write frames. An unreadable record still
-returns the original operation ID for reconciliation.
+An outcome reserved before transport completion has `write_pending: true`.
+The final count advances after the complete native update is written to the
+WebSocket. This count records local transport completion. Independent
+readback establishes peer observation. An unreadable record or a journal
+I/O error returns the original operation ID for reconciliation.
 Use a new operation ID for a different preview. A peer retains a direct update witness across
 reconnect when that revision was still current. Readback then checks the
 matching native version, nonce and fields in the freshly synchronized scene.
-On reconnect, an initial scene that loses to a retained revision or omits
-a known element or tombstone leaves the session in `awaiting_initial`
-with `STALE_INITIAL_SCENE`. It keeps the last complete replica available for
-export and waits for a current full initial scene before resuming writes.
+On reconnect, the CLI checks the received initial scene together with the
+updates already buffered on that connection. The combined scene must cover
+the retained revisions and tombstones to enable writes. An incomplete result
+stays in `awaiting_initial` with `STALE_INITIAL_SCENE`. The last complete scene
+remains available for export. A receipt for an independent initial frame
+describes that frame's exact scene, even when buffered updates help the
+receiver reach readiness.
 An unattributed initial snapshot can show semantic satisfaction and leaves
 independent observation uncertain.
 
@@ -535,9 +540,13 @@ jq -n --slurpfile drawing source.excalidraw \
 
 Commit the reviewed import before exporting the merged room. The export
 commands require a new output file and preserve an existing destination.
-Local export reads embedded file bytes directly. Room export cold-reads
-referenced resources first. When an image resource is unavailable, room
-export reports the gap and an image import cannot submit a batch. An
+Local export reads embedded file bytes directly. Room export requires a
+complete scene from a local seed or live synchronization. A retained
+complete scene stays exportable during reconnect. A join without a complete
+scene returns `UNSYNCED`. Room export cold-reads the resources referenced by
+that snapshot. If a resource is unavailable, `UNCONFIRMED` includes scene
+metadata and references in `.data`, and the command leaves the output path
+absent. An image import also requires compatible storage before submission. An
 initial-scene handoff sends existing references without cold-reading them
 again. The receiver can inspect the scene and check resource availability
 with `asset` or `export`. PNG and
@@ -654,7 +663,8 @@ despite the earlier full-scene UPDATE. The reconnect fixture delays a
 synthetic delete until the connection drops. Rejoining through the stale
 peer preserves the deleted element and rejects an edit with `UNSYNCED`.
 Scene vectors cover older revisions, losing nonces and missing tombstones.
-A qualifying initial scene unlocks writes and merges the buffered updates.
+Readiness uses the initial scene and the already buffered updates from the
+same connection.
 
 ### Reproduce departure follow-up fixes
 
@@ -670,6 +680,14 @@ endpoints while preserving its fixed runs. Single-selection elbow rotation
 leaves the path unchanged. SIGINT interrupts a seed FIFO before room
 creation. Subcommand help shows usage and the flags that apply to that
 command.
+
+In a multi-selection rotation, the CLI includes an unbound elbow in the
+selection bounds and preserves its valid orthogonal route, free endpoints
+and fixed segments. Other selected shapes rotate around the selection
+center. The pinned browser's rotation supplies the elbow's existing free
+endpoints to its router and applies no element angle to the elbow. The CLI
+fixture checks the stationary endpoint and angle behavior and independent
+readback of the rotated shape.
 
 ### Reproduce drawing and CLI review fixes
 

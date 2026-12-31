@@ -45,8 +45,9 @@ changes when agreeing on the edit.
    a new preview only after you determine what still needs to change.
 6. Export before the last known complete replica leaves. A single agent in a
    newly created room can draw and export while independent evidence is
-   pending. When the CLI reports unverified image storage, keep the original
-   drawing and PNG locally and report the gap.
+   pending. A room join needs a complete scene for export. When resource
+   bytes are unavailable, an export returns `UNCONFIRMED` with scene metadata.
+   Keep the original drawing and PNG locally and report the gap.
    Use ordinary `leave` when a verified complete peer remains online.
 
 `NOOP` means the submitted plan requires zero edits. `OBSERVED` means a

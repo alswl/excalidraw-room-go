@@ -21,7 +21,9 @@ type Snapshot struct {
 	LastCompleteCopy bool      `json:"last_known_complete_copy"`
 	UnverifiedImages []string  `json:"unverified_image_ids,omitempty"`
 	Background       string    `json:"-"`
+	HasCompleteScene bool      `json:"-"`
 	verifiedFiles    map[string]string
+	wireIndices      map[string]json.RawMessage
 }
 
 type witness struct {
@@ -33,17 +35,18 @@ type witness struct {
 type replica struct {
 	native *legacyConnection
 	scene
-	snapshot      Snapshot
-	ready         bool
-	create        bool
-	localOnly     bool
-	witnesses     map[string]witness
-	buffered      []sceneFrame
-	bufferSize    int
-	verifiedFiles map[string]string
-	initial       InitialReceipt
-	handoffs      map[string]InitialReceipt
-	connections   map[string]bool
+	snapshot         Snapshot
+	ready            bool
+	create           bool
+	localOnly        bool
+	hasCompleteScene bool
+	witnesses        map[string]witness
+	buffered         []sceneFrame
+	bufferSize       int
+	verifiedFiles    map[string]string
+	initial          InitialReceipt
+	handoffs         map[string]InitialReceipt
+	connections      map[string]bool
 }
 
 type request struct {
@@ -98,7 +101,7 @@ func StartSessionWithStorage(ctx context.Context, endpoint string, invite Invite
 	if verified == nil {
 		verified = make(map[string]string)
 	}
-	r := &replica{create: create, witnesses: make(map[string]witness), verifiedFiles: verified,
+	r := &replica{create: create, hasCompleteScene: create, witnesses: make(map[string]witness), verifiedFiles: verified,
 		handoffs: make(map[string]InitialReceipt), connections: make(map[string]bool)}
 	if err := r.merge(seed, nil); err != nil {
 		return nil, err
@@ -233,7 +236,7 @@ func (s *Session) accept(r *replica, event legacyEvent) error {
 		// Handoff forwards the complete known scene and its file references.
 		// Storage availability is checked separately by asset and export.
 		at := time.Now().UTC()
-		frame, err := r.native.broadcast(s.invite.aead, recipient, "SCENE_INIT", "", r.wire)
+		frame, err := r.native.broadcast(s.ctx, s.invite.aead, recipient, "SCENE_INIT", "", r.wire)
 		if err != nil {
 			return err
 		}
@@ -285,11 +288,12 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 			r.witnesses = witnesses
 			r.snapshot.Buffered = len(r.buffered)
 			r.buffered, r.bufferSize = nil, 0
-			r.ready, r.localOnly = true, false
+			r.ready, r.localOnly, r.hasCompleteScene = true, false, true
 			r.snapshot.Source, r.snapshot.State = "scene_init", "ready"
 			r.snapshot.Warning = ""
 		}
 	case "SCENE_UPDATE":
+		frame.observedAt = time.Now().UTC()
 		if !r.ready {
 			if len(r.buffered) >= 32 || r.bufferSize+size > 8<<20 {
 				return failure("LIMIT_EXCEEDED")
@@ -335,12 +339,11 @@ func mergeUpdate(s *scene, witnesses map[string]witness, frame sceneFrame) error
 		return err
 	}
 	if frame.Payload.SocketID != "" {
-		now := time.Now().UTC()
 		live := byID(s.wire)
 		for _, e := range frame.Payload.Elements {
 			received := token(e)
 			if received == token(live[id(e)]) && witnesses[id(e)].token != received {
-				witnesses[id(e)] = witness{received, frame.Payload.SocketID, now}
+				witnesses[id(e)] = witness{received, frame.Payload.SocketID, frame.observedAt}
 			}
 		}
 	}
@@ -381,10 +384,17 @@ func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
 	err := s.call(ctx, func(r *replica) error {
 		snapshot = r.snapshot
 		snapshot.Background = s.background
+		snapshot.HasCompleteScene = r.hasCompleteScene
 		snapshot.Members = slices.Clone(r.snapshot.Members)
 		snapshot.verifiedFiles = maps.Clone(r.verifiedFiles)
 		snapshot.Elements = make([]Element, 0, len(r.elements))
-		for _, e := range r.elements {
+		for i, e := range r.elements {
+			if string(e["index"]) != string(r.wire[i]["index"]) {
+				if snapshot.wireIndices == nil {
+					snapshot.wireIndices = make(map[string]json.RawMessage)
+				}
+				snapshot.wireIndices[id(e)] = slices.Clone(r.wire[i]["index"])
+			}
 			clone := make(Element, len(e))
 			for key, value := range e {
 				clone[key] = json.RawMessage(slices.Clone(value))
@@ -395,7 +405,7 @@ func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
 			}
 		}
 		// A complete peer is only established by a fresh leave check.
-		snapshot.LastCompleteCopy = len(r.elements) > 0
+		snapshot.LastCompleteCopy = r.hasCompleteScene && len(r.elements) > 0
 		if snapshot.LastCompleteCopy && snapshot.Warning == "" {
 			snapshot.Warning = "Export before leaving if this is the last complete replica."
 		}

@@ -97,13 +97,13 @@ func (s *service) layout(ctx context.Context, req request) response {
 		if _, err := os.Stat(file); err == nil {
 			return conflictIntent("Operation ID belongs to another submission.")
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return response{Code: "JOURNAL_UNAVAILABLE"}
+			return journalUnavailable(input.Operation)
 		}
 	}
 	if _, err := os.Stat(s.selectionPath(input.Operation)); err == nil {
 		return response{Code: "PREVIEW_REQUIRED", Message: "A selector was already offered this operation. Use a new operation ID for a fresh preview."}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return response{Code: "JOURNAL_UNAVAILABLE"}
+		return journalUnavailable(input.Operation)
 	}
 	view, err := s.session.Snapshot(ctx)
 	if err != nil {
@@ -136,7 +136,7 @@ func (s *service) layout(ctx context.Context, req request) response {
 		// the daemon cannot retry disclosure for this operation ID.
 		if err := privateWrite(s.selectionPath(input.Operation), []byte("selector-attempt\n")); err != nil {
 			delete(s.selections, input.Operation)
-			return response{Code: "JOURNAL_UNAVAILABLE"}
+			return journalUnavailable(input.Operation)
 		}
 	}
 	job.State = agentroom.StartSelection(ctx, set.Summaries(), options, time.Now(), s.decision)
@@ -218,7 +218,7 @@ func (s *service) finishSelection(ctx context.Context, job *selectionJob) respon
 	if job.State.Result.Choice != "" {
 		if err := s.saveChoice(job.Input, job.State.Result.Choice); err != nil {
 			delete(s.selections, job.Input.Operation)
-			return response{Code: "JOURNAL_UNAVAILABLE"}
+			return journalUnavailable(job.Input.Operation)
 		}
 	}
 	preview = preview.WithSelection(job.State.Result)

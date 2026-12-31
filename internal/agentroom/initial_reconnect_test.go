@@ -79,6 +79,7 @@ func TestNativeReconnectUsesOnlyObservedInitialAndUpdates(t *testing.T) {
 			if err := r.acceptScene(update, 100); err != nil {
 				t.Fatal(err)
 			}
+			updateAt := r.buffered[0].observedAt
 			initial := sceneFrame{Type: "SCENE_INIT", receipt: "observed-frame"}
 			initial.Payload.Elements = []Element{stale}
 			if err := r.acceptScene(initial, 100); err != nil {
@@ -90,7 +91,8 @@ func TestNativeReconnectUsesOnlyObservedInitialAndUpdates(t *testing.T) {
 			}
 			if test.ready {
 				if sceneRevision(r.wire) != sceneRevision([]Element{newer, deleted}) || len(r.witnesses) != 2 ||
-					r.initial.Scene == sceneRevision(r.wire) || len(r.buffered) != 0 {
+					r.initial.Scene == sceneRevision(r.wire) || len(r.buffered) != 0 || updateAt.IsZero() ||
+					!r.witnesses["node"].at.Equal(updateAt) {
 					t.Fatal("merged state must retain the tombstone and distinguish the untouched initial receipt")
 				}
 			} else if sceneRevision(r.wire) != retained || len(r.witnesses) != 0 || r.initial.Frame != "" || len(r.buffered) != 1 {
