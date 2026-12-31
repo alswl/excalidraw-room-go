@@ -229,20 +229,6 @@ func (s LayoutSet) Choice(id string) (Draft, bool) {
 	return Draft{}, false
 }
 
-// Stamp pins reusable choices to the exact candidate dependencies. A new
-// live revision requires fresh local validation even if its anchor still fits.
-func (s LayoutSet) Stamp() string {
-	if s.guard == nil {
-		return ""
-	}
-	fields := Element{}
-	for key, value := range s.guard.dependencies {
-		fields.set(key, value)
-	}
-	fields.set("", s.Summaries())
-	return token(fields)
-}
-
 func (s LayoutSet) Conflicts(snapshot Snapshot) []string {
 	if s.guard == nil {
 		return nil

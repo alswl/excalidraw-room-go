@@ -346,13 +346,16 @@ func TestNativeElbowReroute(t *testing.T) {
 	for _, test := range []struct {
 		name, fixed, nextFixed string
 		points                 [][]int
-		labelX, labelY         int
+		labelX                 float64
+		labelY                 int
 		staleLabel             bool
+		position               string
 	}{
-		{"sliding-leg", "null", "null", [][]int{{0, 0}, {60, 0}, {60, 80}, {158, 80}}, 176, 120, false},
+		{"sliding-leg", "null", "null", [][]int{{0, 0}, {60, 0}, {60, 80}, {158, 80}}, 176, 120, false, "null"},
+		{"fractional-label", "null", "null", [][]int{{0, 0}, {60, 0}, {60, 80}, {158, 80}}, 175.5, 80, false, "0.25"},
 		{"fixed-leg", `[{"index":2,"start":[80,0],"end":[80,100],"extension":"keep segment"}]`,
 			`[{"index":4,"start":[60,-20],"end":[60,80],"extension":"keep segment"}]`,
-			[][]int{{0, 0}, {30, 0}, {30, -20}, {60, -20}, {60, 80}, {158, 80}}, 161, 60, true},
+			[][]int{{0, 0}, {30, 0}, {30, -20}, {60, -20}, {60, 80}, {158, 80}}, 161, 60, true, "null"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := startNativePair(t, false)
@@ -374,9 +377,9 @@ func TestNativeElbowReroute(t *testing.T) {
 			    {"id":"label","type":"text","x":176,"y":110,"width":40,"height":20,"angle":0,
 			     "index":"a3","version":1,"versionNonce":104,"isDeleted":false,
 			     "containerId":"elbow","groupIds":[],"text":"Elbow","originalText":"Elbow",
-			     "fontSize":20,"fontFamily":5,"extension":"keep label"}
+			     "fontSize":20,"fontFamily":5,"extension":"keep label","labelPosition":%s}
 			  ],"files":{}
-			}`, test.fixed))
+			}`, test.fixed, test.position))
 			plan := p.preview("import", "import-elbow", map[string]any{"drawing": drawing})
 			p.apply(plan.Operation)
 			elbow, left, right, label := plan.Remapped.Elements["elbow"], plan.Remapped.Elements["left"], plan.Remapped.Elements["right"], plan.Remapped.Elements["label"]
@@ -419,7 +422,7 @@ func TestNativeElbowReroute(t *testing.T) {
 					t.Fatalf("move changed an unrelated or stationary element: %s", key)
 				}
 			}
-			t.Logf("peer verified world endpoints (136,90) and (294,170), path %v, label (%d,%d), fixed segments %s",
+			t.Logf("peer verified world endpoints (136,90) and (294,170), path %v, label (%g,%d), fixed segments %s",
 				test.points, test.labelX, test.labelY, test.nextFixed)
 
 			staged := move("stale-elbow-move", left, 10, 5)

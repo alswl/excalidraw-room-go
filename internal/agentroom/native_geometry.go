@@ -100,6 +100,11 @@ func (e *nativeEditor) transform(n NativeEdit, selected map[string]bool) error {
 				p[1] *= sy
 			}
 			next.set("points", points)
+			if field[bool](item, "elbowed") && present(item, "fixedSegments") {
+				if err := resizeElbowSegments(item, next, points); err != nil {
+					return err
+				}
+			}
 		}
 		setBounds(next, x, y, w*sx, h*sy)
 		if field[string](item, "type") == "arrow" && (boundID(item, "startBinding") != "" || boundID(item, "endBinding") != "") {

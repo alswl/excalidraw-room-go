@@ -2,10 +2,30 @@ package agentroom
 
 import (
 	"context"
+	"slices"
 	"time"
 )
 
 const initialReceiptLifetime = 2 * time.Minute
+
+// CompleteScene describes a ready replica for same-host leave checks.
+type CompleteScene struct {
+	Room       string   `json:"room_tag"`
+	Connection string   `json:"connection"`
+	Digest     string   `json:"scene_digest"`
+	Members    []string `json:"-"`
+}
+
+func (s *Session) CompleteScene(ctx context.Context) (CompleteScene, error) {
+	var result CompleteScene
+	err := s.call(ctx, func(r *replica) error {
+		if r.ready && r.snapshot.Connection != "" && slices.Contains(r.snapshot.Members, r.snapshot.Connection) {
+			result = CompleteScene{s.RoomTag(), r.snapshot.Connection, sceneRevision(r.wire), slices.Clone(r.snapshot.Members)}
+		}
+		return nil
+	})
+	return result, err
+}
 
 // InitialReceipt carries only local evidence about an existing native frame.
 // Its fields are never transmitted through the room.

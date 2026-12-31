@@ -47,6 +47,7 @@ changes when agreeing on the edit.
    newly created room can draw and export while independent evidence is
    pending. When the CLI reports unverified image storage, keep the original
    drawing and PNG locally and report the gap.
+   Use ordinary `leave` when a verified complete peer remains online.
 
 `NOOP` means the submitted plan requires zero edits. `OBSERVED` means a
 separate online participant saw the expected version, nonce and fields at the
@@ -95,7 +96,8 @@ live sessions.
 
 Use `layout` for an existing straight arrow. Review its local candidates
 before committing any edit. Default local placement makes no model
-request. When the user authorizes the current host to choose, request
+request. The CLI revalidates and reuses a saved position for the same intent
+while the position remains legal. When the user authorizes the current host to choose, request
 `--selector agent --host`. If the preview returns `awaiting_host`, read only
 the sanitized candidate offer for this decision. Return one listed ID
 through `choose` with the same challenge ID, or abstain. Use the resulting

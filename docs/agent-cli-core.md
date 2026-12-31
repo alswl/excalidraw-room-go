@@ -114,8 +114,10 @@ group configurations before sending a change.
 Keep one full replica online during each reconnect. `export` wraps the
 drawing in `.data`. Save that field to an `.excalidraw` file before leaving the
 last known complete replica. Membership alone does not establish a second
-complete copy. `leave` requires `--allow-last-copy` when the CLI cannot verify
-that another connected participant holds the current complete scene.
+complete copy. Ordinary `leave` can check a ready CLI in the same private
+socket directory for a matching full scene and current room connection.
+When there is no evidence of another complete copy, `leave` requires
+`--allow-last-copy`.
 A journal entry is scoped to its local session
 directory. After a lost commit reply, run `commit` with the original operation
 ID to recover its journaled result. The recovered result reports
@@ -534,6 +536,9 @@ SVG use the bounded CLI renderer. It reports approximations for typography,
 rough strokes, frame clipping and related presentation details. Original
 embedded bytes are kept in the native drawing and SVG data resource.
 PNG and SVG render the visible region of a valid native image crop.
+Room export on the session that opened the seed also keeps the seed's
+`viewBackgroundColor` in all three formats. Native scene messages carry
+elements and file references. Background settings remain local to the session.
 
 `storage-snapshot --storage-url API --invite FILE` explicitly reads the
 self-hosted API's encrypted stored scene. Its result is labeled
@@ -586,6 +591,12 @@ translation. Direct elbow transforms and specialized endpoint geometries
 still require a supported route. Browser parity and real provider checks
 remain separate.
 
+Resizing an unbound elbow scales its fixed segments with the matching
+path runs and preserves any extra segment fields. Explicit `labelPosition`
+values use fractional distance along the elbow path. Labels without this
+field use the native central vertex or segment midpoint. Direct transforms
+of bound elbows still require a supported route.
+
 ### Reproduce the index, intent and scene handoff fixes
 
 ```sh
@@ -620,6 +631,21 @@ without adding a write frame. A different preview using a consumed ID is
 rejected. An observed label change can report `semantic_satisfied: false`
 when the same intent requested a position that the CLI preserved.
 
+### Reproduce drawing and CLI review fixes
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -v -count=1 ./cmd/excalidraw-cli -run '^TestNative(Review|ElbowReroute)'
+```
+
+The fixtures verify fixed elbow segments and fractional label placement,
+reuse after a peer style edit, and reselection after an obstacle blocks the
+saved position. They also verify seeded backgrounds in live exports, plain
+leave after a complete local takeover, and the last-copy guard before
+takeover and after the original owner leaves. Ctrl-C and SIGTERM interrupt
+command, export and invitation input while the producing stream remains
+open. Flags that do not apply to the invoked command exit 2.
+
 ## Optional arrow-label selection
 
 `layout` previews a label on an existing straight native arrow. Provide
@@ -640,8 +666,10 @@ An optional `bounds` array supplies `[left, top, right, bottom]` in scene
 coordinates. Local selection uses deterministic positions and sends
 zero model requests. One legal candidate is selected locally and an
 empty set returns `NO_LEGAL_CANDIDATES` with reasons. A previously selected
-position can be reused when its intent, dependencies and legal candidates
-still match. A stable satisfied intent returns `NOOP` when committed.
+position can be reused for the same intent while it remains legal in a
+fresh local preview. Pure style changes can reuse a position without
+starting a selector. Commit still uses the new preview's exact dependency
+tokens. A stable satisfied intent returns `NOOP` when committed.
 
 ### Current Codex or Claude host
 

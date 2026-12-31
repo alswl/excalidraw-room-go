@@ -120,10 +120,38 @@ func elbowAxis(a, b point) int {
 	return -1
 }
 
-func elbowLabelCenter(arrow Element) (float64, float64, error) {
+func elbowLabelCenter(arrow, label Element) (float64, float64, error) {
 	path, err := elbowPath(arrow)
 	if err != nil {
 		return 0, 0, err
+	}
+	if present(label, "labelPosition") {
+		ratio := field[*float64](label, "labelPosition")
+		if ratio == nil || *ratio < 0 || *ratio > 1 {
+			return 0, 0, failure("UNSUPPORTED_BINDING")
+		}
+		if *ratio == 1 {
+			last := path[len(path)-1]
+			return last[0], last[1], nil
+		}
+		total := 0.0
+		segments := make([]float64, len(path)-1)
+		for i := range segments {
+			a, b := path[i], path[i+1]
+			segments[i] = math.Hypot(b[0]-a[0], b[1]-a[1])
+			total += segments[i]
+		}
+		distance := *ratio * total
+		for i, size := range segments {
+			if distance <= size {
+				a, b := path[i], path[i+1]
+				t := distance / size
+				return a[0] + (b[0]-a[0])*t, a[1] + (b[1]-a[1])*t, nil
+			}
+			distance -= size
+		}
+		last := path[len(path)-1]
+		return last[0], last[1], nil
 	}
 	// Native elbow labels sit at the central vertex or segment midpoint.
 	middle := len(path) / 2
@@ -133,6 +161,30 @@ func elbowLabelCenter(arrow Element) (float64, float64, error) {
 		p = point{(p[0] + q[0]) / 2, (p[1] + q[1]) / 2}
 	}
 	return p[0], p[1], nil
+}
+
+func resizeElbowSegments(before, after Element, points [][]float64) error {
+	path, err := elbowPath(before)
+	if err != nil {
+		return err
+	}
+	fixed := field[[]Element](before, "fixedSegments")
+	segments, ok := rebaseElbowSegments(fixed, path, path)
+	if fixed == nil || !ok {
+		return failure("UNSUPPORTED_BINDING")
+	}
+	for _, segment := range segments {
+		index := field[int](segment, "index")
+		if elbowAxis(point(points[index-1]), point(points[index])) < 0 {
+			return failure("UNSUPPORTED_BINDING")
+		}
+		segment.set("start", points[index-1])
+		segment.set("end", points[index])
+	}
+	if len(segments) != 0 {
+		after.set("fixedSegments", segments)
+	}
+	return nil
 }
 
 func validElbowRoute(path []point, startAxis, endAxis int, startDirection, endDirection float64, targets [2]Element) bool {

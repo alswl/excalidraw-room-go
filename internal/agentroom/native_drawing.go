@@ -427,7 +427,7 @@ func (e *nativeEditor) placeLabel(key string, parent Element) error {
 	if field[string](parent, "type") == "arrow" {
 		var err error
 		if field[bool](parent, "elbowed") {
-			x, y, err = elbowLabelCenter(parent)
+			x, y, err = elbowLabelCenter(parent, label)
 		} else {
 			x, y, err = arrowLabelCenter(parent, label)
 		}

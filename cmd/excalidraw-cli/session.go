@@ -6,14 +6,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
@@ -47,6 +46,8 @@ type request struct {
 
 type service struct {
 	session     *agentroom.Session
+	socket      string
+	departing   atomic.Bool
 	journal     string
 	mu          sync.Mutex
 	plans       map[string]agentroom.Plan
@@ -57,10 +58,16 @@ type service struct {
 
 func execute(ctx context.Context, args []string) int {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		if len(args) > 1 {
+			return argumentError("Help accepts no extra arguments.")
+		}
 		fmt.Print(helpText)
 		return 0
 	}
 	if args[0] == "--version" || args[0] == "version" {
+		if len(args) != 1 {
+			return argumentError("Version accepts no extra arguments.")
+		}
 		fmt.Printf("excalidraw-cli %s (%s)\n", version.Version, version.Commit)
 		return 0
 	}
@@ -92,35 +99,36 @@ func execute(ctx context.Context, args []string) int {
 		}
 		return 2
 	}
-	if flags.NArg() == 0 && args[0] == "export" && *socket == "" {
-		return exportLocal(*input, *format, *out, *previewFile)
+	if flags.NArg() != 0 {
+		return argumentError("Unexpected positional arguments.")
 	}
-	if *socket == "" || flags.NArg() != 0 {
-		return writeLocalError(os.Stderr, "Provide --socket and the command flags.")
+	if invalid := validateFlags(args[0], flags, *socket != ""); invalid != "" {
+		return argumentError(invalid)
+	}
+	if args[0] == "export" && *socket == "" {
+		return exportLocal(ctx, *input, *format, *out, *previewFile)
+	}
+	if *socket == "" {
+		return argumentError("Provide --socket and the command flags.")
 	}
 	policy := selectionFlags{Mode: *selector, Decision: *decision, Preview: *previewChoice, Host: *host, FallbackAgent: *fallback,
 		BudgetMS: *budget, DecisionMS: *decisionBudget, AgentMS: *agentBudget}
-	if args[0] != "layout" && policy != (selectionFlags{}) {
-		return writeLocalError(os.Stderr, "Selector flags apply only to layout previews.")
-	}
 	req := request{Command: args[0], After: *after, AllowLast: *allowLast, Selection: policy}
-	switch req.Command {
-	case "preview", "draw", "query", "intent", "commit", "readback", "verify", "asset", "edit", "undo", "import", "layout", "choose":
-		reader := io.Reader(os.Stdin)
-		if *input != "-" {
-			file, err := os.Open(*input)
-			if err != nil {
-				return writeLocalError(os.Stderr, "Cannot open the command input.")
-			}
-			defer func() { _ = file.Close() }()
-			reader = file
+	if takesJSON(req.Command) {
+		var err error
+		req.Input, err = readCommandJSON[json.RawMessage](ctx, *input)
+		if ctx.Err() != nil {
+			return writeLocalError(os.Stderr, "Command input was cancelled.")
 		}
-		if readJSON(reader, &req.Input) != nil {
+		if err != nil {
 			return writeLocalError(os.Stderr, "Provide a valid JSON command input.")
 		}
-	case "status", "members", "watch", "inspect", "export", "reconnect", "leave":
-	default:
-		return writeLocalError(os.Stderr, "Unknown command. See --help.")
+	} else {
+		switch req.Command {
+		case "status", "members", "watch", "inspect", "export", "reconnect", "leave":
+		default:
+			return argumentError("Unknown command. See --help.")
+		}
 	}
 	raw, err := exchangeLocal(ctx, *socket, req)
 	if err != nil {
@@ -219,9 +227,12 @@ func serve(parent context.Context, args []string) int {
 	if *create {
 		input = agentroom.NewInvite()
 	} else {
-		input, err = readInvite(*invitePath)
+		input, err = readInvite(parent, *invitePath)
 	}
 	if err != nil {
+		if parent.Err() != nil {
+			return writeLocalError(os.Stderr, "Invitation input was cancelled.")
+		}
 		return writeLocalError(os.Stderr, "Read the invitation from stdin or an owner-only regular file.")
 	}
 	invite, err := agentroom.ParseInvite(input)
@@ -286,7 +297,7 @@ func serve(parent context.Context, args []string) int {
 			return writeLocalError(os.Stderr, "Cannot create the private invitation file.")
 		}
 	}
-	server := &service{session: session, journal: journal, plans: make(map[string]agentroom.Plan),
+	server := &service{session: session, socket: *socket, journal: journal, plans: make(map[string]agentroom.Plan),
 		decision: agentroom.NewOpenAIDecision(func() string { return os.Getenv("OPENAI_API_KEY") })}
 	writeResponse(os.Stdout, response{Code: "OK", Message: "Local session is listening. Use status to check online readiness."})
 	var clients sync.WaitGroup
@@ -341,6 +352,10 @@ func (s *service) handle(ctx context.Context, req request) response {
 		return s.readback(ctx, req.Input)
 	case "initial-handoff-proof":
 		return s.initialHandoffProof(ctx, req.Input)
+	case "complete-scene-proof":
+		return s.completeSceneProof(ctx, req.Input)
+	case "leave":
+		return s.leave(ctx, req.AllowLast)
 	case "asset":
 		var assetRequest struct {
 			ID string `json:"file_id"`
@@ -384,7 +399,11 @@ func (s *service) handle(ctx context.Context, req request) response {
 	case "query":
 		return queryScene(status, req.Input)
 	case "export":
-		drawing := map[string]any{"type": "excalidraw", "version": 2, "elements": status.Elements, "appState": map[string]any{}, "files": map[string]any{}}
+		appState := make(map[string]string)
+		if status.Background != "" {
+			appState["viewBackgroundColor"] = status.Background
+		}
+		drawing := map[string]any{"type": "excalidraw", "version": 2, "elements": status.Elements, "appState": appState, "files": map[string]any{}}
 		files, err := s.session.ExportFiles(ctx, status)
 		if err != nil {
 			return response{Code: "UNCONFIRMED", Message: "Image bytes are unavailable for export (" + agentroom.Code(err) + ").", Data: drawing}
@@ -399,11 +418,6 @@ func (s *service) handle(ctx context.Context, req request) response {
 	case "status":
 		status.Elements = nil
 		return response{Code: "OK", Data: status}
-	case "leave":
-		if !req.AllowLast && status.LastCompleteCopy {
-			return response{Code: "LAST_COMPLETE_COPY", Message: "Export before leaving. Use --allow-last-copy to accept possible loss."}
-		}
-		return response{Code: "OK"}
 	default:
 		return response{Code: "UNKNOWN_COMMAND"}
 	}
@@ -553,28 +567,6 @@ func privateWrite(path string, payload []byte) error {
 	err = errors.Join(err, file.Sync(), file.Close())
 	written = err == nil
 	return err
-}
-
-func readInvite(path string) (string, error) {
-	reader := io.Reader(os.Stdin)
-	if path != "-" {
-		file, err := os.Open(path)
-		if err != nil {
-			return "", err
-		}
-		defer func() { _ = file.Close() }()
-		info, err := file.Stat()
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-			return "", errors.New("invitation permissions")
-		}
-		reader = file
-	}
-	data, err := io.ReadAll(io.LimitReader(reader, 4097))
-	defer clear(data)
-	if err != nil || len(data) > 4096 {
-		return "", errors.New("invitation size")
-	}
-	return strings.TrimSpace(string(data)), nil
 }
 
 func (s *service) stage(ctx context.Context, draft agentroom.Draft) response {

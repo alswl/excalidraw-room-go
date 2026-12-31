@@ -11,21 +11,15 @@ import (
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
 )
 
-func exportLocal(source, format, output string, preview bool) int {
+func exportLocal(ctx context.Context, source, format, output string, preview bool) int {
 	if output == "" || (format != "excalidraw" && format != "png" && format != "svg") {
 		return writeLocalError(os.Stderr, "Provide --output and use the excalidraw, png, or svg format.")
 	}
-	reader := os.Stdin
-	if source != "-" {
-		file, err := os.Open(source)
-		if err != nil {
-			return writeLocalError(os.Stderr, "Cannot read the drawing file.")
-		}
-		defer func() { _ = file.Close() }()
-		reader = file
+	input, err := readCommandJSON[json.RawMessage](ctx, source)
+	if ctx.Err() != nil {
+		return writeLocalError(os.Stderr, "Drawing input was cancelled.")
 	}
-	var input json.RawMessage
-	if err := readJSON(reader, &input); err != nil {
+	if err != nil {
 		return writeResponse(os.Stdout, response{Code: "INVALID_DRAWING"})
 	}
 	return saveDrawing(input, format, output, preview)
@@ -80,8 +74,11 @@ func storageSnapshot(ctx context.Context, args []string) int {
 	if flags.NArg() != 0 || *source == "" || *base == "" {
 		return writeLocalError(os.Stderr, "Provide --storage-url and --invite to read the stored scene.")
 	}
-	raw, err := readInvite(*source)
+	raw, err := readInvite(ctx, *source)
 	if err != nil {
+		if ctx.Err() != nil {
+			return writeLocalError(os.Stderr, "Invitation input was cancelled.")
+		}
 		return writeLocalError(os.Stderr, "Read the invitation from stdin or an owner-only regular file.")
 	}
 	invite, err := agentroom.ParseInvite(raw)

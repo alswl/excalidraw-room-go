@@ -125,7 +125,7 @@ func (s *service) layout(ctx context.Context, req request) response {
 		job.State.Result = agentroom.SelectionResult{Selector: "local"}
 		return s.finishSelection(ctx, job)
 	}
-	if choice := s.cachedChoice(input, set.Stamp()); choice != "" {
+	if choice := s.cachedChoice(input); choice != "" {
 		if _, legal := set.Choice(choice); legal {
 			job.State.Result = agentroom.SelectionResult{Selector: "reused", Choice: choice}
 			return s.finishSelection(ctx, job)
@@ -216,7 +216,7 @@ func (s *service) finishSelection(ctx context.Context, job *selectionJob) respon
 		return response{Code: "PLAN_LIMIT"}
 	}
 	if job.State.Result.Choice != "" {
-		if err := s.saveChoice(job.Input, job.Set.Stamp(), job.State.Result.Choice); err != nil {
+		if err := s.saveChoice(job.Input, job.State.Result.Choice); err != nil {
 			delete(s.selections, job.Input.Operation)
 			return response{Code: "JOURNAL_UNAVAILABLE"}
 		}
@@ -253,25 +253,24 @@ func (s *service) choicePath(request agentroom.LayoutRequest) string {
 }
 
 type savedChoice struct {
-	Stamp string `json:"dependency_stamp"`
-	ID    string `json:"candidate_id"`
+	ID string `json:"candidate_id"`
 }
 
-func (s *service) cachedChoice(request agentroom.LayoutRequest, stamp string) string {
+func (s *service) cachedChoice(request agentroom.LayoutRequest) string {
 	file, err := os.Open(s.choicePath(request))
 	if err != nil {
 		return ""
 	}
 	defer func() { _ = file.Close() }()
 	var choice savedChoice
-	if readJSON(file, &choice) != nil || choice.Stamp != stamp {
+	if readJSON(file, &choice) != nil {
 		return ""
 	}
 	return choice.ID
 }
 
-func (s *service) saveChoice(request agentroom.LayoutRequest, stamp, choice string) error {
-	data, err := json.Marshal(savedChoice{stamp, choice})
+func (s *service) saveChoice(request agentroom.LayoutRequest, choice string) error {
+	data, err := json.Marshal(savedChoice{choice})
 	if err != nil {
 		return err
 	}

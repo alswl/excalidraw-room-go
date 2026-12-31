@@ -20,6 +20,7 @@ type Snapshot struct {
 	Warning          string    `json:"warning,omitempty"`
 	LastCompleteCopy bool      `json:"last_known_complete_copy"`
 	UnverifiedImages []string  `json:"unverified_image_ids,omitempty"`
+	Background       string    `json:"-"`
 	verifiedFiles    map[string]string
 }
 
@@ -56,13 +57,14 @@ type request struct {
 // Session owns one relay connection and serializes incoming frames and local
 // commands. Reconnect starts with a fresh online replica.
 type Session struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	endpoint string
-	storage  *HTTPStorage
-	invite   Invite
-	requests chan request
-	done     chan struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
+	endpoint   string
+	storage    *HTTPStorage
+	invite     Invite
+	background string
+	requests   chan request
+	done       chan struct{}
 }
 
 func StartSession(ctx context.Context, endpoint string, invite Invite, create bool, seed []Element) (*Session, error) {
@@ -109,7 +111,8 @@ func StartSessionWithStorage(ctx context.Context, endpoint string, invite Invite
 		cancel()
 		return nil, err
 	}
-	s := &Session{ctx: ctx, cancel: cancel, endpoint: endpoint, storage: storage, invite: invite, requests: make(chan request), done: make(chan struct{})}
+	s := &Session{ctx: ctx, cancel: cancel, endpoint: endpoint, storage: storage, invite: invite,
+		background: field[string](source.AppState, "viewBackgroundColor"), requests: make(chan request), done: make(chan struct{})}
 	r.native = conn
 	r.snapshot.State = "connecting"
 	go s.run(r)
@@ -377,6 +380,7 @@ func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
 	var snapshot Snapshot
 	err := s.call(ctx, func(r *replica) error {
 		snapshot = r.snapshot
+		snapshot.Background = s.background
 		snapshot.Members = slices.Clone(r.snapshot.Members)
 		snapshot.verifiedFiles = maps.Clone(r.verifiedFiles)
 		snapshot.Elements = make([]Element, 0, len(r.elements))
