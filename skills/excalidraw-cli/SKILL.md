@@ -55,3 +55,10 @@ intent, use `verify` against the other participant's private live socket
 before using that operation as a verified baseline. If an old position
 declaration returns `NOOP` with preserved fields, report the retained human
 position. Keep the same operation ID when checking an uncertain result.
+
+When seeding a new room with embedded images, configure both participants
+with the existing self-hosted HTTP storage API via `--storage-url`. Keep
+the original drawing file. After `ready`, query the live image reference and
+run `asset` on the other participant with that file ID. Compare the reported
+SHA-256 with the original image bytes. Record the scene reference, storage
+readback and any browser visibility check as separate evidence.

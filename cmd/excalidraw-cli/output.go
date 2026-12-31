@@ -33,6 +33,13 @@ func exitCode(code string) int {
 }
 
 func writeResponse(out io.Writer, result response) int {
+	if result.Code == "CONFLICT" {
+		const reread = "Reread the affected elements with inspect or query, then preview again with a new operation ID."
+		if result.Message != "" {
+			result.Message += " "
+		}
+		result.Message += reread
+	}
 	if err := json.NewEncoder(out).Encode(result); err != nil {
 		return 1
 	}

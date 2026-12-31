@@ -270,3 +270,87 @@ The manual edits in this run come from the second CLI. Browser-originated
 edits, browser/archive rendering and online PNG storage remain separate
 verification work. Selector-in-flight behavior and reuse of an evaluated
 candidate require the optional selection slice.
+
+## Seed a room with original image files
+
+For the self-hosted HTTP storage profile, pass the API base used by the
+browser, including its prefix. A direct service commonly uses
+`http://127.0.0.1:8081/api/v2`. A deployment with a reverse proxy can use a
+base such as `https://drawing.example/storage/api/v2`. Use HTTPS or a
+numeric loopback HTTP address. The relay URL and the storage API base are
+separate CLI inputs. The compatibility targets are the
+[HTTP browser implementation](https://github.com/alswl/excalidraw/blob/704168cd6d1759b6393c827e2182dad71a2ac5ac/excalidraw-app/data/httpStorage.ts)
+and the
+[self-hosted file controller](https://github.com/alswl/excalidraw-storage-backend/blob/2c725040923a7ad8e60480d875792ca36f17ad33/src/files/files.controller.ts).
+
+Start A with a drawing whose live image elements reference the original
+embedded PNG or JPEG entries in its `files` map. Start B after A has printed
+`OK` and written the private invitation.
+
+```sh
+"$work/cli" serve --socket "$work/a.sock" --relay http://127.0.0.1:3002 \
+  --storage-url http://127.0.0.1:8081/api/v2 \
+  --create --invite-out "$work/invite" --seed original.excalidraw &
+# After the invite file is present and A is ready:
+"$work/cli" serve --socket "$work/b.sock" --relay http://127.0.0.1:3002 \
+  --storage-url http://127.0.0.1:8081/api/v2 --invite "$work/invite" &
+```
+
+For each referenced file, the creator validates the raster, checks a fresh
+random ID for absence, performs a single encrypted PUT, then cold-reads the
+file. The authenticated ID, MIME type and original bytes must match. Only
+then does the client join the relay with the image marked saved and the
+reference rewritten to the verified storage ID. The drawing file on disk
+keeps its original ID and bytes. The existing storage service uses an
+unconditional PUT. Fresh IDs and the absence check avoid knowingly replacing
+a file. A failed multi-file seed can leave an encrypted upload in storage,
+and the CLI stops without publishing any of that seed's references.
+
+After both sessions show `ready`, inspect the image element's `fileId` on B.
+Pass that ID to `asset` on each participant. This command requires a live
+image reference and performs a fresh authenticated GET. It returns the
+native file ID, referencing element IDs, MIME type, byte count and SHA-256
+over the original raster. The independent file read and the scene reference
+do not establish actual browser visibility.
+
+```sh
+printf '%s\n' '{"file_id":"FILE_ID_FROM_INSPECT"}' |
+  "$work/cli" asset --socket "$work/b.sock"
+"$work/cli" export --socket "$work/a.sock" | jq '.data' > "$work/roundtrip.excalidraw"
+```
+
+Export includes the cold-read file records in `.data.files`. Check the
+command's exit code before treating the export as complete. With missing
+image bytes, export returns `UNCONFIRMED`. Before a participant answers an
+initial-scene request with image references, it checks the referenced files
+through the configured API.
+
+### Product rerun for FR-007 and A01
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
+  -run '^Test(NativeTwoCLIs|NativeImage|StorageReadback)'
+```
+
+The stale submission test replays a previously previewed edit after a
+different participant moves its dependency. The baseline `632cbfb`
+returned exit 5, the conflicting IDs and zero write frames with an empty
+message. The updated CLI returns the same conflict and instructs the caller
+to reread using `inspect` or `query` before previewing a new operation.
+
+The PNG test uses the same unchanged Go relay and two CLI processes as the
+scene-only test. It cold-reads the same live native reference on both
+participants before and after staggered reconnect. The original 9,001 bytes
+from `public/test64.png` retain SHA-256
+`c26e483d464cc792f55a661d5379cd72ef534e9666b0115dd9e5d9277076841d`.
+The export retains byte-for-byte PNG fidelity. Missing, corrupted and
+different authenticated storage bytes prevent publication.
+
+By default the test uses a loopback fixture implementing the pinned file
+API. Set `EXCALIDRAW_TEST_STORAGE_URL` to the compatible API base for an
+authorized disposable storage instance to rerun `TestNativeImageRoom`
+against that service. The test writes an encrypted fixture PNG under a fresh
+random ID and leaves it in that instance. The product run used the HTTP
+fixture. Running the deployed storage service and observing browser canvas
+visibility remain separate verification steps.

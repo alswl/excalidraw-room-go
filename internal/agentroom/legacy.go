@@ -292,11 +292,18 @@ type legacyConnection struct {
 	failures chan error
 }
 
-func startConnection(parent context.Context, endpoint, room string) (*legacyConnection, error) {
+func validateRelay(endpoint string) error {
 	u, err := url.Parse(endpoint)
 	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") ||
 		u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return nil, failure("INVALID_RELAY")
+		return failure("INVALID_RELAY")
+	}
+	return nil
+}
+
+func startConnection(parent context.Context, endpoint, room string) (*legacyConnection, error) {
+	if err := validateRelay(endpoint); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
 	c := &legacyConnection{cancel: cancel, incoming: make(chan legacyEvent, 16), failures: make(chan error, 1)}

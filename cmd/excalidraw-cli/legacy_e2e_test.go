@@ -26,8 +26,9 @@ import (
 )
 
 type commandResult struct {
-	Code string          `json:"code"`
-	Data json.RawMessage `json:"data"`
+	Code    string          `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data"`
 }
 
 type inspected struct {
@@ -36,6 +37,11 @@ type inspected struct {
 }
 
 func TestNativeTwoCLIs(t *testing.T) {
+	testNativeDrawingLoop(t, false)
+}
+
+func testNativeDrawingLoop(t *testing.T, withImage bool) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("requires Unix domain sockets")
 	}
@@ -53,14 +59,43 @@ func TestNativeTwoCLIs(t *testing.T) {
 	t.Cleanup(func() { _ = relay.Close(); httpServer.Close() })
 	invite := filepath.Join(temp, "invite")
 	seed := filepath.Join("testdata", "native-loop.excalidraw")
-	a := startParticipant(t, ctx, binary, httpServer.URL, temp, "a", "--create", "--invite-out", invite, "--seed", seed)
+	var storageURL string
+	var storageFixture *fileAPIFixture
+	if withImage {
+		storageURL = os.Getenv("EXCALIDRAW_TEST_STORAGE_URL")
+		if storageURL == "" {
+			storageFixture = startFileAPIFixture(t, "")
+			storageURL = storageFixture.server.URL + "/api/v2"
+		}
+		seed = makeImageSeed(t, temp)
+	}
+	aArgs := []string{"--create", "--invite-out", invite, "--seed", seed}
+	bArgs := []string{"--invite", invite}
+	if withImage {
+		aArgs = append(aArgs, "--storage-url", storageURL)
+		bArgs = append(bArgs, "--storage-url", storageURL)
+	}
+	a := startParticipant(t, ctx, binary, httpServer.URL, temp, "a", aArgs...)
 	a.checkReady("explicit_new_room", 1)
-	b := startParticipant(t, ctx, binary, httpServer.URL, temp, "b", "--invite", invite)
+	b := startParticipant(t, ctx, binary, httpServer.URL, temp, "b", bArgs...)
 	b.checkReady("scene_init", 2)
 	a.checkReady("explicit_new_room", 2)
 	original := b.inspect()
-	if len(original.Snapshot.Elements) != 2 {
+	wantElements := 2
+	var fileID string
+	if withImage {
+		wantElements++
+	}
+	if len(original.Snapshot.Elements) != wantElements {
 		t.Fatal("seeded fixture did not arrive on B")
+	}
+	if withImage {
+		fileID = decode[string](t, elementField(original, "original-png", "fileId"))
+		if fileID == "fixture-png" || len(fileID) != 40 {
+			t.Fatalf("expected a fresh native storage ID, got %q", fileID)
+		}
+		checkNativeImageBytes(t, a, fileID)
+		checkNativeImageBytes(t, b, fileID)
 	}
 
 	a.apply(b, agentroom.Drawing{Operation: "nodes-a", Kind: "nodes", Nodes: []agentroom.Node{
@@ -120,9 +155,13 @@ func TestNativeTwoCLIs(t *testing.T) {
 	peerY := 235.0
 	peerMove.Y = &peerY
 	b.apply(a, peerMove)
-	if got := a.command("commit", 5, map[string]string{"operation_id": move.Operation}).Code; got != "CONFLICT" {
-		t.Fatalf("stale commit: %s", got)
+	stale := a.command("commit", 5, map[string]string{"operation_id": move.Operation})
+	outcome := decode[agentroom.Outcome](t, stale.Data)
+	if stale.Code != "CONFLICT" || !slices.Contains(outcome.Conflicts, "ingress") ||
+		!strings.Contains(strings.ToLower(stale.Message), "reread") || outcome.Frames != 0 {
+		t.Fatalf("stale commit: code=%s message=%q data=%s", stale.Code, stale.Message, stale.Data)
 	}
+	t.Logf("stale commit exit 5: conflict_ids=%v write_frames=%d message=%q", outcome.Conflicts, outcome.Frames, stale.Message)
 	expected := a.inspect()
 	if expected.Snapshot.WriteFrames != 2 {
 		t.Fatal("stale commit sent a write frame")
@@ -135,6 +174,12 @@ func TestNativeTwoCLIs(t *testing.T) {
 		if before == after.Connection || !reflect.DeepEqual(peer.inspect().Depends, expected.Depends) {
 			t.Fatal("staggered reconnect lost the scene or reused a connection ID")
 		}
+		if withImage {
+			checkNativeImageBytes(t, peer, fileID)
+		}
+	}
+	if withImage {
+		checkNativeImageExport(t, a, fileID)
 	}
 	b.command("leave", 0, nil)
 	a.checkReady("scene_init", 1)

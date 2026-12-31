@@ -3,6 +3,7 @@ package agentroom
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"time"
 )
@@ -18,6 +19,7 @@ type Snapshot struct {
 	WriteFrames      uint64    `json:"write_frames"`
 	Warning          string    `json:"warning,omitempty"`
 	UnverifiedImages []string  `json:"unverified_image_ids,omitempty"`
+	verifiedFiles    map[string]string
 }
 
 type witness struct {
@@ -29,13 +31,14 @@ type witness struct {
 type replica struct {
 	native *legacyConnection
 	scene
-	snapshot   Snapshot
-	ready      bool
-	create     bool
-	localOnly  bool
-	witnesses  map[string]witness
-	buffered   []sceneFrame
-	bufferSize int
+	snapshot      Snapshot
+	ready         bool
+	create        bool
+	localOnly     bool
+	witnesses     map[string]witness
+	buffered      []sceneFrame
+	bufferSize    int
+	verifiedFiles map[string]string
 }
 
 type request struct {
@@ -50,12 +53,21 @@ type Session struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	endpoint string
+	storage  *HTTPStorage
 	invite   Invite
 	requests chan request
 	done     chan struct{}
 }
 
 func StartSession(ctx context.Context, endpoint string, invite Invite, create bool, seed []Element) (*Session, error) {
+	return StartSessionWithStorage(ctx, endpoint, invite, create, SeedDrawing{Elements: seed}, nil)
+}
+
+func StartSessionWithStorage(ctx context.Context, endpoint string, invite Invite, create bool, source SeedDrawing, storage *HTTPStorage) (*Session, error) {
+	seed := source.Elements
+	if err := validateRelay(endpoint); err != nil {
+		return nil, err
+	}
 	if seed == nil {
 		seed = []Element{}
 	}
@@ -70,20 +82,29 @@ func StartSession(ctx context.Context, endpoint string, invite Invite, create bo
 			return nil, err
 		}
 	}
+	seed, verified, err := uploadSeedFiles(ctx, invite, source, storage)
+	if err != nil {
+		return nil, err
+	}
+	if seed == nil {
+		seed = []Element{}
+	}
+	if verified == nil {
+		verified = make(map[string]string)
+	}
+	r := &replica{create: create, witnesses: make(map[string]witness), verifiedFiles: verified}
+	if err := r.merge(seed, nil); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	conn, err := startConnection(ctx, endpoint, invite.room)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	s := &Session{ctx: ctx, cancel: cancel, endpoint: endpoint, invite: invite, requests: make(chan request), done: make(chan struct{})}
-	r := &replica{native: conn, create: create, witnesses: make(map[string]witness)}
+	s := &Session{ctx: ctx, cancel: cancel, endpoint: endpoint, storage: storage, invite: invite, requests: make(chan request), done: make(chan struct{})}
+	r.native = conn
 	r.snapshot.State = "connecting"
-	if err := r.merge(seed, nil); err != nil {
-		conn.close()
-		cancel()
-		return nil, err
-	}
 	go s.run(r)
 	return s, nil
 }
@@ -198,6 +219,19 @@ func (s *Session) accept(r *replica, event legacyEvent) error {
 		if !ok || recipient == "" || recipient == self {
 			return failure("INVALID_RECIPIENT")
 		}
+		refs, err := imageReferences(r.elements)
+		if err == nil {
+			var verified map[string]string
+			_, verified, err = s.coldFiles(s.ctx, refs, r.verifiedFiles)
+			if err == nil {
+				maps.Copy(r.verifiedFiles, verified)
+			}
+		}
+		if err != nil {
+			r.snapshot.Warning = Code(err)
+			break
+		}
+		r.snapshot.Warning = ""
 		if err := r.native.broadcast(s.invite.aead, recipient, "SCENE_INIT", "", r.elements); err != nil {
 			return err
 		}
@@ -317,6 +351,7 @@ func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
 	err := s.call(ctx, func(r *replica) error {
 		snapshot = r.snapshot
 		snapshot.Members = slices.Clone(r.snapshot.Members)
+		snapshot.verifiedFiles = maps.Clone(r.verifiedFiles)
 		snapshot.Elements = make([]Element, 0, len(r.elements))
 		for _, e := range r.elements {
 			clone := make(Element, len(e))
@@ -324,7 +359,7 @@ func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
 				clone[key] = json.RawMessage(slices.Clone(value))
 			}
 			snapshot.Elements = append(snapshot.Elements, clone)
-			if field[string](e, "type") == "image" && !field[bool](e, "isDeleted") {
+			if field[string](e, "type") == "image" && !field[bool](e, "isDeleted") && r.verifiedFiles[field[string](e, "fileId")] == "" {
 				snapshot.UnverifiedImages = append(snapshot.UnverifiedImages, id(e))
 			}
 		}

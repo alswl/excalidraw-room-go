@@ -401,9 +401,6 @@ func validateDrawingBounds(element Element) error {
 func checkSeed(seed []Element) error {
 	changes := make([]Edit, 0, len(seed))
 	for _, e := range seed {
-		if field[string](e, "type") == "image" && !field[bool](e, "isDeleted") {
-			return failure("IMAGE_STORAGE_UNVERIFIED")
-		}
 		changes = append(changes, Edit{ID: id(e)})
 	}
 	return checkPlannedScene(byID(seed), changes)

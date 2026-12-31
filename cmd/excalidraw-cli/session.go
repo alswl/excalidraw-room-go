@@ -26,11 +26,11 @@ const helpText = `excalidraw-cli keeps an independent native room session for ea
 
   excalidraw-cli --version
   excalidraw-cli serve --socket PATH --relay URL --invite FILE
-  excalidraw-cli serve --socket PATH --relay URL --create --invite-out FILE [--seed FILE]
+  excalidraw-cli serve --socket PATH --relay URL --create --invite-out FILE [--seed FILE] [--storage-url URL]
   excalidraw-cli COMMAND --socket PATH [--input FILE]
 
 Use --invite - for a secret on stdin. Session socket directories must be private.
-Commands: status, members, watch, inspect, query, draw, preview, intent, commit, readback, verify, export,
+Commands: status, members, watch, inspect, query, draw, preview, intent, commit, readback, verify, asset, export,
           reconnect, leave. JSON input defaults to stdin where required.
 Watch accepts --after REVISION. Use leave --allow-last-copy to leave a sole replica.
 `
@@ -78,7 +78,7 @@ func execute(ctx context.Context, args []string) int {
 	}
 	req := request{Command: args[0], After: *after, AllowLast: *allowLast}
 	switch req.Command {
-	case "preview", "draw", "query", "intent", "commit", "readback", "verify":
+	case "preview", "draw", "query", "intent", "commit", "readback", "verify", "asset":
 		reader := io.Reader(os.Stdin)
 		if *input != "-" {
 			file, err := os.Open(*input)
@@ -149,6 +149,7 @@ func serve(parent context.Context, args []string) int {
 	invitePath := flags.String("invite", "", "Private invitation file or stdin")
 	inviteOut := flags.String("invite-out", "", "New private file for the generated invitation")
 	seedPath := flags.String("seed", "", "Native drawing file for a newly created room")
+	storageURL := flags.String("storage-url", "", "Self-hosted HTTP storage API base, including its prefix")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -173,22 +174,31 @@ func serve(parent context.Context, args []string) int {
 	if err != nil {
 		return writeResponse(os.Stdout, responseError(err))
 	}
-	var seed []agentroom.Element
+	var storage *agentroom.HTTPStorage
+	if *storageURL != "" {
+		storage, err = agentroom.NewHTTPStorage(*storageURL)
+		if err != nil {
+			return writeResponse(os.Stdout, responseError(err))
+		}
+	}
+	if *create {
+		if _, err := os.Lstat(*inviteOut); !errors.Is(err, os.ErrNotExist) {
+			return writeLocalError(os.Stderr, "Choose a new private invitation path.")
+		}
+	}
+	var seed agentroom.SeedDrawing
 	if *seedPath != "" {
 		file, err := os.Open(*seedPath)
 		if err != nil {
 			return writeLocalError(os.Stderr, "Cannot read the seed drawing.")
 		}
-		var source struct {
-			Elements []agentroom.Element `json:"elements"`
-		}
-		err = readJSON(file, &source)
+		err = readJSON(file, &seed)
 		_ = file.Close()
-		if err != nil || source.Elements == nil {
+		if err != nil || seed.Elements == nil {
 			return writeLocalError(os.Stderr, "Provide a drawing with an elements array.")
 		}
-		seed = source.Elements
 	}
+
 	journal := *socket + ".operations"
 	if err := os.Mkdir(journal, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return writeLocalError(os.Stderr, "Cannot create the operation journal.")
@@ -208,9 +218,13 @@ func serve(parent context.Context, args []string) int {
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
-	session, err := agentroom.StartSession(ctx, *relay, invite, *create, seed)
+	session, err := agentroom.StartSessionWithStorage(ctx, *relay, invite, *create, seed, storage)
 	if err != nil {
-		return writeResponse(os.Stdout, responseError(err))
+		result := responseError(err)
+		if result.Code == "IMAGE_STORAGE_UNVERIFIED" {
+			result.Message = "Configure --storage-url with the compatible self-hosted HTTP API base to seed image references."
+		}
+		return writeResponse(os.Stdout, result)
 	}
 	defer session.Close()
 	if *create {
@@ -301,6 +315,18 @@ func (s *service) handle(ctx context.Context, req request) response {
 			return responseError(err)
 		}
 		return response{Code: result.Code, Data: result}
+	case "asset":
+		var assetRequest struct {
+			ID string `json:"file_id"`
+		}
+		if exactJSON(req.Input, &assetRequest) != nil || assetRequest.ID == "" {
+			return response{Code: "INVALID_INPUT", Message: "Provide a live image's file_id from inspect or query."}
+		}
+		evidence, err := s.session.ReadAsset(ctx, assetRequest.ID)
+		if err != nil {
+			return responseError(err)
+		}
+		return response{Code: "OK", Message: "Verified cold storage bytes for a live image reference.", Data: evidence}
 	case "reconnect":
 		if err := s.session.Reconnect(ctx); err != nil {
 			return responseError(err)
@@ -333,10 +359,17 @@ func (s *service) handle(ctx context.Context, req request) response {
 		return queryScene(status, req.Input)
 	case "export":
 		drawing := map[string]any{"type": "excalidraw", "version": 2, "elements": status.Elements, "appState": map[string]any{}, "files": map[string]any{}}
-		if len(status.UnverifiedImages) > 0 {
-			return response{Code: "UNCONFIRMED", Message: "This drawing export has image references with unverified bytes.", Data: drawing}
+		files, err := s.session.ExportFiles(ctx, status)
+		if err != nil {
+			return response{Code: "UNCONFIRMED", Message: "Image bytes are unavailable for export (" + agentroom.Code(err) + ").", Data: drawing}
 		}
-		return response{Code: "OK", Data: drawing}
+		drawing["files"] = files
+		encoded, err := json.Marshal(drawing)
+		if err != nil || len(encoded) > 8<<20-256 {
+			return response{Code: "LIMIT_EXCEEDED"}
+		}
+		return response{Code: "OK", Data: json.RawMessage(encoded)}
+
 	case "status":
 		status.Elements = nil
 		return response{Code: "OK", Data: status}
