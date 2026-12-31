@@ -2,10 +2,12 @@ package agentroom
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"image"
 	"image/color"
+	"io"
 	"math"
 	"slices"
 	"strings"
@@ -50,8 +52,8 @@ type ImageResult struct {
 
 const maxDrawingItems = 30000
 
-func Render(doc SeedDrawing, format string) ([]byte, ImageResult, error) {
-	d, err := buildDrawing(doc)
+func Render(ctx context.Context, doc SeedDrawing, format string) ([]byte, ImageResult, error) {
+	d, err := buildDrawing(ctx, doc)
 	if err != nil {
 		return nil, ImageResult{}, err
 	}
@@ -61,16 +63,20 @@ func Render(doc SeedDrawing, format string) ([]byte, ImageResult, error) {
 	}
 	switch format {
 	case "svg":
-		return renderSVG(d, size), size, nil
+		svg, err := renderSVG(ctx, d, size)
+		return svg, size, err
 	case "png":
-		png, err := renderPNG(d, size)
+		png, err := renderPNG(ctx, d, size)
 		return png, size, err
 	default:
 		return nil, ImageResult{}, failure("UNSUPPORTED_PROFILE")
 	}
 }
 
-func buildDrawing(doc SeedDrawing) (drawing, error) {
+func buildDrawing(ctx context.Context, doc SeedDrawing) (drawing, error) {
+	if err := ctx.Err(); err != nil {
+		return drawing{}, err
+	}
 	elements := doc.Elements
 	files := doc.Files
 	app := doc.AppState
@@ -81,10 +87,13 @@ func buildDrawing(doc SeedDrawing) (drawing, error) {
 	d := drawing{background: background}
 	cache := make(map[string]*renderAsset)
 	for _, element := range elements {
+		if err := ctx.Err(); err != nil {
+			return drawing{}, err
+		}
 		if field[bool](element, "isDeleted") {
 			continue
 		}
-		if err := d.addElement(element, files, cache); err != nil {
+		if err := d.addElement(ctx, element, files, cache); err != nil {
 			return drawing{}, err
 		}
 		if len(d.items) > maxDrawingItems {
@@ -98,6 +107,9 @@ func buildDrawing(doc SeedDrawing) (drawing, error) {
 	d.min = point{math.Inf(1), math.Inf(1)}
 	d.max = point{math.Inf(-1), math.Inf(-1)}
 	for _, item := range d.items {
+		if err := ctx.Err(); err != nil {
+			return drawing{}, err
+		}
 		padding := item.width/2 + 8
 		for _, p := range item.points {
 			d.min = point{min(d.min[0], p[0]-padding), min(d.min[1], p[1]-padding)}
@@ -113,7 +125,7 @@ func (d *drawing) note(note string) {
 	}
 }
 
-func (d *drawing) addElement(element Element, files map[string]Element, cache map[string]*renderAsset) error {
+func (d *drawing) addElement(ctx context.Context, element Element, files map[string]Element, cache map[string]*renderAsset) error {
 	x, y := field[float64](element, "x"), field[float64](element, "y")
 	w, h := field[float64](element, "width"), field[float64](element, "height")
 	if !validPosition(x, y) || w < 0 || h < 0 || w > 1e6 || h > 1e6 {
@@ -177,7 +189,7 @@ func (d *drawing) addElement(element Element, files map[string]Element, cache ma
 			d.note("Freehand paths use uniform stroke width.")
 		}
 	case "text":
-		if err := d.addText(element, x, y, cx, cy, sine, cosine, item.stroke); err != nil {
+		if err := d.addText(ctx, element, x, y, cx, cy, sine, cosine, item.stroke); err != nil {
 			return err
 		}
 		return nil
@@ -201,7 +213,7 @@ func (d *drawing) addElement(element Element, files map[string]Element, cache ma
 			if len(cache) >= 16 {
 				return failure("LIMIT_EXCEEDED")
 			}
-			asset, err = loadAsset(files[id], id)
+			asset, err = loadAsset(ctx, files[id], id)
 			if err != nil {
 				return err
 			}
@@ -336,17 +348,51 @@ func (d *drawing) addArrowHead(item drawItem, kind string, start bool) {
 	}
 }
 
-func loadAsset(record Element, id string) (*renderAsset, error) {
+func loadAsset(ctx context.Context, record Element, id string) (*renderAsset, error) {
 	if record == nil {
 		return nil, failure("RESOURCE_UNAVAILABLE")
 	}
-	file, err := parseImageFile(record, id)
+	file, err := parseImageFileContext(ctx, record, id)
 	if err != nil {
 		return nil, err
 	}
-	raster, _, err := image.Decode(bytes.NewReader(file.data))
+	raster, _, err := image.Decode(renderReader{ctx, bytes.NewReader(file.data)})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		return nil, failure("INVALID_IMAGE")
 	}
 	return &renderAsset{raster, field[string](record, "dataURL")}, nil
+}
+
+type renderReader struct {
+	ctx context.Context
+	in  *bytes.Reader
+}
+
+func (r renderReader) ReadByte() (byte, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.in.ReadByte()
+}
+
+func (r renderReader) Read(data []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.in.Read(data)
+}
+
+type renderWriter struct {
+	ctx context.Context
+	out io.Writer
+}
+
+func (w renderWriter) Write(data []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return w.out.Write(data)
 }

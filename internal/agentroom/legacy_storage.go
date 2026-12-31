@@ -82,6 +82,13 @@ func (file storedFile) evidence(imageIDs []string) AssetEvidence {
 }
 
 func parseImageFile(record Element, expectedID string) (storedFile, error) {
+	return parseImageFileContext(context.Background(), record, expectedID)
+}
+
+func parseImageFileContext(ctx context.Context, record Element, expectedID string) (storedFile, error) {
+	if err := ctx.Err(); err != nil {
+		return storedFile{}, err
+	}
 	if !roomPattern.MatchString(expectedID) || field[string](record, "id") != expectedID {
 		return storedFile{}, failure("INVALID_FILE_REFERENCE")
 	}
@@ -101,7 +108,10 @@ func parseImageFile(record Element, expectedID string) (storedFile, error) {
 	if err != nil || len(data) == 0 {
 		return storedFile{}, failure("INVALID_IMAGE")
 	}
-	config, format, err := image.DecodeConfig(bytes.NewReader(data))
+	config, format, err := image.DecodeConfig(renderReader{ctx, bytes.NewReader(data)})
+	if ctx.Err() != nil {
+		return storedFile{}, ctx.Err()
+	}
 	if err != nil || "image/"+format != mime {
 		return storedFile{}, failure("INVALID_IMAGE")
 	}
@@ -109,7 +119,11 @@ func parseImageFile(record Element, expectedID string) (storedFile, error) {
 		config.Width*config.Height > 8_000_000 {
 		return storedFile{}, failure("LIMIT_EXCEEDED")
 	}
-	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
+	_, _, err = image.Decode(renderReader{ctx, bytes.NewReader(data)})
+	if ctx.Err() != nil {
+		return storedFile{}, ctx.Err()
+	}
+	if err != nil {
 		return storedFile{}, failure("INVALID_IMAGE")
 	}
 	return storedFile{record, data}, nil

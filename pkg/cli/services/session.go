@@ -75,6 +75,9 @@ func RunClient(ctx context.Context, io common.Streams, command string, opts Clie
 		io.Progress("Checking image storage.")
 	}
 	raw, err := dal.ExchangeLocal(ctx, opts.Socket, req)
+	if command == "export" && ctx.Err() != nil {
+		return cancelledExport(io)
+	}
 	if err != nil {
 		if req.Command == "commit" && errors.Is(err, dal.ErrLocalReply) {
 			return unconfirmedCommitReply(io, req.Input)
@@ -93,7 +96,7 @@ func RunClient(ctx context.Context, io common.Streams, command string, opts Clie
 	}
 	if req.Command == "export" && (opts.Output != "" || opts.Stdout) {
 		if result.Code == "OK" {
-			return saveDrawing(io, result.Data, opts)
+			return saveDrawing(ctx, io, result.Data, opts)
 		}
 	}
 	if req.Command == "export" && (opts.Format != "excalidraw" || opts.Preview) && opts.Output == "" && !opts.Stdout {
@@ -115,9 +118,12 @@ func unconfirmedCommitReply(io common.Streams, raw json.RawMessage) int {
 }
 
 func Serve(parent context.Context, io common.Streams, opts ServeOptions) int {
-	if opts.Socket == "" || opts.Relay == "" || !dal.PrivateDirectory(filepath.Dir(opts.Socket)) ||
+	if opts.Socket == "" || opts.Relay == "" ||
 		(opts.Create && opts.InviteOut == "") || (!opts.Create && opts.Invite == "") {
-		return common.WriteLocalError(io.Err, "Provide --relay, a socket in a private directory, and either --invite or --create with --invite-out.")
+		return common.WriteUsageError(io.Err, "Provide --socket, --relay, and either --invite or --create with --invite-out.")
+	}
+	if !dal.PrivateDirectory(filepath.Dir(opts.Socket)) {
+		return common.WriteLocalError(io.Err, "Use a private directory for --socket.")
 	}
 	var input string
 	var err error

@@ -2,25 +2,36 @@ package agentroom
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"image/color"
 	"strings"
 )
 
-func renderSVG(d drawing, size ImageResult) []byte {
+func renderSVG(ctx context.Context, d drawing, size ImageResult) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var out bytes.Buffer
 	fmt.Fprintf(&out, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"%.4f %.4f %d %d\">\n",
 		size.Width, size.Height, d.min[0], d.min[1], size.Width, size.Height)
 	if len(d.labels) > 0 {
 		out.WriteString("<title>")
-		_ = xml.EscapeText(&out, []byte(strings.Join(d.labels, " / ")))
+		if err := xml.EscapeText(renderWriter{ctx, &out}, []byte(strings.Join(d.labels, " / "))); err != nil {
+			return nil, err
+		}
 		out.WriteString("</title>\n")
 	}
 	fmt.Fprintf(&out, "<rect x=\"%.4f\" y=\"%.4f\" width=\"%d\" height=\"%d\" %s/>\n", d.min[0], d.min[1], size.Width, size.Height, svgColor("fill", d.background))
 	for _, item := range d.items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if item.asset != nil {
-			writeSVGImage(&out, item)
+			if err := writeSVGImage(ctx, &out, item); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		out.WriteString("<path d=\"")
@@ -43,10 +54,13 @@ func renderSVG(d drawing, size ImageResult) []byte {
 		out.WriteString("/>\n")
 	}
 	out.WriteString("</svg>\n")
-	return out.Bytes()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
-func writeSVGImage(out *bytes.Buffer, item drawItem) {
+func writeSVGImage(ctx context.Context, out *bytes.Buffer, item drawItem) error {
 	p, q, r := item.points[0], item.points[1], item.points[3]
 	transform := fmt.Sprintf("opacity=\"%.4f\" transform=\"matrix(%.4f %.4f %.4f %.4f %.4f %.4f)\"",
 		float64(item.fill.A)/255, q[0]-p[0], q[1]-p[1], r[0]-p[0], r[1]-p[1], p[0], p[1])
@@ -60,12 +74,15 @@ func writeSVGImage(out *bytes.Buffer, item drawItem) {
 		out.WriteString(transform + " ")
 	}
 	out.WriteString("href=\"")
-	_ = xml.EscapeText(out, []byte(item.asset.url))
+	if err := xml.EscapeText(renderWriter{ctx, out}, []byte(item.asset.url)); err != nil {
+		return err
+	}
 	out.WriteString("\"/>")
 	if source != fullImage {
 		out.WriteString("</svg></g>")
 	}
 	out.WriteByte('\n')
+	return nil
 }
 
 func svgColor(name string, c color.NRGBA) string {

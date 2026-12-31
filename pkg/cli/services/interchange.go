@@ -23,10 +23,17 @@ func exportLocal(ctx context.Context, io common.Streams, opts ClientOptions) int
 	if err != nil {
 		return io.Render(common.Response{Code: "INVALID_DRAWING"})
 	}
-	return saveDrawing(io, input, opts)
+	return saveDrawing(ctx, io, input, opts)
 }
 
-func saveDrawing(io common.Streams, source json.RawMessage, opts ClientOptions) int {
+func cancelledExport(io common.Streams) int {
+	return common.WriteLocalError(io.Err, "Drawing export was cancelled.")
+}
+
+func saveDrawing(ctx context.Context, io common.Streams, source json.RawMessage, opts ClientOptions) int {
+	if ctx.Err() != nil {
+		return cancelledExport(io)
+	}
 	format, output := opts.Format, opts.Output
 	if format != "excalidraw" && format != "png" && format != "svg" {
 		return io.Render(common.Response{Code: "INVALID_FORMAT"})
@@ -37,29 +44,49 @@ func saveDrawing(io common.Streams, source json.RawMessage, opts ClientOptions) 
 		}
 	}
 	var drawing agentroom.SeedDrawing
-	if json.Unmarshal(source, &drawing) != nil || drawing.Elements == nil {
+	decodeErr := json.Unmarshal(source, &drawing)
+	if ctx.Err() != nil {
+		return cancelledExport(io)
+	}
+	if decodeErr != nil || drawing.Elements == nil {
 		return io.Render(common.Response{Code: "INVALID_DRAWING"})
 	}
-	if err := agentroom.CheckDrawingFiles(drawing); err != nil {
+	if err := agentroom.CheckDrawingFiles(ctx, drawing); err != nil {
+		if ctx.Err() != nil {
+			return cancelledExport(io)
+		}
 		return io.Render(responseError(err))
 	}
 	bytes := []byte(source)
 	var metadata agentroom.ImageResult
 	if format != "excalidraw" {
 		var err error
-		bytes, metadata, err = agentroom.Render(drawing, format)
+		io.Progress("Rendering the drawing.")
+		bytes, metadata, err = agentroom.Render(ctx, drawing, format)
+		if ctx.Err() != nil {
+			return cancelledExport(io)
+		}
 		if err != nil {
 			return io.Render(responseError(err))
 		}
 	}
+	if ctx.Err() != nil {
+		return cancelledExport(io)
+	}
 	if opts.Stdout && !opts.Preview {
-		if _, err := io.Out.Write(bytes); err != nil {
+		if err := dal.WriteExport(ctx, io.Out, bytes); err != nil {
+			if ctx.Err() != nil {
+				return cancelledExport(io)
+			}
 			return common.WriteLocalError(io.Err, "Cannot write the drawing to stdout.")
 		}
 		return 0
 	}
 	if !opts.Preview {
-		if err := dal.PrivateWrite(output, bytes); err != nil {
+		if err := dal.PublishExport(ctx, output, bytes); err != nil {
+			if ctx.Err() != nil {
+				return cancelledExport(io)
+			}
 			return common.WriteLocalError(io.Err, "Cannot write the drawing. Choose a new output file.")
 		}
 	}
@@ -73,7 +100,7 @@ func exportDirectoryExists(output string) bool {
 
 func StorageSnapshot(ctx context.Context, io common.Streams, base, source string) int {
 	if source == "" || base == "" {
-		return common.WriteLocalError(io.Err, "Provide --storage-url and --invite to read the stored scene.")
+		return common.WriteUsageError(io.Err, "Provide --storage-url and --invite to read the stored scene.")
 	}
 	raw, err := dal.ReadInvite(ctx, io.In, source)
 	if err != nil {

@@ -51,6 +51,11 @@ func WriteLocalError(out io.Writer, message string) int {
 	return 1
 }
 
+func WriteUsageError(out io.Writer, message string) int {
+	_, _ = fmt.Fprintln(out, message)
+	return 2
+}
+
 func ReadJSON(in io.Reader, destination any) error {
 	data, err := io.ReadAll(io.LimitReader(in, (8<<20)+1))
 	if err != nil || len(data) > 8<<20 || json.Unmarshal(data, destination) != nil {

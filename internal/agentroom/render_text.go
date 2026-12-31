@@ -1,6 +1,7 @@
 package agentroom
 
 import (
+	"context"
 	"image/color"
 	"strings"
 	"unicode"
@@ -38,7 +39,7 @@ var glyphs = map[rune][7]byte{
 	'\'': {4, 4, 8, 0, 0, 0, 0}, '"': {10, 10, 0, 0, 0, 0, 0},
 }
 
-func (d *drawing) addText(e Element, x, y, cx, cy, sine, cosine float64, ink color.NRGBA) error {
+func (d *drawing) addText(ctx context.Context, e Element, x, y, cx, cy, sine, cosine float64, ink color.NRGBA) error {
 	text := field[string](e, "text")
 	if len(text) > 4096 {
 		return failure("LIMIT_EXCEEDED")
@@ -72,6 +73,9 @@ func (d *drawing) addText(e Element, x, y, cx, cy, sine, cosine float64, ink col
 			origin += width - lineWidth
 		}
 		for col, char := range runes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			glyph, ok := glyphs[unicode.ToUpper(char)]
 			if !ok {
 				d.note("Some text characters use a visible replacement glyph.")

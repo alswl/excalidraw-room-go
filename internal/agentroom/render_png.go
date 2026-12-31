@@ -2,6 +2,7 @@ package agentroom
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/draw"
@@ -16,13 +17,27 @@ const rasterBudget = 100_000_000
 type rasterizer struct {
 	img  *image.RGBA
 	work int
+	ctx  context.Context
 }
 
-func renderPNG(d drawing, size ImageResult) ([]byte, error) {
+func renderPNG(ctx context.Context, d drawing, size ImageResult) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	canvas := image.NewRGBA(image.Rect(0, 0, size.Width*supersample, size.Height*supersample))
-	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(d.background), image.Point{}, draw.Src)
-	r := rasterizer{img: canvas}
+	background := image.NewUniform(d.background)
+	for y := 0; y < canvas.Bounds().Max.Y; y += 64 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		row := image.Rect(0, y, canvas.Bounds().Max.X, min(y+64, canvas.Bounds().Max.Y))
+		draw.Draw(canvas, row, background, image.Point{}, draw.Src)
+	}
+	r := rasterizer{img: canvas, ctx: ctx}
 	for _, item := range d.items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		points := make([]point, len(item.points))
 		for i, p := range item.points {
 			points[i] = point{(p[0] - d.min[0]) * supersample, (p[1] - d.min[1]) * supersample}
@@ -30,19 +45,22 @@ func renderPNG(d drawing, size ImageResult) ([]byte, error) {
 		switch {
 		case item.asset != nil:
 			if !r.paintImage(points, item.asset.image, item.source, item.fill.A) {
-				return nil, failure("LIMIT_EXCEEDED")
+				return nil, r.stopError()
 			}
 		default:
 			if item.closed && item.fill.A > 0 && !r.fill(points, item.fill) {
-				return nil, failure("LIMIT_EXCEEDED")
+				return nil, r.stopError()
 			}
 			if item.stroke.A > 0 && item.width > 0 && !r.stroke(points, item) {
-				return nil, failure("LIMIT_EXCEEDED")
+				return nil, r.stopError()
 			}
 		}
 	}
 	output := image.NewRGBA(image.Rect(0, 0, size.Width, size.Height))
 	for y := range size.Height {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		for x := range size.Width {
 			off := output.PixOffset(x, y)
 			p, q := canvas.PixOffset(2*x, 2*y), canvas.PixOffset(2*x, 2*y+1)
@@ -53,7 +71,10 @@ func renderPNG(d drawing, size ImageResult) ([]byte, error) {
 		}
 	}
 	var data bytes.Buffer
-	if err := png.Encode(&data, output); err != nil {
+	if err := png.Encode(renderWriter{ctx, &data}, output); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return data.Bytes(), nil
@@ -61,7 +82,14 @@ func renderPNG(d drawing, size ImageResult) ([]byte, error) {
 
 func (r *rasterizer) spend(amount int) bool {
 	r.work += amount
-	return r.work <= rasterBudget
+	return r.work <= rasterBudget && r.ctx.Err() == nil
+}
+
+func (r *rasterizer) stopError() error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	return failure("LIMIT_EXCEEDED")
 }
 
 func (r *rasterizer) fill(points []point, c color.NRGBA) bool {
@@ -78,6 +106,9 @@ func (r *rasterizer) fill(points []point, c color.NRGBA) bool {
 	}
 	hits := make([]float64, 0, len(points))
 	for y := top; y < bottom; y++ {
+		if r.ctx.Err() != nil {
+			return false
+		}
 		py := float64(y) + 0.5
 		hits = hits[:0]
 		previous := points[len(points)-1]
@@ -121,6 +152,9 @@ func (r *rasterizer) stroke(points []point, item drawItem) bool {
 	on, off = on*supersample, off*supersample
 	radius := item.width * supersample / 2
 	for i := range count {
+		if r.ctx.Err() != nil {
+			return false
+		}
 		a, b := points[i], points[(i+1)%len(points)]
 		dx, dy := b[0]-a[0], b[1]-a[1]
 		length := math.Hypot(dx, dy)
@@ -179,6 +213,9 @@ func (r *rasterizer) paintImage(points []point, asset image.Image, source imageS
 	det := ux*vy - uy*vx
 	bounds := asset.Bounds()
 	for y := top; y < bottom; y++ {
+		if r.ctx.Err() != nil {
+			return false
+		}
 		for x := left; x < right; x++ {
 			dx, dy := float64(x)+0.5-p[0], float64(y)+0.5-p[1]
 			u, v := (dx*vy-dy*vx)/det, (ux*dy-uy*dx)/det

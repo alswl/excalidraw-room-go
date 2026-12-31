@@ -25,6 +25,14 @@ func TestRootCommand(t *testing.T) {
 		{"version", []string{"version"}, "excalidraw-cli ", "", 0},
 		{"unknown flag", []string{"status", "--after", "0"}, "", "unknown flag", 2},
 		{"output is export only", []string{"storage-snapshot", "--output", "-"}, "", "unknown flag", 2},
+		{"serve missing socket", []string{"serve", "--relay", "http://127.0.0.1:1", "--invite", "unused.invite"}, "", "--socket", 2},
+		{"serve missing relay", []string{"serve", "--socket", "unused.sock", "--invite", "unused.invite"}, "", "--relay", 2},
+		{"serve missing join invite", []string{"serve", "--socket", "unused.sock", "--relay", "http://127.0.0.1:1"}, "", "--invite", 2},
+		{"serve missing create invite", []string{"serve", "--create", "--socket", "unused.sock", "--relay", "http://127.0.0.1:1"}, "", "--invite-out", 2},
+		{"storage missing invite", []string{"storage-snapshot", "--storage-url", "http://127.0.0.1:1"}, "", "--invite", 2},
+		{"storage missing URL", []string{"storage-snapshot", "--invite", "unused.invite"}, "", "--storage-url", 2},
+		{"serve socket directory I/O", []string{"serve", "--socket", "missing-dir/unused.sock", "--relay", "http://127.0.0.1:1", "--invite", "unused.invite"}, "", "private", 1},
+		{"storage invitation I/O", []string{"storage-snapshot", "--storage-url", "http://127.0.0.1:1", "--invite", "unused.invite"}, "", "owner-only", 1},
 		{"unknown command", []string{"not-a-command"}, "", "unknown command", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

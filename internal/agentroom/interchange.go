@@ -246,18 +246,24 @@ func (s *Session) PrepareNativeAssets(ctx context.Context, plan *Plan, reserve f
 	return result, nil
 }
 
-func CheckDrawingFiles(doc SeedDrawing) error {
+func CheckDrawingFiles(ctx context.Context, doc SeedDrawing) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	refs, err := imageReferences(doc.Elements)
 	if err != nil {
 		return err
 	}
 	for _, key := range slices.Sorted(maps.Keys(refs)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if doc.Files[key] == nil {
 			return failure("RESOURCE_UNAVAILABLE")
 		}
-		if _, err := parseImageFile(doc.Files[key], key); err != nil {
+		if _, err := parseImageFileContext(ctx, doc.Files[key], key); err != nil {
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
