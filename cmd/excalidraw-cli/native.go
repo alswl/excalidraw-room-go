@@ -51,8 +51,8 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 		if exactJSON(req.Input, &input) != nil || !journalID.MatchString(input.Original) || input.Original == input.Operation {
 			return response{Code: "INVALID_INPUT"}
 		}
-		original, ok, err := s.submittedOutcome(input.Original)
-		if err != nil {
+		original, ok, readErr := s.submittedOutcome(input.Original)
+		if readErr != nil {
 			return journalUnavailable(input.Original)
 		}
 		if !ok || original.Undo == nil {
