@@ -35,7 +35,8 @@ type witness struct {
 
 type pendingInitial struct {
 	sceneFrame
-	size int
+	size      int
+	oversized bool
 }
 
 type replica struct {
@@ -274,11 +275,12 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 		}
 		if !r.ready {
 			frame.observedAt = time.Now().UTC()
-			if err := r.considerInitial(frame); err != nil {
+			oversized, err := r.considerInitial(frame)
+			if err != nil {
 				return err
 			}
 			if !r.ready {
-				r.retainInitial(frame, size)
+				r.retainInitial(frame, size, oversized)
 			}
 		}
 	case "SCENE_UPDATE":
@@ -290,12 +292,14 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 			r.buffered = append(r.buffered, frame)
 			r.bufferSize += size
 			for i := len(r.pendingInitials) - 1; i >= 0; i-- {
-				if err := r.considerInitial(r.pendingInitials[i].sceneFrame); err != nil {
+				oversized, err := r.considerInitial(r.pendingInitials[i].sceneFrame)
+				if err != nil {
 					return err
 				}
 				if r.ready {
 					break
 				}
+				r.pendingInitials[i].oversized = oversized
 			}
 		} else if err := mergeUpdate(&r.scene, r.witnesses, frame); err != nil {
 			return err
@@ -314,35 +318,51 @@ const (
 	maxPendingSceneBytes  = 8 << 20
 )
 
-func (r *replica) considerInitial(frame sceneFrame) error {
-	err := r.reconcileInitial(frame)
+func (r *replica) considerInitial(frame sceneFrame) (oversized bool, err error) {
+	err = r.reconcileInitial(frame)
 	if Code(err) == "LIMIT_EXCEEDED" {
 		// Keep the original frame within the pending budget. A later
 		// revision can shrink the projection on this connection.
 		r.snapshot.State = "awaiting_initial"
 		r.snapshot.Warning = "LIMIT_EXCEEDED"
-		return nil
+		return true, nil
 	}
-	return err
+	return false, err
 }
 
-func (r *replica) retainInitial(frame sceneFrame, size int) {
+func (r *replica) retainInitial(frame sceneFrame, size int, oversized bool) {
 	if size > maxPendingSceneBytes {
 		return
 	}
-	for i, pending := range r.pendingInitials {
-		if slices.EqualFunc(pending.Payload.Elements, frame.Payload.Elements, func(a, b Element) bool {
+	duplicate := slices.IndexFunc(r.pendingInitials, func(pending pendingInitial) bool {
+		return slices.EqualFunc(pending.Payload.Elements, frame.Payload.Elements, func(a, b Element) bool {
 			return maps.EqualFunc(a, b, func(left, right json.RawMessage) bool { return bytes.Equal(left, right) })
-		}) {
-			// Keep the newest actual frame, including its own receipt and timestamp.
-			r.dropInitial(i)
-			break
+		})
+	})
+	if oversized {
+		// Check space alongside the in-limit candidates before evicting
+		// anything. This frame may stay only by using spare capacity or
+		// replacing another oversized candidate.
+		frames, totalBytes := 1, size
+		for i, pending := range r.pendingInitials {
+			if !pending.oversized && i != duplicate {
+				frames++
+				totalBytes += pending.size
+			}
+		}
+		if frames > maxPendingSceneFrames || totalBytes > maxPendingSceneBytes {
+			return
 		}
 	}
-	for len(r.pendingInitials) >= maxPendingSceneFrames || r.initialBytes+size > maxPendingSceneBytes {
-		r.dropInitial(0)
+	if duplicate >= 0 {
+		// Keep the newest actual frame, including its own receipt and timestamp.
+		r.dropInitial(duplicate)
 	}
-	r.pendingInitials = append(r.pendingInitials, pendingInitial{sceneFrame: frame, size: size})
+	for len(r.pendingInitials) >= maxPendingSceneFrames || r.initialBytes+size > maxPendingSceneBytes {
+		oldestOversized := slices.IndexFunc(r.pendingInitials, func(p pendingInitial) bool { return p.oversized })
+		r.dropInitial(max(0, oldestOversized))
+	}
+	r.pendingInitials = append(r.pendingInitials, pendingInitial{sceneFrame: frame, size: size, oversized: oversized})
 	r.initialBytes += size
 }
 

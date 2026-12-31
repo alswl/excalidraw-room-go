@@ -145,9 +145,14 @@ a previously insufficient initial scene. Within the initial-frame buffer
 limit, the CLI retains recent candidates and replaces duplicate scene
 contents with the latest received frame. An oversized projection stays in
 `awaiting_initial` with `LIMIT_EXCEEDED`. A later update can shrink a retained
-candidate's projection. A projection within the scene limit that still lacks
-known revisions or tombstones reports `STALE_INITIAL_SCENE`. Only a compatible
-projection within the limit enables writes. Disconnect clears pending frames.
+candidate's projection. Under buffer pressure, candidates within the scene
+limit take precedence over oversized candidates. Within each group, the CLI
+keeps newer frames first. A projection within the scene limit that still
+lacks known revisions or tombstones reports `STALE_INITIAL_SCENE`. When no
+candidate qualifies, the warning describes the last candidate evaluated.
+An INIT is evaluated on arrival. An UPDATE reevaluates retained candidates
+from newest to oldest. Only a compatible projection within the limit enables
+writes. Disconnect clears pending frames.
 The last complete scene remains available for export. A receipt describes
 its original initial scene and arrival time. Update witnesses keep their
 own observation times.
@@ -188,7 +193,7 @@ is `public/test64.png`, SHA-256
 
 ```sh
 ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
-  go test -v -count=1 ./cmd/excalidraw-cli -run '^TestNative'
+  go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom -run '^TestNative'
 ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -count=1 ./...
 ```
@@ -669,7 +674,7 @@ when the same intent requested a position that the CLI preserved.
 ```sh
 ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
-  -run '^TestNative(LeavePendingDisconnect|ReconnectRetainsTombstoneAfterDelayedDeparture|ReconnectRejectsIncompleteInitial|P1UnprovenPeerLeave)$'
+  -run '^TestNative(LeavePendingDisconnect|ReconnectRetainsTombstoneAfterDelayedDeparture|ReconnectRejectsIncompleteInitial|PendingInitialKeepsCandidateUnderOversizedPressure|PendingInitialRecoversAfterOversizedProjection|P1UnprovenPeerLeave)$'
 ```
 
 The leave fixture keeps the first departing socket connected after its

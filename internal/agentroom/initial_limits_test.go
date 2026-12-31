@@ -309,4 +309,90 @@ func TestNativePendingInitialRecoversAfterOversizedProjection(t *testing.T) {
 		observed.sender != peerID || !observed.at.After(initialAt) {
 		t.Fatal("the compatible, bounded projection did not admit the original INIT and preserve update attribution")
 	}
+	plan, err := session.Preview(ctx, Draft{Operation: "move-after-recovery", Depends: snapshot.Tokens(), Edits: []Edit{
+		{ID: "update-padding", Set: Element{"x": json.RawMessage("120")}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := session.Commit(ctx, plan, func(Outcome) error { return nil })
+	if err != nil || result.Code != "UNCONFIRMED" || result.Frames != 1 {
+		t.Fatalf("commit after recovery: code=%s frames=%d err=%v", result.Code, result.Frames, err)
+	}
+	after, err := session.Snapshot(ctx)
+	if err != nil || after.State != "ready" || after.WriteFrames != 1 ||
+		field[float64](byID(after.Elements)["update-padding"], "x") != 120 || after.Tokens()["deleted"] != token(deleted) {
+		t.Fatalf("read after recovery: state=%s writes=%d err=%v", after.State, after.WriteFrames, err)
+	}
+	t.Logf("normal commit after recovery: code=%s write_frames=%d, moved rectangle and tombstone visible", result.Code, result.Frames)
+}
+
+func TestNativePendingInitialKeepsCandidateUnderOversizedPressure(t *testing.T) {
+	t.Run("in-limit INIT", func(t *testing.T) { testNativePendingInitialPriority(t, false) })
+	t.Run("UPDATE shrinks INIT", func(t *testing.T) { testNativePendingInitialPriority(t, true) })
+}
+
+func testNativePendingInitialPriority(t *testing.T, shrinkBeforePressure bool) {
+	t.Helper()
+	r, encode := pendingInitialFixture(t)
+	retained := sceneRevision(r.wire)
+	node := vectorElement("node", "a0", 4, 1, false)
+	deleted := vectorElement("deleted", "a1", 7, 1, true)
+	padded := func(id, index string, version int64, size int) Element {
+		e := vectorElement(id, index, version, 1, false)
+		e.set("metadata", strings.Repeat("x", size))
+		return e
+	}
+	x2 := padded("x", "a2", 2, 2<<20)
+	x3 := padded("x", "a2", 3, 4<<20)
+	y := padded("y", "a3", 1, 9<<19)
+	send := func(label, kind string, elements ...Element) sceneFrame {
+		t.Helper()
+		frame, size := encode(kind, elements...)
+		if err := r.acceptScene(frame, size); err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		t.Logf("%s: bytes=%d state=%s warning=%s candidates=%d initial_bytes=%d updates=%d update_bytes=%d writes=%d",
+			label, size, r.snapshot.State, r.snapshot.Warning, len(r.pendingInitials), r.initialBytes, len(r.buffered), r.bufferSize, r.snapshot.WriteFrames)
+		if len(r.pendingInitials) > maxPendingSceneFrames || len(r.buffered) > maxPendingSceneFrames ||
+			r.initialBytes > maxPendingSceneBytes || r.bufferSize > maxPendingSceneBytes {
+			t.Fatal("pending frames exceeded the existing budgets")
+		}
+		return frame
+	}
+	checkPending := func(warning string) {
+		t.Helper()
+		if r.ready || r.snapshot.State != "awaiting_initial" || r.snapshot.Warning != warning ||
+			r.initial.Frame != "" || sceneRevision(r.wire) != retained || r.snapshot.WriteFrames != 0 {
+			t.Fatal("pending frames published an unqualified scene")
+		}
+	}
+	send("buffered X v2", "SCENE_UPDATE", x2)
+	if shrinkBeforePressure {
+		send("buffered large rectangle", "SCENE_UPDATE", padded("other", "a4", 1, 2<<20))
+	}
+	a := send("INIT A, X v3", "SCENE_INIT", node, x3)
+	if shrinkBeforePressure {
+		checkPending("LIMIT_EXCEEDED")
+		send("buffered smaller rectangle", "SCENE_UPDATE", vectorElement("other", "a4", 2, 1, false))
+	}
+	checkPending("STALE_INITIAL_SCENE")
+	aAt := r.pendingInitials[0].observedAt
+	send("INIT B, Y", "SCENE_INIT", node, y)
+	checkPending("LIMIT_EXCEEDED")
+	updates := len(r.buffered) + 1
+	send("tombstone only", "SCENE_UPDATE", deleted)
+	if !r.ready || r.snapshot.State != "ready" || r.initial.Frame != a.receipt || !r.initial.ReadAt.Equal(aAt) ||
+		r.initial.Target != "new" || r.snapshot.Buffered != updates || r.snapshot.WriteFrames != 0 ||
+		token(byID(r.wire)["x"]) != token(x3) || byID(r.wire)["y"] != nil || token(byID(r.wire)["deleted"]) != token(deleted) {
+		t.Fatal("oversized INIT B displaced recoverable INIT A")
+	}
+	if len(r.pendingInitials) != 0 || r.initialBytes != 0 || len(r.buffered) != 0 || r.bufferSize != 0 {
+		t.Fatal("admission left pending frames behind")
+	}
+	revision := sceneRevision(r.wire)
+	send("late X v2 and old live tombstone revision", "SCENE_UPDATE", x2, vectorElement("deleted", "a1", 6, 1, false))
+	if sceneRevision(r.wire) != revision {
+		t.Fatal("late updates rolled back the recovered scene")
+	}
 }
