@@ -18,24 +18,38 @@ import (
 var operationPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`)
 
 type Edit struct {
-	ID     string  `json:"id"`
-	Create Element `json:"create,omitempty"`
-	Set    Element `json:"set,omitempty"`
+	ID     string   `json:"id"`
+	Create Element  `json:"create,omitempty"`
+	Set    Element  `json:"set,omitempty"`
+	Remove []string `json:"remove,omitempty"`
 }
 
 type Draft struct {
-	Operation string            `json:"operation_id"`
-	Depends   map[string]string `json:"dependencies"`
-	Edits     []Edit            `json:"edits"`
-	intent    bool
+	Operation                string            `json:"operation_id"`
+	Depends                  map[string]string `json:"dependencies"`
+	Edits                    []Edit            `json:"edits"`
+	intent                   bool
+	native, checkOrder, undo bool
+	files                    map[string]Element
+	remapped                 *NativeRemap
+	observedScope            map[string]string
+	observedOrder            string
 }
 
 type Plan struct {
-	Operation  string            `json:"operation_id"`
-	Depends    map[string]string `json:"dependencies"`
-	Changes    []Edit            `json:"changes"`
-	Conflicts  []string          `json:"conflict_ids,omitempty"`
-	connection string
+	Operation                string            `json:"operation_id"`
+	Depends                  map[string]string `json:"dependencies"`
+	Changes                  []Edit            `json:"changes"`
+	Conflicts                []string          `json:"conflict_ids,omitempty"`
+	connection               string
+	native, checkOrder, undo bool
+	scope                    map[string]string
+	orderToken               string
+	files                    map[string]Element
+	needsAssets              bool
+	verifiedAssets           map[string]string
+	Remapped                 *NativeRemap `json:"remapped,omitempty"`
+	AssetIDs                 []string     `json:"storage_file_ids,omitempty"`
 }
 
 func canonical(raw []byte) []byte {
@@ -87,7 +101,7 @@ func (s *Session) Preview(ctx context.Context, draft Draft) (Plan, error) {
 		if !r.ready || len(r.snapshot.Members) == 0 {
 			return failure("UNSYNCED")
 		}
-		if !operationPattern.MatchString(draft.Operation) || (len(draft.Edits) == 0 && !draft.intent) || len(draft.Edits) > 128 {
+		if !operationPattern.MatchString(draft.Operation) || (len(draft.Edits) == 0 && !draft.intent && !draft.native) || len(draft.Edits) > 128 {
 			return failure("INVALID_PLAN")
 		}
 		plan.connection = r.snapshot.Connection
@@ -102,10 +116,13 @@ func (s *Session) Preview(ctx context.Context, draft Draft) (Plan, error) {
 		if err := checkOrder(r.elements); err != nil {
 			return err
 		}
+		if draft.native {
+			return makeNativePlan(current, draft, &plan)
+		}
 		seen := make(map[string]bool)
 		after := maps.Clone(current)
 		for _, edit := range draft.Edits {
-			if edit.ID == "" || seen[edit.ID] {
+			if edit.ID == "" || seen[edit.ID] || len(edit.Remove) != 0 {
 				return failure("INVALID_PLAN")
 			}
 			seen[edit.ID] = true
@@ -201,6 +218,9 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 		}
 		current := byID(r.elements)
 		result.Conflicts = staleDependencies(current, plan.Depends)
+		if plan.native {
+			result.Conflicts = nativePlanConflicts(current, plan)
+		}
 		if len(result.Conflicts) > 0 {
 			result.Code = "CONFLICT"
 			return nil
@@ -217,7 +237,7 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			indices[field[string](e, "index")] = id(e)
 		}
 		for _, change := range plan.Changes {
-			if change.Create == nil {
+			if plan.native || change.Create == nil {
 				continue
 			}
 			at := field[string](change.Create, "index")
@@ -230,7 +250,11 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			result.Code = "CONFLICT"
 			return nil
 		}
+		if plan.needsAssets && len(plan.verifiedAssets) == 0 {
+			return failure("IMAGE_STORAGE_UNVERIFIED")
+		}
 		patch := make([]Element, 0, len(plan.Changes))
+		inverse := make([]Edit, 0, len(plan.Changes))
 		now := time.Now().UnixMilli()
 		for _, change := range plan.Changes {
 			next := maps.Clone(current[change.ID])
@@ -241,6 +265,21 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			} else {
 				maps.Copy(next, change.Set)
 				expected = maps.Clone(change.Set)
+				if expected == nil {
+					expected = make(Element)
+				}
+				for _, key := range change.Remove {
+					delete(next, key)
+				}
+			}
+			{
+				if change.Create != nil {
+					state := Element{}
+					state.set("isDeleted", true)
+					inverse = append(inverse, Edit{ID: change.ID, Set: state})
+				} else {
+					inverse = append(inverse, changedElement(change.ID, next, current[change.ID]))
+				}
 			}
 			next.set("version", field[int64](current[change.ID], "version")+1)
 			var random [4]byte
@@ -251,7 +290,7 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 				next.set("isDeleted", false)
 			}
 			patch = append(patch, next)
-			for _, key := range []string{"version", "versionNonce", "isDeleted"} {
+			for _, key := range []string{"version", "versionNonce", "isDeleted", "updated"} {
 				expected[key] = next[key]
 			}
 			result.Effects = append(result.Effects, Effect{change.ID, token(next), expected})
@@ -264,9 +303,27 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			return err
 		}
 		current = byID(next.elements)
-		if err := checkPlannedScene(current, plan.Changes); err != nil {
+		if plan.native {
+			if err := checkProposedOrder(current); err != nil {
+				return err
+			}
+			if err := validateNativeScope(current, plan.scope); err != nil {
+				return err
+			}
+		} else if err := checkPlannedScene(current, plan.Changes); err != nil {
 			return err
 		}
+		before := byID(r.elements)
+		guard := dependencyScope(before, current, plan.Changes)
+		maps.Copy(guard, plan.Depends)
+		for _, e := range patch {
+			guard[id(e)] = token(e)
+		}
+		result.Undo = &UndoRecord{Edits: inverse, Depends: guard, CheckOrder: plan.checkOrder}
+		if plan.checkOrder {
+			result.Undo.Order = nativeOrderToken(current)
+		}
+
 		broadcast := !r.localOnly || len(r.snapshot.Members) > 1
 		if broadcast {
 			result.Frames = 1
@@ -288,6 +345,7 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			r.snapshot.WriteFrames++
 		}
 		r.scene = next
+		maps.Copy(r.verifiedFiles, plan.verifiedAssets)
 		r.snapshot.Revision++
 		return nil
 	})

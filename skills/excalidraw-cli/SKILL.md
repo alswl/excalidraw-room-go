@@ -62,3 +62,15 @@ the original drawing file. After `ready`, query the live image reference and
 run `asset` on the other participant with that file ID. Compare the reported
 SHA-256 with the original image bytes. Record the scene reference, storage
 readback and any browser visibility check as separate evidence.
+
+For compound drawing, use `edit` and supply the affected native IDs and
+tokens. Query relevant groups or frames before preview. Review derived
+geometry, references and layer changes in the preview before committing.
+Use `undo` only for an operation in your local journal. If a dependency
+changed, reread the affected elements and ask the user before proposing
+another edit.
+
+Use `import` to preview a merge and review the remapped IDs. Preview a
+whole-drawing export for a new output file before writing it. Use
+`storage-snapshot` for explicit offline inspection of a stored scene. Keep
+that evidence separate from live room preflight and peer readback.

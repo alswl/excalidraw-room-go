@@ -11,6 +11,9 @@ import (
 type sceneQuery struct {
 	IDs    []string  `json:"ids,omitempty"`
 	Region []float64 `json:"region,omitempty"`
+	Types  []string  `json:"types,omitempty"`
+	Group  string    `json:"group_id,omitempty"`
+	Frame  string    `json:"frame_id,omitempty"`
 }
 
 func queryScene(status agentroom.Snapshot, input json.RawMessage) response {
@@ -25,6 +28,9 @@ func queryScene(status agentroom.Snapshot, input json.RawMessage) response {
 	for _, element := range status.Elements {
 		var native struct {
 			ID      string      `json:"id"`
+			Type    string      `json:"type"`
+			Groups  []string    `json:"groupIds"`
+			Frame   string      `json:"frameId"`
 			X       float64     `json:"x"`
 			Y       float64     `json:"y"`
 			Width   float64     `json:"width"`
@@ -38,6 +44,11 @@ func queryScene(status agentroom.Snapshot, input json.RawMessage) response {
 			continue
 		}
 		if len(query.IDs) > 0 && !slices.Contains(query.IDs, native.ID) {
+			continue
+		}
+		if len(query.Types) > 0 && !slices.Contains(query.Types, native.Type) ||
+			query.Group != "" && !slices.Contains(native.Groups, query.Group) ||
+			query.Frame != "" && native.Frame != query.Frame {
 			continue
 		}
 		if len(query.Region) == 4 {

@@ -30,7 +30,7 @@ const helpText = `excalidraw-cli keeps an independent native room session for ea
   excalidraw-cli COMMAND --socket PATH [--input FILE]
 
 Use --invite - for a secret on stdin. Session socket directories must be private.
-Commands: status, members, watch, inspect, query, draw, preview, intent, commit, readback, verify, asset, export,
+Commands: status, members, watch, inspect, query, draw, preview, intent, commit, readback, verify, edit, undo, import, asset, export, storage-snapshot,
           reconnect, leave. JSON input defaults to stdin where required.
 Watch accepts --after REVISION. Use leave --allow-last-copy to leave a sole replica.
 `
@@ -62,23 +62,32 @@ func execute(ctx context.Context, args []string) int {
 	if args[0] == "serve" {
 		return serve(ctx, args[1:])
 	}
+	if args[0] == "storage-snapshot" {
+		return storageSnapshot(ctx, args[1:])
+	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	socket := flags.String("socket", "", "Private session socket")
 	input := flags.String("input", "-", "JSON input file or stdin")
 	after := flags.Uint64("after", 0, "Watch for the next revision after this value")
 	allowLast := flags.Bool("allow-last-copy", false, "Leave after accepting the last-copy warning")
+	format := flags.String("format", "excalidraw", "Export format: excalidraw, png, or svg")
+	out := flags.String("output", "", "New export file")
+	previewFile := flags.Bool("preview", false, "Validate a proposed export without creating the file")
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
 	}
+	if flags.NArg() == 0 && args[0] == "export" && *socket == "" {
+		return exportLocal(*input, *format, *out, *previewFile)
+	}
 	if *socket == "" || flags.NArg() != 0 {
 		return writeLocalError(os.Stderr, "Provide --socket and the command flags.")
 	}
 	req := request{Command: args[0], After: *after, AllowLast: *allowLast}
 	switch req.Command {
-	case "preview", "draw", "query", "intent", "commit", "readback", "verify", "asset":
+	case "preview", "draw", "query", "intent", "commit", "readback", "verify", "asset", "edit", "undo", "import":
 		reader := io.Reader(os.Stdin)
 		if *input != "-" {
 			file, err := os.Open(*input)
@@ -100,10 +109,19 @@ func execute(ctx context.Context, args []string) int {
 		return writeLocalError(os.Stderr, err.Error())
 	}
 	var result struct {
-		Code string `json:"code"`
+		Code string          `json:"code"`
+		Data json.RawMessage `json:"data"`
 	}
 	if json.Unmarshal(raw, &result) != nil || result.Code == "" {
 		return writeLocalError(os.Stderr, "No valid reply from the local session.")
+	}
+	if req.Command == "export" && *out != "" {
+		if result.Code == "OK" {
+			return saveDrawing(result.Data, *format, *out, *previewFile)
+		}
+	}
+	if req.Command == "export" && (*format != "excalidraw" || *previewFile) && *out == "" {
+		return writeLocalError(os.Stderr, "Provide --output for a rendered export.")
 	}
 	fmt.Println(string(raw))
 	return exitCode(result.Code)
@@ -265,7 +283,7 @@ func (s *service) handle(ctx context.Context, req request) response {
 	switch req.Command {
 	case "draw":
 		return s.draw(ctx, req)
-	case "preview", "commit", "intent", "verify":
+	case "preview", "commit", "intent", "verify", "edit", "undo", "import":
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		switch req.Command {
@@ -273,6 +291,8 @@ func (s *service) handle(ctx context.Context, req request) response {
 			return s.previewIntent(ctx, req.Input)
 		case "verify":
 			return s.verifyIntent(ctx, req.Input)
+		case "edit", "undo", "import":
+			return s.nativePreview(ctx, req)
 		default:
 			return s.write(ctx, req)
 		}
@@ -408,21 +428,19 @@ func (s *service) write(ctx context.Context, req request) response {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return response{Code: "JOURNAL_UNAVAILABLE"}
 	}
+	attempt := record + ".storage"
+	if _, err := os.Stat(attempt); err == nil {
+		return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: draft.Operation, Gap: "Storage was already attempted for this operation. Reconcile its result before submitting further edits."}}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return response{Code: "JOURNAL_UNAVAILABLE"}
+	}
+	if _, exists, err := s.loadNativeMove(draft.Operation); err != nil {
+		return response{Code: "JOURNAL_UNAVAILABLE"}
+	} else if exists && (req.Command == "preview" || s.plans[draft.Operation].Operation == "") {
+		return response{Code: "PREVIEW_REQUIRED", Message: "Preview the original relative edit to recover its fixed target."}
+	}
 	if req.Command == "preview" {
-		plan, err := s.session.Preview(ctx, draft)
-		if err != nil {
-			return response{Code: agentroom.Code(err), Data: plan}
-		}
-		if len(s.plans) >= 128 {
-			if _, exists := s.plans[draft.Operation]; !exists {
-				return response{Code: "PLAN_LIMIT"}
-			}
-		}
-		if previous, exists := s.plans[draft.Operation]; exists && !reflect.DeepEqual(previous, plan) {
-			return response{Code: "CONFLICT", Message: "The operation ID already names a different preview. Use a new operation ID."}
-		}
-		s.plans[draft.Operation] = plan
-		return response{Code: "OK", Data: plan}
+		return s.stage(ctx, draft)
 	}
 	if len(draft.Edits) != 0 || len(draft.Depends) != 0 {
 		return response{Code: "INVALID_INPUT", Message: "Commit accepts only a previewed operation ID."}
@@ -430,6 +448,22 @@ func (s *service) write(ctx context.Context, req request) response {
 	plan, ok := s.plans[draft.Operation]
 	if !ok {
 		return response{Code: "PREVIEW_REQUIRED"}
+	}
+	ready, err := s.session.PrepareNativeAssets(ctx, &plan, func() error {
+		return privateWrite(attempt, []byte(draft.Operation+"\n"))
+	})
+	if err != nil {
+		result := responseError(err)
+		ready.Code = result.Code
+		result.Data = ready
+		if result.Code == "IMAGE_STORAGE_UNVERIFIED" {
+			result.Message = "Configure the compatible HTTP file store with --storage-url before submitting image references."
+		}
+		return result
+	}
+	if ready.Code != "OK" {
+		delete(s.plans, draft.Operation)
+		return response{Code: ready.Code, Data: ready}
 	}
 	result, err := s.session.Commit(ctx, plan, func(outcome agentroom.Outcome) error {
 		data, err := json.Marshal(outcome)
@@ -487,4 +521,21 @@ func readInvite(path string) (string, error) {
 		return "", errors.New("invitation size")
 	}
 	return strings.TrimSpace(string(data)), nil
+}
+
+func (s *service) stage(ctx context.Context, draft agentroom.Draft) response {
+	plan, err := s.session.Preview(ctx, draft)
+	if err != nil {
+		return response{Code: agentroom.Code(err), Data: plan}
+	}
+	if len(s.plans) >= 128 {
+		if _, exists := s.plans[draft.Operation]; !exists {
+			return response{Code: "PLAN_LIMIT"}
+		}
+	}
+	if previous, exists := s.plans[draft.Operation]; exists && !reflect.DeepEqual(previous, plan) {
+		return response{Code: "CONFLICT", Message: "The operation ID already names a different preview. Use a new operation ID."}
+	}
+	s.plans[draft.Operation] = plan
+	return response{Code: "OK", Data: plan}
 }

@@ -2,7 +2,10 @@ package agentroom
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -66,5 +69,40 @@ func TestStorageReadbackRequiresOriginalBytes(t *testing.T) {
 	}
 	if gets.Load() != 2 || puts.Load() != 1 {
 		t.Fatalf("unexpected requests: GET=%d PUT=%d", gets.Load(), puts.Load())
+	}
+}
+
+func TestStoredSceneIsAuthenticatedAndReadOnly(t *testing.T) {
+	invite, err := ParseInvite(NewInvite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	element := vectorElement("stored", "a0", 3, 4, false)
+	clear, err := json.Marshal([]Element{element})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, invite.aead.NonceSize())
+	rand.Read(nonce)
+	body := binary.BigEndian.AppendUint32(nil, 99999)
+	body = append(body, nonce...)
+	body = append(body, invite.aead.Seal(nil, nonce, clear, nil)...)
+	var calls atomic.Int64
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v2/rooms/"+invite.room {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer backend.Close()
+	storage, err := NewHTTPStorage(backend.URL + "/api/v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	elements, err := storage.ReadStoredScene(context.Background(), invite)
+	if err != nil || len(elements) != 1 || token(elements[0]) != token(element) || calls.Load() != 1 {
+		t.Fatalf("stored scene did not return the authenticated element: %v", err)
 	}
 }

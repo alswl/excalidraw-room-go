@@ -130,3 +130,17 @@ func TestLegacyInitialBuffersAndAuthenticates(t *testing.T) {
 		t.Fatalf("initial scene did not merge the buffered tombstone: %+v", replica.snapshot)
 	}
 }
+
+func TestNativeIndexAppendAcrossIntegerRanges(t *testing.T) {
+	if nextIndex("Zz") != "a0" || nextIndex("a0V") != "a1" {
+		t.Fatal("native integer boundary was not advanced")
+	}
+	index := ""
+	for range 512 {
+		next := nextIndex(index)
+		if next <= index || !validLegacyIndex(next) {
+			t.Fatalf("%q did not advance from %q", next, index)
+		}
+		index = next
+	}
+}

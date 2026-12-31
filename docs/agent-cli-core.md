@@ -354,3 +354,99 @@ against that service. The test writes an encrypted fixture PNG under a fresh
 random ID and leaves it in that instance. The product run used the HTTP
 fixture. Running the deployed storage service and observing browser canvas
 visibility remain separate verification steps.
+
+## Drawing, structure, and file operations
+
+Run `edit` to preview one scoped operation. Review `changes`,
+`dependencies` and any `storage_file_ids`, then commit the same
+`operation_id`. A separate online CLI can verify the result with
+`readback`. The command supports these operation kinds.
+
+| Kind | Input and scope |
+| --- | --- |
+| `create` | `shape`, `id`, `x`, `y`, and size or path points. Shapes include rectangle, diamond, ellipse, text, line, arrow, freedraw, image and frame. A multi-point line is a polyline. Use `text` for a label or annotation. A straight arrow can take `start` and `end` with both dependency tokens. |
+| `move`, `resize`, `rotate` | Target an `id`, `ids`, or a complete `group` with current dependency tokens. Move accepts absolute `x` and `y` or relative `dx` and `dy`. Relative previews keep their resolved patch under the operation ID across a daemon restart. |
+| `text`, `style`, `lock`, `unlock` | Target current native IDs. Style fields include stroke and fill colors, stroke width, fill and stroke style, opacity and roughness. Locked elements reject ordinary edits. |
+| `group`, `ungroup`, `frame` | Group explicit members under a named group. Ungroup takes the group and its current member tokens. Frame membership uses `frame` and explicit members. An empty frame value detaches the members. Bound labels follow their containers. |
+| `order`, `duplicate`, `delete` | Order supports front, back, forward and backward while keeping a bound label with its container. Duplicate returns remapped element and group IDs and preserves copied internal references. Delete tombstones the target and dependent labels and detaches affected links. |
+
+For image creation, supply a `file` record with `mimeType` and `dataURL` as
+in an embedded drawing file. The preview identifies the storage ID. Commit
+checks the plan, verifies the original bytes through the configured HTTP
+store and rechecks scope immediately before sending a native batch.
+
+```sh
+printf '%s\n' '{"operation_id":"shape-a","kind":"create","shape":"diamond","id":"input-a","x":40,"y":180,"width":130,"height":64,"text":"Input"}' |
+  "$work/cli" edit --socket "$work/a.sock"
+printf '%s\n' '{"operation_id":"shape-a"}' |
+  "$work/cli" commit --socket "$work/a.sock"
+```
+
+Use `query` with `ids`, `region`, `types`, `group_id`, or `frame_id`.
+A frame filter selects direct members. Avoid overlapping edits by checking
+the target and its related elements before committing. At commit the CLI
+also checks the reverse relationships, so new frame members, bindings and
+group members can invalidate an older plan. Native races remain possible
+after preflight and require peer readback.
+
+To reverse an operation submitted by the same local session, use `undo`
+with a new `operation_id` and the recorded `original_operation_id`. This
+previews the inverse from the local journal. Commit checks the post-edit
+element versions, nonces and relevant scope again. When the inverse is
+stale, reread the reported IDs. Records written before inverse recording
+became available have no undo data.
+
+### Import, export and stored snapshots
+
+`import` previews a merge into the current live room. Supply a native
+drawing under `drawing` and an `operation_id`. The preview lists remapped
+element, frame, group and file identities. The imported file IDs use a new
+namespace so that storage writes cannot overwrite the source files.
+Existing-room whole-scene replacement is unavailable. To start from a
+whole drawing, create a separate room with `serve --create --seed`. To
+preview a drawing replacement intended for a new file, use `export` with
+`--preview` and a new output path.
+
+```sh
+jq -n --slurpfile drawing source.excalidraw \
+  '{operation_id:"merge-a",drawing:$drawing[0]}' |
+  "$work/cli" import --socket "$work/a.sock"
+"$work/cli" export --socket "$work/a.sock" --format excalidraw --output "$work/room.excalidraw"
+"$work/cli" export --input "$work/room.excalidraw" --format png --output "$work/room.png" --preview
+"$work/cli" export --input "$work/room.excalidraw" --format png --output "$work/room.png"
+"$work/cli" export --input "$work/room.excalidraw" --format svg --output "$work/room.svg"
+```
+
+Commit the reviewed import before exporting the merged room. The export
+commands require a new output file and preserve an existing destination.
+Local export reads embedded file bytes directly. Room export cold-reads
+referenced resources first. When an image resource is unavailable, room
+export reports the gap and an image import cannot submit a batch. PNG and
+SVG use the bounded CLI renderer. It reports approximations for typography,
+rough strokes, frame clipping and related presentation details. Original
+embedded bytes are kept in the native drawing and SVG data resource.
+Cropped-image rendering and edits to unsupported native binding geometry,
+including elbowed-arrow rerouting, are rejected.
+
+`storage-snapshot --storage-url API --invite FILE` explicitly reads the
+self-hosted API's encrypted stored scene. Its result is labeled
+`storage_snapshot` and `online_write_ready: false`. It is useful for inspection
+and cannot satisfy live-room write preflight or peer readback.
+
+### A14–A16 product rerun
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
+  -run '^Test(Native(DrawingMatrix|StructureAndUndoMatrix|FrameMembershipPreflight|RelativeEditSurvivesRestart|FileMatrix|ImportRequiresCompatibleStorage)|StoredScene)'
+```
+
+| Row | Product evidence |
+| --- | --- |
+| A14 | Ten primitive cases, including a multi-point line, bound labels, a straight bound arrow, an original PNG and a frame. Each commit sent one batch with exit 6. Independent readback and ID queries exited 0. Region queries and original unrelated elements were checked. |
+| A15 | Move, resize, rotate, style, layer order, lock and unlock, group and ungroup, frame membership, duplicate, delete and undo. A new frame member arriving after preview produced exit 5 and zero writes. Deletion and its bound label were restored by the owner's undo. Changed dependencies, another participant's undo and existing-room replacement were rejected. |
+| A16 | An import collided with original element, group, frame and file IDs. The imported reference graph was remapped and the original element tokens were preserved. PNG cold read matched the original fixture digest. Raster and vector export ran from the room and the exported local drawing. Unavailable online storage blocked image import while embedded-source local export succeeded. |
+
+The product run uses the loopback HTTP file API fixture unless a disposable
+self-hosted storage URL is supplied. Browser canvas visibility, rendering
+parity and independent acceptance remain separate checks.

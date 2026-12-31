@@ -14,6 +14,7 @@ const maxSeedFiles = 32
 type SeedDrawing struct {
 	Elements []Element          `json:"elements"`
 	Files    map[string]Element `json:"files"`
+	AppState Element            `json:"appState,omitempty"`
 }
 
 func imageReferences(elements []Element) (map[string][]string, error) {
@@ -179,4 +180,84 @@ func (s *Session) ReadAsset(ctx context.Context, key string) (AssetEvidence, err
 		return nil
 	})
 	return result, err
+}
+
+// PrepareNativeAssets verifies image data outside the replica actor. Commit
+// rechecks every scene dependency after this storage work and before sending.
+func (s *Session) PrepareNativeAssets(ctx context.Context, plan *Plan, reserve func() error) (Outcome, error) {
+	result := Outcome{Code: "OK", Operation: plan.Operation, RoomTag: s.RoomTag()}
+	if !plan.native || !plan.needsAssets {
+		return result, nil
+	}
+	var existing map[string][]string
+	var known map[string]string
+	err := s.call(ctx, func(r *replica) error {
+		result.Sender = r.snapshot.Connection
+		if !r.ready || result.Sender != plan.connection {
+			result.Code = "UNCONFIRMED"
+			result.Gap = "Reconnect and preview again before preparing image resources."
+			return nil
+		}
+		current := byID(r.elements)
+		if conflicts := nativePlanConflicts(current, *plan); len(conflicts) > 0 {
+			result.Code = "CONFLICT"
+			result.Conflicts = conflicts
+			return nil
+		}
+		var images []Element
+		for _, edit := range plan.Changes {
+			images = append(images, nativeAfter(current[edit.ID], edit))
+		}
+		var err error
+		existing, err = imageReferences(images)
+		known = maps.Clone(r.verifiedFiles)
+		return err
+	})
+	if err != nil || result.Code != "OK" {
+		return result, err
+	}
+	if s.storage == nil {
+		return result, failure("IMAGE_STORAGE_UNVERIFIED")
+	}
+	verified := make(map[string]string)
+	if len(plan.files) > 0 {
+		if err := reserve(); err != nil {
+			return result, failure("JOURNAL_UNAVAILABLE")
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(plan.files)) {
+		file, err := parseImageFile(plan.files[id], id)
+		if err != nil {
+			return result, err
+		}
+		cold, err := s.storage.putVerified(ctx, s.invite.aead, file)
+		if err != nil {
+			return result, err
+		}
+		verified[id] = cold.evidence(nil).Digest
+		delete(existing, id)
+	}
+	_, previous, err := s.coldFiles(ctx, existing, known)
+	if err != nil {
+		return result, err
+	}
+	maps.Copy(verified, previous)
+	plan.verifiedAssets = verified
+	return result, nil
+}
+
+func CheckDrawingFiles(doc SeedDrawing) error {
+	refs, err := imageReferences(doc.Elements)
+	if err != nil {
+		return err
+	}
+	for _, key := range slices.Sorted(maps.Keys(refs)) {
+		if doc.Files[key] == nil {
+			return failure("RESOURCE_UNAVAILABLE")
+		}
+		if _, err := parseImageFile(doc.Files[key], key); err != nil {
+			return err
+		}
+	}
+	return nil
 }

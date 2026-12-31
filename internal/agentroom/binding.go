@@ -259,17 +259,34 @@ func nextIndex(index string) string {
 	if index == "" {
 		return "a0"
 	}
-	const digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	// Append after an arbitrary valid fractional key. A single-digit
-	// positive integer can usually advance without consuming key length.
-	if len(index) == 2 && index[0] == 'a' {
-		pos := strings.IndexByte(digits, index[1])
-		if pos >= 0 && pos+1 < len(digits) {
-			return "a" + digits[pos+1:pos+2]
-		}
-		return "b00"
+	if !validLegacyIndex(index) {
+		return ""
 	}
-	return index + "V"
+	const digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	head := index[0]
+	size := int(head-'a') + 2
+	if head < 'a' {
+		size = int('Z'-head) + 2
+	}
+	integer := []byte(index[:size])
+	for at := len(integer) - 1; at > 0; at-- {
+		digit := strings.IndexByte(digits, integer[at])
+		if digit+1 < len(digits) {
+			integer[at] = digits[digit+1]
+			return string(integer)
+		}
+		integer[at] = '0'
+	}
+	switch {
+	case head == 'Z':
+		return "a0"
+	case head == 'z':
+		return index + "V"
+	case head < 'Z':
+		return string(head+1) + strings.Repeat("0", size-2)
+	default:
+		return string(head+1) + strings.Repeat("0", size)
+	}
 }
 
 func newDrawingElement(key, kind string) Element {

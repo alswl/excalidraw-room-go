@@ -115,7 +115,7 @@ func parseImageFile(record Element, expectedID string) (storedFile, error) {
 	return storedFile{record, data}, nil
 }
 
-func (s *HTTPStorage) request(ctx context.Context, method, id string, payload []byte) (*http.Response, error) {
+func (s *HTTPStorage) request(ctx context.Context, method, collection, id string, payload []byte) (*http.Response, error) {
 	if !roomPattern.MatchString(id) {
 		return nil, failure("INVALID_FILE_REFERENCE")
 	}
@@ -123,7 +123,7 @@ func (s *HTTPStorage) request(ctx context.Context, method, id string, payload []
 	if payload != nil {
 		body = bytes.NewReader(payload)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, s.base+"/files/"+id, body)
+	req, err := http.NewRequestWithContext(ctx, method, s.base+"/"+collection+"/"+id, body)
 	if err != nil {
 		return nil, failure("INVALID_STORAGE_URL")
 	}
@@ -141,35 +141,43 @@ func (s *HTTPStorage) request(ctx context.Context, method, id string, payload []
 }
 
 func (s *HTTPStorage) read(ctx context.Context, aead cipher.AEAD, id string) (storedFile, error) {
-	res, err := s.request(ctx, http.MethodGet, id, nil)
+	data, err := s.readStoredEnvelope(ctx, "files", id, assetWireMax)
 	if err != nil {
 		return storedFile{}, err
+	}
+	return decodeStorageFile(aead, id, data)
+}
+
+func (s *HTTPStorage) readStoredEnvelope(ctx context.Context, collection, id string, limit int) ([]byte, error) {
+	res, err := s.request(ctx, http.MethodGet, collection, id, nil)
+	if err != nil {
+		return nil, err
 	}
 	defer func() { _ = res.Body.Close() }()
 	switch res.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound, http.StatusGone:
-		return storedFile{}, failure("RESOURCE_UNAVAILABLE")
+		return nil, failure("RESOURCE_UNAVAILABLE")
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return storedFile{}, failure("STORAGE_ACCESS_DENIED")
+		return nil, failure("STORAGE_ACCESS_DENIED")
 	default:
-		return storedFile{}, failure("STORAGE_UNAVAILABLE")
+		return nil, failure("STORAGE_UNAVAILABLE")
 	}
 	encoding := res.Header.Get("Content-Encoding")
 	if encoding != "" && !strings.EqualFold(encoding, "identity") {
-		return storedFile{}, failure("UNSUPPORTED_STORAGE_FORMAT")
+		return nil, failure("UNSUPPORTED_STORAGE_FORMAT")
 	}
-	if res.ContentLength > assetWireMax {
-		return storedFile{}, failure("LIMIT_EXCEEDED")
+	if res.ContentLength > int64(limit) {
+		return nil, failure("LIMIT_EXCEEDED")
 	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, assetWireMax+1))
+	data, err := io.ReadAll(io.LimitReader(res.Body, int64(limit)+1))
 	if err != nil {
-		return storedFile{}, failure("STORAGE_UNAVAILABLE")
+		return nil, failure("STORAGE_UNAVAILABLE")
 	}
-	if len(data) > assetWireMax {
-		return storedFile{}, failure("LIMIT_EXCEEDED")
+	if len(data) > limit {
+		return nil, failure("LIMIT_EXCEEDED")
 	}
-	return decodeStorageFile(aead, id, data)
+	return data, nil
 }
 
 func (s *HTTPStorage) putVerified(ctx context.Context, aead cipher.AEAD, file storedFile) (storedFile, error) {
@@ -178,7 +186,7 @@ func (s *HTTPStorage) putVerified(ctx context.Context, aead cipher.AEAD, file st
 	if err != nil {
 		return storedFile{}, err
 	}
-	first, err := s.request(ctx, http.MethodGet, id, nil)
+	first, err := s.request(ctx, http.MethodGet, "files", id, nil)
 	if err != nil {
 		return storedFile{}, err
 	}
@@ -189,7 +197,7 @@ func (s *HTTPStorage) putVerified(ctx context.Context, aead cipher.AEAD, file st
 		}
 		return storedFile{}, failure("STORAGE_UNAVAILABLE")
 	}
-	res, err := s.request(ctx, http.MethodPut, id, wire)
+	res, err := s.request(ctx, http.MethodPut, "files", id, wire)
 	if err != nil {
 		return storedFile{}, failure("UNCONFIRMED")
 	}
@@ -312,4 +320,30 @@ func splitStorageChunks(frame []byte, count int) ([][]byte, error) {
 		return nil, failure("INVALID_STORAGE_FILE")
 	}
 	return chunks, nil
+}
+
+// ReadStoredScene authenticates the fork's storage-only snapshot. The
+// clear counter is deliberately ignored and no live session is modified.
+func (s *HTTPStorage) ReadStoredScene(ctx context.Context, invite Invite) ([]Element, error) {
+	data, err := s.readStoredEnvelope(ctx, "rooms", invite.room, legacyFrameLimit)
+	if err != nil {
+		return nil, err
+	}
+	const counterBytes = 4
+	header := counterBytes + invite.aead.NonceSize()
+	if len(data) < header+invite.aead.Overhead() {
+		return nil, failure("INVALID_STORAGE_SCENE")
+	}
+	plain, err := invite.aead.Open(nil, data[counterBytes:header], data[header:], nil)
+	if err != nil {
+		return nil, failure("STORAGE_KEY_REJECTED")
+	}
+	var elements []Element
+	if json.Unmarshal(plain, &elements) != nil {
+		return nil, failure("INVALID_STORAGE_SCENE")
+	}
+	if err := validateElements(elements); err != nil {
+		return nil, err
+	}
+	return elements, nil
 }

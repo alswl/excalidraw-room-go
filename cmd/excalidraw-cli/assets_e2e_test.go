@@ -7,13 +7,16 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	pngimage "image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -197,5 +200,127 @@ func TestNativeImageSeedBlocksFailedReadback(t *testing.T) {
 			}
 			t.Logf("serve exit %d: %s, no relay join or retry", test.exit, test.code)
 		})
+	}
+}
+
+func TestNativeFileMatrix(t *testing.T) {
+	p := startNativePair(t, true)
+	create := func(op string, body map[string]any) {
+		p.preview("edit", op, body)
+		p.apply(op)
+	}
+	png := fixturePNG(t)
+	image := primitive("image-a", "image", 40, 230)
+	image["file"] = map[string]any{"mimeType": "image/png", "dataURL": "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)}
+	create("file-image", image)
+	node := primitive("node-a", "rectangle", 210, 230)
+	node["text"] = "Label"
+	create("file-node", node)
+	create("file-frame", primitive("frame-a", "frame", 20, 210))
+	deps := p.a.inspect().Depends
+	create("file-group", map[string]any{"kind": "group", "group": "file-group", "ids": []string{"image-a", "node-a"},
+		"dependencies": map[string]string{"image-a": deps["image-a"], "node-a": deps["node-a"]}})
+	deps = p.a.inspect().Depends
+	create("file-attach", map[string]any{"kind": "frame", "frame": "frame-a", "ids": []string{"image-a", "node-a"},
+		"dependencies": map[string]string{"image-a": deps["image-a"], "node-a": deps["node-a"], "frame-a": deps["frame-a"]}})
+	source := p.a.command("export", 0, nil)
+	current := p.a.inspect()
+	oldFile := decode[string](t, elementField(current, "image-a", "fileId"))
+	before := current.Depends
+	plan := p.preview("import", "merge-collisions", map[string]any{"drawing": source.Data})
+	if plan.Remapped == nil || plan.Remapped.Elements["image-a"] == "image-a" ||
+		plan.Remapped.Elements["frame-a"] == "frame-a" || plan.Remapped.Groups["file-group"] == "file-group" ||
+		plan.Remapped.Files[oldFile] == oldFile || len(plan.AssetIDs) != 1 {
+		t.Fatalf("merge did not expose fresh element, frame, group and file IDs: %+v", plan)
+	}
+	p.apply("merge-collisions")
+	merged := p.b.inspect()
+	imageID := plan.Remapped.Elements["image-a"]
+	labelID := plan.Remapped.Elements["node-a-label"]
+	imageFile := plan.Remapped.Files[oldFile]
+	assertField(t, merged, imageID, "fileId", imageFile)
+	assertField(t, merged, imageID, "frameId", plan.Remapped.Elements["frame-a"])
+	assertField(t, merged, imageID, "groupIds", []string{plan.Remapped.Groups["file-group"]})
+	assertField(t, merged, labelID, "containerId", plan.Remapped.Elements["node-a"])
+	for key, token := range before {
+		if merged.Depends[key] != token {
+			t.Fatalf("merge replaced original %s", key)
+		}
+	}
+	asset := decode[agentroom.AssetEvidence](t, p.b.command("asset", 0, map[string]string{"file_id": imageFile}).Data)
+	if asset.Digest != nativePNGDigest || !slices.Equal(asset.ImageIDs, []string{imageID}) {
+		t.Fatalf("imported file mismatch: %+v", asset)
+	}
+	excalidraw := filepath.Join(p.dir, "online.excalidraw")
+	p.b.command("export", 0, nil, "--output", excalidraw, "--preview")
+	if _, err := os.Lstat(excalidraw); !os.IsNotExist(err) {
+		t.Fatal("file replacement preview unexpectedly wrote an output file")
+	}
+
+	p.b.command("export", 0, nil, "--output", excalidraw)
+	data, err := os.ReadFile(excalidraw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := decode[agentroom.SeedDrawing](t, data)
+	dataURL := decode[string](t, doc.Files[imageFile]["dataURL"])
+	want := "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+	if dataURL != want || decode[string](t, doc.Files[oldFile]["dataURL"]) != want {
+		t.Fatal("file export changed original image bytes")
+	}
+
+	for _, format := range []string{"png", "svg"} {
+		target := filepath.Join(p.dir, "online."+format)
+		p.b.command("export", 0, nil, "--format", format, "--output", target)
+		rendered, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if format == "png" {
+			meta, err := pngimage.DecodeConfig(bytes.NewReader(rendered))
+			if err != nil || meta.Width < 100 || meta.Height < 100 {
+				t.Fatalf("invalid PNG render: %+v %v", meta, err)
+			}
+		} else if !bytes.HasPrefix(rendered, []byte("<svg")) || !bytes.Contains(rendered, []byte(dataURL)) {
+			t.Fatal("SVG did not embed the original image data")
+		}
+		offline := filepath.Join(p.dir, "offline."+format)
+		cmd := exec.CommandContext(p.b.ctx, p.b.binary, "export", "--input", excalidraw, "--format", format, "--output", offline)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("local export: %v %s", err, output)
+		}
+		local, err := os.ReadFile(offline)
+		if err != nil || !bytes.Equal(local, rendered) {
+			t.Fatalf("local %s differs from verified online export: %v", format, err)
+		}
+		t.Logf("online and offline %s export exit 0; %d identical bytes", format, len(local))
+	}
+	cmd := exec.CommandContext(p.b.ctx, p.b.binary, "export", "--input", excalidraw, "--output", excalidraw)
+	if _, err := cmd.Output(); err == nil {
+		t.Fatal("export overwrote an existing drawing")
+	}
+	actual, err := os.ReadFile(excalidraw)
+	if err != nil || !bytes.Equal(actual, data) {
+		t.Fatal("existing drawing changed after rejected replacement")
+	}
+	t.Logf("imported PNG cold read sha256=%s with distinct native file and element mapping", asset.Digest)
+}
+
+func TestNativeImportRequiresCompatibleStorage(t *testing.T) {
+	p := startNativePair(t, false)
+	data, err := os.ReadFile(makeImageSeed(t, p.dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := p.a.inspect()
+	p.preview("import", "no-http-storage", map[string]any{"drawing": json.RawMessage(data)})
+	result := p.a.command("commit", 1, map[string]string{"operation_id": "no-http-storage"})
+	if result.Code != "IMAGE_STORAGE_UNVERIFIED" || p.a.inspect().Snapshot.WriteFrames != before.Snapshot.WriteFrames ||
+		!reflect.DeepEqual(p.b.inspect().Depends, before.Depends) {
+		t.Fatalf("import mutated the room without compatible storage: %s", result.Code)
+	}
+	out := filepath.Join(p.dir, "original-only.png")
+	if output, err := exec.CommandContext(p.a.ctx, p.a.binary, "export", "--input", makeImageSeed(t, p.dir), "--format", "png", "--output", out).CombinedOutput(); err != nil {
+		t.Fatalf("offline export with embedded bytes: %v %s", err, output)
 	}
 }

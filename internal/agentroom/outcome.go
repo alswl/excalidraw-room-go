@@ -38,6 +38,7 @@ type Outcome struct {
 	Preserved         []IntentDifference `json:"preserved,omitempty"`
 	ModelCalls        int                `json:"model_calls"`
 	SemanticSatisfied *bool              `json:"semantic_satisfied,omitempty"`
+	Undo              *UndoRecord        `json:"undo,omitempty"`
 }
 
 func (s *Session) Readback(ctx context.Context, sent Outcome) (Outcome, error) {
@@ -65,7 +66,7 @@ func (s *Session) Readback(ctx context.Context, sent Outcome) (Outcome, error) {
 				row.Satisfied = true
 				for key, value := range expected.Fields {
 					row.Actual[key] = actual[key]
-					if key != "version" && key != "versionNonce" {
+					if key != "version" && key != "versionNonce" && key != "updated" {
 						row.Satisfied = row.Satisfied && equalJSON(actual[key], value)
 					}
 				}

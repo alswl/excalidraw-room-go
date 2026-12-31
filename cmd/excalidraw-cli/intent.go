@@ -134,6 +134,11 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 		}
 		return previewResponse(staged.Plan, staged.Preview, "OK")
 	}
+	if _, exists, err := s.loadNativeMove(wanted.Operation); err != nil {
+		return response{Code: "JOURNAL_UNAVAILABLE"}
+	} else if exists {
+		return conflictIntent("Operation ID already names a fixed relative move.")
+	}
 	if _, ok := s.plans[wanted.Operation]; ok {
 		return conflictIntent("Operation ID already names a drawing preview.")
 	}
