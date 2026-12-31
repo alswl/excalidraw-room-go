@@ -14,6 +14,51 @@ flowchart LR
   HTTP --> Static[Static Files]
 ```
 
+## Native drawing CLI
+
+`excalidraw-cli` creates and joins Excalidraw collaboration rooms, queries and
+edits drawings, and exports Excalidraw JSON, PNG, and SVG. The Go CLI supports
+macOS and Linux on amd64 and arm64. Its local session uses a Unix socket.
+
+- [CLI guide](docs/agent-cli-core.md) covers room setup, command examples, and
+  machine-readable output.
+- [Excalidraw CLI Skill](https://github.com/alswl/excalidraw-collaboration/blob/master/skills/excalidraw-cli/SKILL.md)
+  provides the agent workflow and lives in the collaboration repository.
+
+### Install from source
+
+Before the first CLI release is available, install from the current `master`
+with Go 1.26.5 or later. Substitute a commit SHA for `master` to pin a revision.
+
+```sh
+go install github.com/alswl/excalidraw-room-go/cmd/excalidraw-cli@master
+excalidraw-cli --version
+```
+
+Go installs the binary into `GOBIN`, or into `$(go env GOPATH)/bin` if `GOBIN`
+is unset. Add that directory to your `PATH`.
+
+### Download and verify a release binary
+
+Once a CLI release is available, download both `checksums.txt` and the matching
+`excalidraw-cli-<tag>-<os>-<arch>.tar.gz` from the same
+[GitHub Release](https://github.com/alswl/excalidraw-room-go/releases). Use
+`darwin` for macOS and `linux` for Linux. Choose `amd64` for 64-bit Intel/AMD
+or `arm64` for Apple Silicon and 64-bit Arm Linux.
+
+In the download directory, set `archive` to the exact filename. Verify the
+matching checksum before unpacking and running the binary.
+
+```sh
+archive='excalidraw-cli-<tag>-<os>-<arch>.tar.gz'
+awk -v archive="$archive" '$2 == archive' checksums.txt |
+  shasum -a 256 -c - &&
+  tar -xzf "$archive" &&
+  ./excalidraw-cli --version
+```
+
+Move the verified `excalidraw-cli` binary to a directory on your `PATH`.
+
 ## Run
 
 ```sh
