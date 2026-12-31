@@ -5,6 +5,11 @@ description: Collaborate in a native Excalidraw room with separate CLI sessions.
 
 # Excalidraw collaborative drawing
 
+Work in fast mode by default. If the host exposes model or reasoning
+settings, Flash or low reasoning is suitable for routine drawing. Leave that
+choice to the host or user. Use `layout --selector local` to keep layout
+selection local.
+
 Keep one private local session per participant and use a different socket for
 each agent. Share the invite through a restricted file or stdin. Pass the relay
 URL separately. Keep invite contents out of prompts, command arguments, logs
@@ -15,6 +20,9 @@ nodes and labels while another owns the connecting arrows. Coordinate the
 handoff before changing an object, its binding, or its label. Connecting an
 arrow changes the reverse references on both endpoints, so include those
 changes when agreeing on the edit.
+Run independent edits in parallel only when their objects, references and
+ordering dependencies are disjoint. Use small batches and a separate
+operation ID for each batch.
 
 1. Start `excalidraw-cli serve` once per participant. Use `--create --invite-out FILE`
    for a new random room and add `--seed FILE` if you have an eligible drawing.
@@ -30,7 +38,8 @@ changes when agreeing on the edit.
    `layout`, `import`, and `undo` commands. Use a new operation ID.
    Review all changed elements and references. Ask the user before overwriting
    another participant's changes. See the [command examples](../../docs/agent-cli-core.md).
-4. Pass `{"operation_id":"..."}` to `commit` for the approved operation.
+4. Commit each reviewed batch within the user's authorized scope. Pass
+   `{"operation_id":"..."}` to `commit` and read back through a live peer.
    Exit 6 with `UNCONFIRMED` means
    the outcome requires separate readback. Share the result JSON with another
    participant so they can pass it to `readback --input FILE` through their
@@ -38,6 +47,8 @@ changes when agreeing on the edit.
    If the commit reply was lost, recover the original ID with `commit`.
    Keep the original frame count separate from the recovery's zero new frames.
    Record the affected IDs, per-item evidence and time of observation.
+   Report the outcome, affected IDs and any verification gap. Include full
+   JSON only when requested or needed to recover an uncertain operation.
 5. After exit 5 (`CONFLICT`) or an uncertain or partial result, reread the
    affected objects and compare each intended field. Reconnect when the live
    connection is unavailable and keep another complete replica online while
@@ -98,20 +109,21 @@ live sessions.
 
 ## Select an annotation position
 
-Use `layout` for an existing straight arrow. Review its local candidates
-before committing any edit. Default local placement makes no model
-request. The CLI revalidates and reuses a saved position for the same intent
-while the position remains legal. When the user authorizes the current host to choose, request
-`--selector agent --host`. If the preview returns `awaiting_host`, read only
-the sanitized candidate offer for this decision. Return one listed ID
-through `choose` with the same challenge ID, or abstain. Use the resulting
-preview to check scope.
-An expired answer never grants permission to send a stale plan.
+Use `layout` for an existing straight arrow and review the selected preview.
+An already satisfied intent, a reusable legal position and a single legal
+candidate are resolved locally. With multiple legal candidates, fast mode
+uses one authorized provider call within budget and falls back directly to
+local placement on failure.
 
-Only pass `--decision openai` for an authorized per-operation geometry
-summary. Separately obtain permission for `--decision-preview`.
-Use `--fallback-agent --host` only if the same summary is authorized for
-the current host. Keep raw drawing files, native IDs, room links,
-credentials and local paths out of selector exchanges. The CLI alone
-validates and submits the resulting plan after explicit commit. A peer
-still independently verifies the actual native update.
+Pass `serve --fast-provider openai` or `serve --fast-provider typesafe` only
+with session-wide authorization for geometry summaries. For one operation,
+use an authorized `layout --decision openai` or `--decision typesafe`.
+A key alone grants no disclosure permission. OpenAI's
+`--decision-preview` requires separate image authorization. Keep raw
+drawings, native IDs, room links, credentials and local paths out of
+selector exchanges.
+
+For an authorized host choice, use `--selector agent --host`. If the CLI
+returns `awaiting_host`, use only the sanitized offer and answer with one
+listed ID or abstain through `choose`. Check the resulting preview before
+committing. Keep higher reasoning and further provider calls opt-in.

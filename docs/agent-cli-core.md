@@ -742,13 +742,43 @@ user explicitly authorizes editing that existing label.
 The input is a JSON object with `operation_id`, `drawing_id`, `arrow_id`,
 `label`, and a `dependencies` map from native IDs to observed tokens.
 An optional `bounds` array supplies `[left, top, right, bottom]` in scene
-coordinates. Local selection uses deterministic positions and sends
-zero model requests. One legal candidate is selected locally and an
-empty set returns `NO_LEGAL_CANDIDATES` with reasons. A previously selected
+coordinates. The default `fast` selector uses deterministic local placement
+when the session has no authorized provider. A sole legal candidate is
+selected locally. An empty set returns `NO_LEGAL_CANDIDATES` with reasons.
+A previously selected
 position can be reused for the same intent while it remains legal in a
 fresh local preview. Pure style changes can reuse a position without
 starting a selector. Commit still uses the new preview's exact dependency
-tokens. A stable satisfied intent returns `NOOP` when committed.
+tokens. A stable satisfied intent returns `NOOP` when committed. A reused
+position, sole candidate or satisfied intent needs zero provider requests.
+
+### Fast layout with an authorized provider
+
+At session startup, `serve --fast-provider openai` or
+`serve --fast-provider typesafe` authorizes one provider for geometry
+summaries in fast layout. When multiple legal positions remain, layout
+makes one bounded attempt and uses local placement if it fails. The
+default budget is 800 ms. Fast mode never escalates to a host or a
+higher-reasoning model. Use `layout --selector local` for an individual
+local-only layout, or omit `--fast-provider` when starting a local-only
+session.
+
+Use `layout --decision openai` or `layout --decision typesafe` to authorize
+a provider for a single operation. This explicit provider takes precedence
+over the session's fast provider. The session reads `OPENAI_API_KEY` only
+for OpenAI and `TYPESAFE_API_KEY` only for TypeSafe. A credential by itself
+does not authorize disclosure.
+
+```sh
+"$work/cli" layout --socket "$work/a.sock" --input layout-request.json
+"$work/cli" layout --socket "$work/a.sock" --selector local --input local-layout-request.json
+"$work/cli" layout --socket "$work/a.sock" --decision typesafe --input jev-layout-request.json
+```
+
+TypeSafe uses the Jev `jev-latest` model and a single System One Choice
+question about the offered positions. Jev receives geometry summaries
+only. Each example uses a distinct operation ID in its input file.
+[TypeSafe System One API](https://docs.typesafe.ai/api/system-one)
 
 ### Current Codex or Claude host
 
@@ -773,13 +803,13 @@ If the session receives no answer, asking for the same preview after the
 deadline resolves the local fallback. A commit request at that point
 returns the fallback preview for review before it can send an edit.
 
-### OpenAI Decisions authorization and fallback
+### Explicit OpenAI Decisions and host fallback
 
 `--decision openai` authorizes the sanitized geometry summary for this
 operation. Add `--decision-preview` only with authorization for local
 sanitized candidate preview images. The API request uses
 `gpt-6-luna` and a single choice question. The default fallback is local.
-To allow the current host to evaluate the authorized summary after a
+For the existing explicit workflow, allow the current host to evaluate the authorized summary after a
 Decision failure, add `--fallback-agent --host`. The host fallback
 receives the summary even when the provider was also authorized to
 receive previews. [OpenAI Decisions request and answer formats](https://developers.openai.com/api/docs/guides/decisions#select-from-fixed-options).
@@ -796,8 +826,8 @@ attempts. The host receives only the remaining time within the overall
 deadline. Each authorized selector can be attempted once. Missing
 credentials, refusal, abstention, throttling, invalid IDs and timeouts
 follow the configured fallback. Expired answers are discarded. The
-provider adapter uses the configured `OPENAI_API_KEY` only when an
-authorized Decision attempt is needed. The journal stores operation
+provider adapter reads its key only when an authorized attempt is needed.
+The journal stores operation
 identities and selector results without storing credentials.
 
 Only temporary choice IDs, relative displacement, label dimensions,
@@ -820,7 +850,7 @@ still require separate readback.
 ```sh
 ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
-  -run '^Test(NativeLayoutCLI|NativeDecisionFallbackFixture|DecisionFixture|Selector|SoleAndEmpty)'
+  -run '^Test(NativeLayoutCLI|NativeDecisionFallbackFixture|DecisionFixture|JevFixture|Selector|SoleAndEmpty)'
 ```
 
 The selection trace records the chosen ID, attempt mode, fallback reason,

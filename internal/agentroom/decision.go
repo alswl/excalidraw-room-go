@@ -20,12 +20,21 @@ const decisionsEndpoint = "https://api.openai.com/v1/decisions"
 // NewOpenAIDecision resolves credentials lazily from the application-provided
 // source. The production destination and model are fixed.
 func NewOpenAIDecision(credential func() string) DecisionAttempt {
-	return decisionClient(&http.Client{
+	return decisionClient(singleRequestClient(), decisionsEndpoint, credential)
+}
+
+func singleRequestClient() *http.Client {
+	return &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, decisionsEndpoint, credential)
+	}
 }
 
 func decisionClient(client *http.Client, endpoint string, credential func() string) DecisionAttempt {
+	return choiceClient(client, endpoint, credential, decisionPayload, decodeDecision)
+}
+
+func choiceClient(client *http.Client, endpoint string, credential func() string,
+	encode func([]CandidateSummary, bool) ([]byte, error), decode func([]byte) (DecisionReply, error)) DecisionAttempt {
 	return func(ctx context.Context, candidates []CandidateSummary, allowPreview bool) (DecisionReply, error) {
 		if err := ctx.Err(); err != nil {
 			return DecisionReply{}, err
@@ -37,7 +46,7 @@ func decisionClient(client *http.Client, endpoint string, credential func() stri
 		if key == "" {
 			return DecisionReply{}, SelectionFailure("missing_credentials")
 		}
-		wire, err := decisionPayload(candidates, allowPreview)
+		wire, err := encode(candidates, allowPreview)
 		if err != nil {
 			return DecisionReply{}, SelectionFailure("invalid_preview")
 		}
@@ -66,28 +75,36 @@ func decisionClient(client *http.Client, endpoint string, credential func() stri
 			return DecisionReply{}, SelectionFailure("provider_error")
 		}
 		data, err := io.ReadAll(io.LimitReader(res.Body, (64<<10)+1))
-		var envelope struct {
-			Answers []struct{ Type, Name, Choice string } `json:"answers"`
-			Usage   *DecisionUsage                        `json:"usage"`
-		}
-		if err != nil || len(data) > 64<<10 || json.Unmarshal(data, &envelope) != nil || len(envelope.Answers) != 1 ||
-			envelope.Answers[0].Name != "layout" {
+		if err != nil || len(data) > 64<<10 {
 			return DecisionReply{}, SelectionFailure("invalid_response")
 		}
-		answer := envelope.Answers[0]
-		switch answer.Type {
-		case "refusal":
-			return DecisionReply{Usage: envelope.Usage}, SelectionFailure("refused")
-		case "choice":
-			if answer.Choice == "abstain" {
-				return DecisionReply{Usage: envelope.Usage}, nil
-			}
-			if answer.Choice != "" {
-				return DecisionReply{Choice: answer.Choice, Usage: envelope.Usage}, nil
-			}
-		}
+		return decode(data)
+	}
+}
+
+func decodeDecision(data []byte) (DecisionReply, error) {
+	var envelope struct {
+		Answers []struct{ Type, Name, Choice string } `json:"answers"`
+		Usage   *DecisionUsage                        `json:"usage"`
+	}
+	if json.Unmarshal(data, &envelope) != nil || len(envelope.Answers) != 1 || envelope.Answers[0].Name != "layout" {
 		return DecisionReply{}, SelectionFailure("invalid_response")
 	}
+	answer := envelope.Answers[0]
+	if answer.Type == "refusal" {
+		return DecisionReply{Usage: envelope.Usage}, SelectionFailure("refused")
+	}
+	return choiceReply(answer.Type, answer.Choice, envelope.Usage)
+}
+
+func choiceReply(kind, choice string, usage *DecisionUsage) (DecisionReply, error) {
+	if kind != "choice" || choice == "" {
+		return DecisionReply{}, SelectionFailure("invalid_response")
+	}
+	if choice == "abstain" {
+		choice = ""
+	}
+	return DecisionReply{Choice: choice, Usage: usage}, nil
 }
 
 func decisionPayload(candidates []CandidateSummary, allowPreview bool) ([]byte, error) {

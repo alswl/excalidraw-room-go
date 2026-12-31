@@ -55,6 +55,8 @@ type service struct {
 	intentPlans   map[string]stagedIntent
 	selections    map[string]*selectionJob
 	decision      agentroom.DecisionAttempt
+	jev           agentroom.DecisionAttempt
+	fastProvider  string
 }
 
 func execute(ctx context.Context, args []string) int {
@@ -86,8 +88,8 @@ func execute(ctx context.Context, args []string) int {
 	format := flags.String("format", "excalidraw", "Export format: excalidraw, png, or svg")
 	out := flags.String("output", "", "New export file")
 	previewFile := flags.Bool("preview", false, "Validate a proposed export without creating the file")
-	selector := flags.String("selector", "", "Label selector: local or agent")
-	decision := flags.String("decision", "", "Authorize sanitized geometry for OpenAI Decisions")
+	selector := flags.String("selector", "", "Label selector: fast (default), local, or agent")
+	decision := flags.String("decision", "", "Authorize one provider for this layout: openai or typesafe")
 	previewChoice := flags.Bool("decision-preview", false, "Authorize sanitized candidate PNG previews")
 	host := flags.Bool("host", false, "Enable a candidate exchange with the current host agent")
 	fallback := flags.Bool("fallback-agent", false, "Allow the host inside the shared Decision fallback budget")
@@ -214,6 +216,7 @@ func serve(parent context.Context, args []string) int {
 	inviteOut := flags.String("invite-out", "", "New private file for the generated invitation")
 	seedPath := flags.String("seed", "", "Native drawing file for a newly created room")
 	storageURL := flags.String("storage-url", "", "Self-hosted HTTP storage API base, including its prefix")
+	fastProvider := flags.String("fast-provider", "", "Authorize openai or typesafe to receive fast layout geometry in this session")
 	commandHelp(flags)
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -232,6 +235,9 @@ func serve(parent context.Context, args []string) int {
 	}
 	if wrongModeFlag != "" {
 		return argumentError("Use --" + wrongModeFlag + " only with serve --create.")
+	}
+	if *fastProvider != "" && !validDecisionProvider(*fastProvider) {
+		return argumentError("Use --fast-provider openai or --fast-provider typesafe.")
 	}
 	if *socket == "" || *relay == "" || flags.NArg() != 0 || !privateDirectory(filepath.Dir(*socket)) ||
 		(*create && *inviteOut == "") || (!*create && *invitePath == "") {
@@ -315,7 +321,9 @@ func serve(parent context.Context, args []string) int {
 		}
 	}
 	server := &service{session: session, socket: *socket, journal: journal, plans: make(map[string]agentroom.Plan),
-		decision: agentroom.NewOpenAIDecision(func() string { return os.Getenv("OPENAI_API_KEY") })}
+		fastProvider: *fastProvider,
+		decision:     agentroom.NewOpenAIDecision(func() string { return os.Getenv("OPENAI_API_KEY") }),
+		jev:          agentroom.NewTypeSafeJev(func() string { return os.Getenv("TYPESAFE_API_KEY") })}
 	writeResponse(os.Stdout, response{Code: "OK", Message: "Local session is listening. Use status to check online readiness."})
 	var clients sync.WaitGroup
 	defer clients.Wait()

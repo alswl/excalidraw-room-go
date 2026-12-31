@@ -26,23 +26,33 @@ type selectionFlags struct {
 	AgentMS       int    `json:"agent_ms,omitempty"`
 }
 
-func (f selectionFlags) options() (agentroom.SelectionOptions, error) {
-	if f.Mode != "" && f.Mode != "local" && f.Mode != "agent" ||
-		f.Decision != "" && (f.Decision != "openai" || f.Mode == "agent") ||
+func (f selectionFlags) options(fastProvider string) (agentroom.SelectionOptions, string, error) {
+	if f.Mode != "" && f.Mode != "fast" && f.Mode != "local" && f.Mode != "agent" ||
+		f.Decision != "" && (!validDecisionProvider(f.Decision) || f.Mode == "agent") ||
 		f.Decision == "" && (f.Preview || f.FallbackAgent) ||
+		f.Decision == "typesafe" && (f.Preview || f.FallbackAgent) ||
+		f.Mode == "fast" && f.FallbackAgent ||
 		f.BudgetMS < 0 || f.BudgetMS > 120_000 || f.AgentMS < 0 || f.AgentMS > 120_000 ||
 		f.DecisionMS < 0 || f.DecisionMS > 8_000 {
-		return agentroom.SelectionOptions{}, errors.New("invalid selector flags")
+		return agentroom.SelectionOptions{}, "", errors.New("invalid selector flags")
 	}
 	mode := f.Mode
-	if f.Decision == "openai" {
+	provider := f.Decision
+	if provider == "" && (mode == "" || mode == "fast") && !f.Host {
+		provider = fastProvider
+	}
+	if provider != "" {
 		mode = "decision"
 	}
 	return agentroom.SelectionOptions{
-		Mode: mode, Host: f.Host, AllowSummary: f.Decision == "openai", AllowPreview: f.Preview, FallbackAgent: f.FallbackAgent,
+		Mode: mode, Host: f.Host, AllowSummary: provider != "", AllowPreview: f.Preview, FallbackAgent: f.FallbackAgent,
 		Budget: time.Duration(f.BudgetMS) * time.Millisecond, DecisionBudget: time.Duration(f.DecisionMS) * time.Millisecond,
 		AgentBudget: time.Duration(f.AgentMS) * time.Millisecond,
-	}, nil
+	}, provider, nil
+}
+
+func validDecisionProvider(provider string) bool {
+	return provider == "openai" || provider == "typesafe"
 }
 
 type selectionJob struct {
@@ -63,7 +73,7 @@ func (s *service) layout(ctx context.Context, req request) response {
 	if exactJSON(req.Input, &input) != nil || !journalID.MatchString(input.Operation) {
 		return response{Code: "INVALID_INPUT"}
 	}
-	options, err := req.Selection.options()
+	options, provider, err := req.Selection.options(s.fastProvider)
 	if err != nil {
 		return response{Code: "INVALID_SELECTION_OPTIONS"}
 	}
@@ -141,7 +151,11 @@ func (s *service) layout(ctx context.Context, req request) response {
 			return journalUnavailable(input.Operation)
 		}
 	}
-	job.State = agentroom.StartSelection(ctx, set.Summaries(), options, time.Now(), s.decision)
+	attempt := s.decision
+	if provider == "typesafe" {
+		attempt = s.jev
+	}
+	job.State = agentroom.StartSelection(ctx, set.Summaries(), options, time.Now(), attempt)
 	if job.State.Challenge != nil {
 		fresh, err := s.session.Snapshot(ctx)
 		if err != nil {

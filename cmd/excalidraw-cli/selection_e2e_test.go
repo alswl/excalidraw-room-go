@@ -148,7 +148,8 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	var seed []agentroom.Element
-	for i, name := range []string{"decision-arrow", "timeout-arrow", "fallback-arrow", "racing-arrow"} {
+	for i, name := range []string{"decision-arrow", "timeout-arrow", "fallback-arrow", "racing-arrow",
+		"fast-arrow", "fast-local-arrow", "fast-failure-arrow", "fast-openai-arrow", "fast-override-arrow", "fast-openai-default"} {
 		data, err := json.Marshal(map[string]any{"id": name, "index": fmt.Sprintf("a%d", i), "type": "arrow", "x": 100, "y": 100 + i*180,
 			"width": 440, "height": 0, "angle": 0, "points": [][]int{{0, 0}, {440, 0}}, "version": 1, "versionNonce": i + 1, "isDeleted": false})
 		if err != nil {
@@ -245,6 +246,61 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 	if trace.Selector != "local" || !slices.Equal(trace.Fallback, []string{"throttled", "abstained"}) || len(trace.Attempts) != 2 {
 		t.Fatalf("Decision to host to local: %+v", trace)
 	}
+
+	var jevCalls, openAICalls int
+	s.jev = func(_ context.Context, candidates []agentroom.CandidateSummary, preview bool) (agentroom.DecisionReply, error) {
+		jevCalls++
+		if len(candidates) < 2 || preview || candidates[0].Placeholder != "LABEL" {
+			t.Error("invalid fast disclosure")
+		}
+		return agentroom.DecisionReply{Choice: "c2"}, nil
+	}
+	s.decision = func(context.Context, []agentroom.CandidateSummary, bool) (agentroom.DecisionReply, error) {
+		openAICalls++
+		return agentroom.DecisionReply{Choice: "c2"}, nil
+	}
+	trace = asTrace(s.handle(ctx, makeRequest("default-offline", "fast-local-arrow", selectionFlags{})))
+	if trace.Selector != "local" || trace.ModelCalls != 0 || openAICalls != 0 || jevCalls != 0 {
+		t.Fatalf("default fast disclosed without configuration: %+v", trace)
+	}
+	s.fastProvider = "typesafe"
+	trace = asTrace(s.handle(ctx, makeRequest("configured-fast", "fast-arrow", selectionFlags{})))
+	if trace.Selector != "decision" || trace.Choice != "c2" || trace.ModelCalls != 1 || jevCalls != 1 || openAICalls != 0 {
+		t.Fatalf("fast Jev selection: %+v", trace)
+	}
+	trace = asTrace(s.handle(ctx, makeRequest("reuse-fast", "fast-arrow", selectionFlags{Mode: "fast"})))
+	if trace.Selector != "reused" || trace.ModelCalls != 0 || jevCalls != 1 {
+		t.Fatalf("fast reuse called a provider: %+v", trace)
+	}
+	trace = asTrace(s.handle(ctx, makeRequest("force-local", "fast-override-arrow", selectionFlags{Mode: "local"})))
+	if trace.Selector != "local" || trace.ModelCalls != 0 || jevCalls != 1 || openAICalls != 0 {
+		t.Fatalf("local override called a provider: %+v", trace)
+	}
+	if result := s.handle(ctx, makeRequest("jev-preview", "fast-openai-arrow", selectionFlags{
+		Decision: "typesafe", Preview: true,
+	})); result.Code != "INVALID_SELECTION_OPTIONS" || jevCalls != 1 {
+		t.Fatalf("Jev image disclosure was not rejected: %+v", result)
+	}
+	trace = asTrace(s.handle(ctx, makeRequest("override-provider", "fast-openai-arrow", selectionFlags{Decision: "openai"})))
+	if trace.Selector != "decision" || trace.ModelCalls != 1 || jevCalls != 1 || openAICalls != 1 {
+		t.Fatalf("explicit provider did not override session: %+v", trace)
+	}
+	s.jev = func(context.Context, []agentroom.CandidateSummary, bool) (agentroom.DecisionReply, error) {
+		jevCalls++
+		return agentroom.DecisionReply{}, agentroom.SelectionFailure("throttled")
+	}
+	trace = asTrace(s.handle(ctx, makeRequest("fast-local-fallback", "fast-failure-arrow", selectionFlags{Mode: "fast"})))
+	if trace.Selector != "local" || trace.ModelCalls != 1 || jevCalls != 2 || openAICalls != 1 ||
+		!slices.Equal(trace.Fallback, []string{"throttled"}) {
+		t.Fatalf("fast must fall back directly to local: %+v", trace)
+	}
+	s.fastProvider = "openai"
+	trace = asTrace(s.handle(ctx, makeRequest("fast-openai", "fast-openai-default", selectionFlags{})))
+	if trace.Selector != "decision" || trace.ModelCalls != 1 || jevCalls != 2 || openAICalls != 2 {
+		t.Fatalf("fast OpenAI selection: %+v", trace)
+	}
+	t.Log("fast: zero calls without authorization, one selected provider, legal reuse and local opt-out, direct local fallback")
+	s.fastProvider = ""
 
 	started, release := make(chan struct{}), make(chan struct{})
 	s.decision = func(context.Context, []agentroom.CandidateSummary, bool) (agentroom.DecisionReply, error) {
