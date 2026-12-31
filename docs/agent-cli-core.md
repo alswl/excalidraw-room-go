@@ -55,3 +55,132 @@ The browser, official relay, fork and remote file storage were outside this
 run. The fixed upstream browser revision and installed application
 dependencies were unavailable locally, and the configured Docker socket
 was absent.
+
+## Work with another participant
+
+Build from the product checkout. Use a short private directory to keep the
+Unix socket paths within the platform limit.
+
+```sh
+work=$(mktemp -d /tmp/excalidraw-cli.XXXXXX)
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local go build -o "$work/relay" ./cmd/server
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local go build -o "$work/cli" ./cmd/excalidraw-cli
+PORT=3002 "$work/relay" &
+"$work/cli" serve --socket "$work/a.sock" --relay http://127.0.0.1:3002 \
+  --create --invite-out "$work/invite" --seed cmd/excalidraw-cli/testdata/native-loop.excalidraw &
+```
+
+Wait for A's invitation file and check that A reports `ready`. Then start B
+in the same shell.
+
+```sh
+"$work/cli" status --socket "$work/a.sock"
+"$work/cli" serve --socket "$work/b.sock" --relay http://127.0.0.1:3002 --invite "$work/invite" &
+"$work/cli" status --socket "$work/b.sock"
+```
+
+Wait for both live sessions to list two connections before submitting a write
+for peer verification. Run the following in the same shell.
+
+```sh
+"$work/cli" draw --socket "$work/a.sock" <<'JSON'
+{"operation_id":"nodes-a","kind":"nodes","nodes":[
+  {"id":"ingress","label":"Ingress","x":40,"y":120,"width":130,"height":65},
+  {"id":"worker","label":"Worker","x":340,"y":120,"width":130,"height":65}
+]}
+JSON
+
+# After reviewing the preview, record the commit result. Exit 6 is expected.
+printf '%s\n' '{"operation_id":"nodes-a"}' |
+  "$work/cli" commit --socket "$work/a.sock" > "$work/nodes-result.json"
+"$work/cli" readback --socket "$work/b.sock" --input "$work/nodes-result.json"
+
+printf '%s\n' '{"ids":["ingress","worker"]}' |
+  "$work/cli" query --socket "$work/b.sock" > "$work/nodes.json"
+jq '.data.dependencies | {operation_id:"link-b",kind:"arrow",id:"dispatch",
+  start:"ingress",end:"worker",label:"Dispatch",dependencies:.}' "$work/nodes.json" |
+  "$work/cli" draw --socket "$work/b.sock"
+```
+
+Commit `link-b` on B and read it back on A. A can query the latest `ingress`
+record, then submit a `draw` preview of kind `move` with its dependency token,
+`"id":"ingress"` and an absolute `x` and `y`. The plan includes the affected
+label and straight arrow geometry. Query accepts `ids` and `region` with
+`[left, top, right, bottom]`; region matching uses element bounds. The
+initial drawing commands cover labeled rectangles and straight arrows with
+side midpoint bindings. The CLI rejects unsupported binding, framing and
+group configurations before sending a change.
+
+Keep one full replica online during each reconnect. `export` wraps the
+drawing in `.data`. Save that field to an `.excalidraw` file before leaving the
+last known complete replica. A journal entry is scoped to its local session
+directory. Repeating a submitted operation ID returns the historical record
+with zero new frames. Peer readback currently attributes matching live update
+frames. Matching state after reconnect can aid reconciliation, while a fresh
+initial scene alone leaves the write outcome uncertain.
+
+## Two-CLI self-test and browser rerun
+
+The rerun uses two independent CLI processes and an in-process relay built
+from the unchanged Go server package. It builds the tested CLI with the
+worktree's version and commit stamp. The fixture is
+`cmd/excalidraw-cli/testdata/native-loop.excalidraw`. The original PNG input
+is `public/test64.png`, SHA-256
+`c26e483d464cc792f55a661d5379cd72ef534e9666b0115dd9e5d9277076841d`.
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -v -count=1 ./cmd/excalidraw-cli -run '^TestNative'
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -count=1 ./...
+```
+
+The A01 scene-only run covers seed transfer, node labels, arrow bindings and
+annotation, an absolute node move, original elements and unknown fields, and
+reconnect in both directions with one replica online throughout. The PNG
+test checks the original fixture digest and confirms image seed initialization
+stops with `IMAGE_STORAGE_UNVERIFIED` before any network connection. A01
+still needs verified image storage and independent PNG readback across
+reconnect. The storage fixture profile cannot be qualified on the in-memory
+Go relay alone.
+
+For the A02 browser rerun, configure the build at the pinned upstream
+revision to use the Go relay's URL and its normal storage configuration.
+Open the private room invite in the browser and wait for the original
+elements to render. Move or edit one of the visible nodes, then query its
+native ID and bindings on the CLI. Preview and commit a new CLI edit and
+capture the changed browser canvas. Record the browser revision, relay
+revision, storage configuration, observed versions and nonces, exact CLI
+invocations, results and before/after screenshots. With a compatible storage
+profile, verify the PNG's full bytes independently from its rendered
+visibility. Follow the same procedure for the pinned official relay and
+fork after the upstream-browser and Go-relay run.
+
+A02 remains pending. The installed fork checkout used Yarn and Vite 5.0.12.
+The pinned upstream build requires pnpm and Vite 5.4.21. The configured Docker
+socket was unavailable. Official-relay runtime, existing-fork runtime, remote
+storage and independent browser and Skill acceptance remain unverified.
+
+### Recorded results
+
+The scene-only run on `71afa5d` exited 0, and the two-CLI test passed five
+consecutive runs. The version invocation exited 0 with
+`excalidraw-cli v0.1.0-dev (71afa5d)`.
+
+| Command | Exit | Key output or assertion |
+| --- | ---: | --- |
+| `draw --socket A` for `nodes-a` | 0 | Four element additions in the preview |
+| `draw --socket B` for `link-b` | 0 | Arrow, label and both reverse references in the preview |
+| `draw --socket A` for `move-a` | 0 | Node, node label, arrow and arrow label in the preview |
+| `commit --socket …` for each preview | 6 | `UNCONFIRMED`, one edit batch per commit |
+| `readback --socket …` on each peer | 0 | `OBSERVED` for every expected element |
+| `commit --socket A` after B changes the node | 5 | `CONFLICT`, A's write count stays at two |
+| `reconnect --socket …` on B and then A | 0 | New connection IDs, fresh initial scenes, same element tokens |
+| `leave --socket A` after B leaves | 1 | `LAST_COMPLETE_COPY` |
+| `draw --socket alone` on first join of an existing invitation | 1 | `UNSYNCED` |
+
+`go vet ./...` and the race-instrumented CLI and client tests exited 0.
+One `go test -race ./...` run exited 1 after the existing
+`TestSocketIODisconnect` waited for `broadcast-unfollow`. Repeating the
+existing server suite with `go test -race -count=5 ./pkg/server` on
+`083f238` reproduced the same timeout. A repeat full product run exited 0.

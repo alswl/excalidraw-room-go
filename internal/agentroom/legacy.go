@@ -252,13 +252,30 @@ func repairedBindings(elements []Element) []Element {
 			continue
 		}
 		refs := reverse[id(e)]
-		if slices.Equal(refs, field[[]reference](e, "boundElements")) {
+		if sameReferences(refs, field[[]reference](e, "boundElements")) {
 			continue
 		}
 		result[i] = maps.Clone(e)
 		result[i].set("boundElements", refs)
 	}
 	return result
+}
+
+func sameReferences(a, b []reference) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := make(map[reference]int, len(a))
+	for _, ref := range a {
+		counts[ref]++
+	}
+	for _, ref := range b {
+		if counts[ref] == 0 {
+			return false
+		}
+		counts[ref]--
+	}
+	return true
 }
 
 type legacyEvent struct {

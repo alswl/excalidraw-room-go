@@ -300,7 +300,11 @@ func (s *service) handle(ctx context.Context, req request) response {
 	case "query":
 		return queryScene(status, req.Input)
 	case "export":
-		return response{Code: "OK", Data: map[string]any{"type": "excalidraw", "version": 2, "elements": status.Elements, "appState": map[string]any{}, "files": map[string]any{}}}
+		drawing := map[string]any{"type": "excalidraw", "version": 2, "elements": status.Elements, "appState": map[string]any{}, "files": map[string]any{}}
+		if len(status.UnverifiedImages) > 0 {
+			return response{Code: "UNCONFIRMED", Message: "This drawing export has image references with unverified bytes.", Data: drawing}
+		}
+		return response{Code: "OK", Data: drawing}
 	case "status":
 		status.Elements = nil
 		return response{Code: "OK", Data: status}

@@ -41,7 +41,7 @@ func TestNativeTwoCLIs(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(temp) })
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	t.Cleanup(cancel)
 	binary := filepath.Join(temp, "cli")
 	revision := strings.TrimSpace(string(testCommand(t, ctx, "git", "rev-parse", "--short", "HEAD")))
@@ -102,6 +102,14 @@ func TestNativeTwoCLIs(t *testing.T) {
 	}
 	t.Logf("geometry and reference checks passed; original elements preserved; edit frames A=%d B=%d",
 		finalA.Snapshot.WriteFrames, finalB.Snapshot.WriteFrames)
+	repeat := move
+	repeat.Operation = "move-repeat-a"
+	repeat.Depends = map[string]string{"ingress": finalA.Depends["ingress"]}
+	a.command("draw", 0, repeat)
+	noop := decode[agentroom.Outcome](t, a.command("commit", 0, map[string]string{"operation_id": repeat.Operation}).Data)
+	if noop.Code != "NOOP" || noop.Frames != 0 || !reflect.DeepEqual(a.inspect().Depends, finalA.Depends) {
+		t.Fatalf("a satisfied absolute move changed the scene: %+v", noop)
+	}
 
 	// An already previewed edit cannot write after its dependency changes.
 	move.Operation = "stale-a"

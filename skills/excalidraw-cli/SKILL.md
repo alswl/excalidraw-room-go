@@ -1,0 +1,50 @@
+---
+name: excalidraw-cli
+description: Collaborate in a native Excalidraw room with separate CLI sessions. Use for inspecting scenes, previewing labeled nodes and bound arrows, moving nodes, and verifying edits through a peer.
+---
+
+# Excalidraw collaborative drawing
+
+Keep one private local session per participant and use a different socket for
+each agent. Share the invite through a restricted file or stdin. Pass the relay
+URL separately. Keep invite contents out of prompts, command arguments, logs
+and readback evidence.
+
+Agree on responsibility by object ID. For a flow diagram, one agent can own the
+nodes and labels while another owns the connecting arrows. Coordinate the
+handoff before changing an object, its binding, or its label. Connecting an
+arrow changes the reverse references on both endpoints, so include those
+changes when agreeing on the edit.
+
+1. Start `excalidraw-cli serve` once per participant. Use `--create --invite-out FILE`
+   for a new random room and add `--seed FILE` if you have an eligible drawing.
+   For an existing room use `--invite FILE` or `--invite -`. Use a socket in a
+   mode-0700 directory. Keep the process running between commands.
+2. Check `status --socket PATH` for `ready`. For an existing room, require
+   `scene_init` after join or reconnect. Use `members` to check connections.
+   Connection IDs change on reconnect. Use `watch --after REVISION` to wait
+   for a scene or connection change and inspect the new state.
+3. Run `inspect` or `query` and keep the dependency tokens for the IDs you
+   plan to edit. Submit `draw` with a new operation ID to preview the plan.
+   Review all changed elements and references. Ask the user before overwriting
+   another participant's changes. See the [command examples](../../docs/agent-cli-core.md).
+4. Commit the approved operation ID once. Exit 6 with `UNCONFIRMED` means
+   the outcome requires separate readback. Share the result JSON with another
+   participant so they can run `readback` through their own live connection.
+   Record the affected IDs, per-item evidence and time of observation.
+5. After exit 5 (`CONFLICT`) or an uncertain or partial result, reread the
+   affected objects and compare each intended field. Reconnect when the live
+   connection is unavailable and keep another complete replica online while
+   you reconnect. Preserve the original operation ID in your report. Create
+   a new preview only after you determine what still needs to change.
+6. Export before the last known complete replica leaves. A single agent in a
+   newly created room can draw and export while independent evidence is
+   pending. When the CLI reports unverified image storage, keep the original
+   drawing and PNG locally and report the gap.
+
+`NOOP` means the submitted plan requires zero edits. `OBSERVED` means a
+separate online participant saw the expected version, nonce and fields at the
+reported time. A matching scene copied from the sender on reconnect can help
+reconcile intent. Keep delivery marked uncertain if there is no attributable
+peer update. An observed operation can still be changed later under native
+collaboration rules.

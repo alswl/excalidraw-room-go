@@ -60,7 +60,9 @@ func (s *Session) Readback(ctx context.Context, sent Outcome) (Outcome, error) {
 				row.Satisfied = true
 				for key, value := range expected.Fields {
 					row.Actual[key] = actual[key]
-					row.Satisfied = row.Satisfied && equalJSON(actual[key], value)
+					if key != "version" && key != "versionNonce" {
+						row.Satisfied = row.Satisfied && equalJSON(actual[key], value)
+					}
 				}
 				row.ObservedToken = token(actual)
 				w := r.witnesses[expected.ID]

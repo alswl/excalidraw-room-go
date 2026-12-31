@@ -8,15 +8,16 @@ import (
 )
 
 type Snapshot struct {
-	Connection  string    `json:"connection,omitempty"`
-	State       string    `json:"state"`
-	Source      string    `json:"source,omitempty"`
-	Members     []string  `json:"members"`
-	Elements    []Element `json:"elements"`
-	Buffered    int       `json:"buffered_updates"`
-	Revision    uint64    `json:"revision"`
-	WriteFrames uint64    `json:"write_frames"`
-	Warning     string    `json:"warning,omitempty"`
+	Connection       string    `json:"connection,omitempty"`
+	State            string    `json:"state"`
+	Source           string    `json:"source,omitempty"`
+	Members          []string  `json:"members"`
+	Elements         []Element `json:"elements"`
+	Buffered         int       `json:"buffered_updates"`
+	Revision         uint64    `json:"revision"`
+	WriteFrames      uint64    `json:"write_frames"`
+	Warning          string    `json:"warning,omitempty"`
+	UnverifiedImages []string  `json:"unverified_image_ids,omitempty"`
 }
 
 type witness struct {
@@ -323,6 +324,9 @@ func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
 				clone[key] = json.RawMessage(slices.Clone(value))
 			}
 			snapshot.Elements = append(snapshot.Elements, clone)
+			if field[string](e, "type") == "image" && !field[bool](e, "isDeleted") {
+				snapshot.UnverifiedImages = append(snapshot.UnverifiedImages, id(e))
+			}
 		}
 		if r.ready && (r.localOnly || len(r.snapshot.Members) <= 1) {
 			snapshot.Warning = "Export before leaving if this is the last complete replica."

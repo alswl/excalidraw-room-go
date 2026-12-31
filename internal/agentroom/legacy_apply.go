@@ -207,6 +207,24 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 		if err := checkOrder(r.elements); err != nil {
 			return err
 		}
+		indices := make(map[string]string, len(r.elements))
+		for _, e := range r.elements {
+			indices[field[string](e, "index")] = id(e)
+		}
+		for _, change := range plan.Changes {
+			if change.Create == nil {
+				continue
+			}
+			at := field[string](change.Create, "index")
+			if other := indices[at]; other != "" {
+				result.Conflicts = append(result.Conflicts, other, change.ID)
+			}
+			indices[at] = change.ID
+		}
+		if len(result.Conflicts) > 0 {
+			result.Code = "CONFLICT"
+			return nil
+		}
 		patch := make([]Element, 0, len(plan.Changes))
 		now := time.Now().UnixMilli()
 		for _, change := range plan.Changes {
@@ -335,7 +353,12 @@ func checkPlannedScene(scene map[string]Element, changes []Edit) error {
 		if !touched[id(element)] || field[bool](element, "isDeleted") {
 			continue
 		}
-		if !slices.Equal(field[[]reference](element, "boundElements"), field[[]reference](view[i], "boundElements")) {
+		if knownDrawingType(field[string](element, "type")) {
+			if err := validateDrawingBounds(element); err != nil {
+				return err
+			}
+		}
+		if !sameReferences(field[[]reference](element, "boundElements"), field[[]reference](view[i], "boundElements")) {
 			return failure("BINDING_REPAIR_REQUIRED")
 		}
 		for _, key := range []string{"containerId", "frameId", "startBinding", "endBinding"} {
@@ -349,6 +372,23 @@ func checkPlannedScene(scene map[string]Element, changes []Edit) error {
 				return failure("INVALID_REFERENCE")
 			}
 		}
+	}
+	return nil
+}
+
+func validateDrawingBounds(element Element) error {
+	for _, key := range []string{"x", "y", "width", "height"} {
+		if field[*float64](element, key) == nil {
+			return failure("INVALID_GEOMETRY")
+		}
+	}
+	x, y := field[float64](element, "x"), field[float64](element, "y")
+	width, height := field[float64](element, "width"), field[float64](element, "height")
+	if !validPosition(x, y) || width < 0 || height < 0 || width > 2e6 || height > 2e6 {
+		return failure("INVALID_GEOMETRY")
+	}
+	if field[string](element, "type") != "arrow" && (width <= 0 || height <= 0) {
+		return failure("INVALID_GEOMETRY")
 	}
 	return nil
 }

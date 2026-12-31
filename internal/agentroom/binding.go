@@ -53,12 +53,16 @@ func (d Drawing) Draft(snapshot Snapshot) (Draft, error) {
 		return result, failure("CONFLICT")
 	}
 	var index string
+	var last Element
 	if len(snapshot.Elements) > 0 {
-		last := snapshot.Elements[len(snapshot.Elements)-1]
+		last = snapshot.Elements[len(snapshot.Elements)-1]
 		index = field[string](last, "index")
-		result.Depends[id(last)] = token(last)
 	}
 	add := func(element Element) {
+		if last != nil {
+			result.Depends[id(last)] = token(last)
+			last = nil
+		}
 		index = nextIndex(index)
 		element.set("index", index)
 		result.Edits = append(result.Edits, Edit{ID: id(element), Create: element})
