@@ -6,7 +6,7 @@ import (
 
 	"github.com/alswl/excalidraw-room-go/pkg/config"
 	"github.com/go-chi/chi/v5"
-	socketio "github.com/zishang520/socket.io/v2/socket"
+	socketio "github.com/zishang520/socket.io/servers/socket/v3"
 )
 
 // Server combines the HTTP handler and Socket.IO lifecycle that must be
