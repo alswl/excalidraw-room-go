@@ -184,3 +184,89 @@ One `go test -race ./...` run exited 1 after the existing
 `TestSocketIODisconnect` waited for `broadcast-unfollow`. Repeating the
 existing server suite with `go test -race -count=5 ./pkg/server` on
 `083f238` reproduced the same timeout. A repeat full product run exited 0.
+
+## Intent previews and conflict handling
+
+Use `intent` when you own a labeled rectangular node and want to reapply
+declared fields safely. It returns the same preview and dependency shape as
+`draw`, together with logical-to-native identities. Use a stable `drawing_id`
+and logical node `id`. Use a new `operation_id` for each explicit submission.
+For a new logical node, provide `label`, `x`, `y`, `width`, and `height`.
+Once you have independent evidence, later intents can specify only the
+fields to change. Existing drawing commands remain available for explicit
+native-ID edits. Intent compares and protects the state of its own mapped
+nodes and reports a conflict when the mapping is uncertain or tombstoned.
+
+Use the two running sessions from the earlier example.
+
+```sh
+"$work/cli" intent --socket "$work/a.sock" <<'JSON'
+{"operation_id":"create-queue","drawing_id":"dispatch-flow","nodes":[
+  {"id":"queue","label":"Queue","x":40,"y":280,"width":130,"height":64}
+]}
+JSON
+printf '%s\n' '{"operation_id":"create-queue"}' |
+  "$work/cli" commit --socket "$work/a.sock" > "$work/queue-result.json"
+
+jq -n --arg socket "$work/b.sock" \
+  '{operation_id:"create-queue",observer_socket:$socket}' |
+  "$work/cli" verify --socket "$work/a.sock"
+```
+
+Review the preview before committing. Exit 6 after the single batch means
+independent evidence is still required. `verify` asks the separate CLI on
+the supplied private socket to check its live update and independently
+observed node fields. Run it once that participant has received the update.
+A timeout, partial match, or unavailable peer keeps the operation
+`UNCONFIRMED`. A matching initial scene served by the submitting session
+can reconcile actual fields and still leave the write unconfirmed.
+
+The local journal beside the session socket persists the room, drawing,
+stable object mapping, verified field baseline, last explicit declaration
+and operation identity. Reuse the same socket path and journal across
+restarts. Verification can advance the observed baseline without changing
+what was last declared. A label-only preview uses the current node geometry.
+If a later request repeats an old position declaration, a human's newer
+position is preserved. The result includes the preserved fields and
+`semantic_satisfied: false` when they differ from the declaration. A changed
+declaration competing with a later change to the same field reports
+`CONFLICT` and includes the baseline, current value and requested value.
+
+Coordinates and sizes are absolute. An optional `dx` or `dy` is resolved
+against the live position once for the operation ID. The absolute target
+persists across restart, and commit rechecks the dependencies from preview.
+Position, size and arrow point tolerances are `0.000001` canvas units. The
+angle comparison tolerance is `0.000000001` radians. Label text, native
+identities and binding references compare exactly. Resizing recomputes the
+affected labels and straight arrow endpoints from the final node geometry.
+This intent slice covers labeled rectangles and their supported straight
+arrow dependencies. Grouped, framed and unsupported bindings require a
+separate supported editing path.
+
+### Convergence self-test
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -v -count=1 ./cmd/excalidraw-cli -run '^TestNativeIntentConvergence$'
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -count=1 ./...
+```
+
+For an exported source archive, set `EXCALIDRAW_CLI_TEST_COMMIT` to the
+recorded revision to stamp the fixture binary. The convergence test runs two
+separate CLI processes against the unchanged Go relay. A test-only WebSocket
+gate holds two same-object updates until both local preflights have finished.
+
+| Scenario | Product self-test evidence |
+| --- | --- |
+| A03 and A12, satisfied repeats | 100 fresh operation IDs return `NOOP` (0). Both participants retain the same native element state, versions and nonces. The rounds produce zero model calls and zero edit frames. |
+| A04, manual movement and old position replay | The peer moves the node. The tracked label edit changes one element and independent verification captures the new position. Replaying the old coordinates returns `NOOP` with two preserved fields. |
+| A05 and A09, stale and concurrent writes | A dependency edit after preview yields exit 5 and zero frames. Disjoint edits are both observed. Same-object writers can each send once before receiving the competing update. The lower nonce wins at equal version, and the losing write remains unconfirmed. |
+| A10, native ordering | Unit vectors cover both delete arrival orders, version/nonce ties and editing protection. Visual order and native index validity are checked independently. |
+| A11, uncertain delivery | Partial evidence and a matching sender-served initial scene stay `UNCONFIRMED` (6). Reconnect before commit invalidates the old connection and emits zero edit frames. |
+| A13, geometry and identity | Absolute move and scale round trips restore the original geometry and bound endpoints. The same logical ID and resolved relative target survive reconnect or daemon restart. Unknown ownership, missing references and tombstones are ineligible. |
+
+The manual edits in this run come from the second CLI. Browser-originated
+edits, browser/archive rendering and online PNG storage remain separate
+verification work. Selector-in-flight behavior and reuse of an evaluated
+candidate require the optional selection slice.

@@ -301,7 +301,7 @@ func newLabel(key, parent, text string, x, y float64) Element {
 	} {
 		label.set(field, value)
 	}
-	width := float64(utf8.RuneCountInString(text)) * 11
+	width := labelWidth(text, 20)
 	setBounds(label, x-width/2, y-12.5, width, 25)
 	return label
 }

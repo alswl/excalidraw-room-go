@@ -23,16 +23,21 @@ type ItemObservation struct {
 }
 
 type Outcome struct {
-	Code      string            `json:"code"`
-	Operation string            `json:"operation_id"`
-	Sender    string            `json:"sender,omitempty"`
-	RoomTag   string            `json:"room_tag,omitempty"`
-	Observer  string            `json:"observer,omitempty"`
-	Effects   []Effect          `json:"effects,omitempty"`
-	Items     []ItemObservation `json:"items,omitempty"`
-	Conflicts []string          `json:"conflict_ids,omitempty"`
-	Frames    int               `json:"write_frames"`
-	Gap       string            `json:"gap,omitempty"`
+	Code              string             `json:"code"`
+	Operation         string             `json:"operation_id"`
+	Sender            string             `json:"sender,omitempty"`
+	RoomTag           string             `json:"room_tag,omitempty"`
+	Observer          string             `json:"observer,omitempty"`
+	Effects           []Effect           `json:"effects,omitempty"`
+	Items             []ItemObservation  `json:"items,omitempty"`
+	Conflicts         []string           `json:"conflict_ids,omitempty"`
+	Frames            int                `json:"write_frames"`
+	Gap               string             `json:"gap,omitempty"`
+	IntentIDs         map[string]string  `json:"intent_ids,omitempty"`
+	VerifiedBaseline  map[string]Element `json:"verified_baseline,omitempty"`
+	Preserved         []IntentDifference `json:"preserved,omitempty"`
+	ModelCalls        int                `json:"model_calls"`
+	SemanticSatisfied *bool              `json:"semantic_satisfied,omitempty"`
 }
 
 func (s *Session) Readback(ctx context.Context, sent Outcome) (Outcome, error) {
@@ -79,6 +84,19 @@ func (s *Session) Readback(ctx context.Context, sent Outcome) (Outcome, error) {
 		}
 		if all {
 			result.Code = "OBSERVED"
+			if len(sent.IntentIDs) > 0 {
+				result.VerifiedBaseline = make(map[string]Element, len(sent.IntentIDs))
+				for logical, key := range sent.IntentIDs {
+					fields := intentFields(current, key)
+					if fields == nil {
+						result.Code = "UNCONFIRMED"
+						result.Gap = "A requested baseline has missing or unsafe references."
+						result.VerifiedBaseline = nil
+						return nil
+					}
+					result.VerifiedBaseline[logical] = fields
+				}
+			}
 		}
 		return nil
 	})

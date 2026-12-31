@@ -28,7 +28,10 @@ const maxElements = 10000
 type Element map[string]json.RawMessage
 
 func field[T any](e Element, key string) (value T) {
-	_ = json.Unmarshal(e[key], &value)
+	if json.Unmarshal(e[key], &value) != nil {
+		var zero T
+		return zero
+	}
 	return value
 }
 

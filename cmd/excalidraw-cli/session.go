@@ -30,7 +30,7 @@ const helpText = `excalidraw-cli keeps an independent native room session for ea
   excalidraw-cli COMMAND --socket PATH [--input FILE]
 
 Use --invite - for a secret on stdin. Session socket directories must be private.
-Commands: status, members, watch, inspect, query, draw, preview, commit, readback, export,
+Commands: status, members, watch, inspect, query, draw, preview, intent, commit, readback, verify, export,
           reconnect, leave. JSON input defaults to stdin where required.
 Watch accepts --after REVISION. Use leave --allow-last-copy to leave a sole replica.
 `
@@ -43,10 +43,11 @@ type request struct {
 }
 
 type service struct {
-	session *agentroom.Session
-	journal string
-	mu      sync.Mutex
-	plans   map[string]agentroom.Plan
+	session     *agentroom.Session
+	journal     string
+	mu          sync.Mutex
+	plans       map[string]agentroom.Plan
+	intentPlans map[string]stagedIntent
 }
 
 func execute(ctx context.Context, args []string) int {
@@ -77,7 +78,7 @@ func execute(ctx context.Context, args []string) int {
 	}
 	req := request{Command: args[0], After: *after, AllowLast: *allowLast}
 	switch req.Command {
-	case "preview", "draw", "query", "commit", "readback":
+	case "preview", "draw", "query", "intent", "commit", "readback", "verify":
 		reader := io.Reader(os.Stdin)
 		if *input != "-" {
 			file, err := os.Open(*input)
@@ -94,35 +95,50 @@ func execute(ctx context.Context, args []string) int {
 	default:
 		return writeLocalError(os.Stderr, "Unknown command. See --help.")
 	}
-	if !privateDirectory(filepath.Dir(*socket)) {
-		return writeLocalError(os.Stderr, "Use a private session socket directory.")
-	}
-	info, err := os.Lstat(*socket)
-	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0077 != 0 {
-		return writeLocalError(os.Stderr, "Session socket is unavailable.")
-	}
-	connection, err := (&net.Dialer{}).DialContext(ctx, "unix", *socket)
+	raw, err := exchangeLocal(ctx, *socket, req)
 	if err != nil {
-		return writeLocalError(os.Stderr, "Cannot connect to the local session.")
-	}
-	defer func() { _ = connection.Close() }()
-	defer context.AfterFunc(ctx, func() { _ = connection.Close() })()
-	_ = connection.SetDeadline(time.Now().Add(commandTimeout + time.Second))
-	if err := json.NewEncoder(connection).Encode(req); err != nil {
-		return 1
-	}
-	if err := connection.(*net.UnixConn).CloseWrite(); err != nil {
-		return 1
+		return writeLocalError(os.Stderr, err.Error())
 	}
 	var result struct {
 		Code string `json:"code"`
 	}
-	var raw json.RawMessage
-	if readJSON(connection, &raw) != nil || json.Unmarshal(raw, &result) != nil || result.Code == "" {
+	if json.Unmarshal(raw, &result) != nil || result.Code == "" {
 		return writeLocalError(os.Stderr, "No valid reply from the local session.")
 	}
 	fmt.Println(string(raw))
 	return exitCode(result.Code)
+}
+
+func exchangeLocal(ctx context.Context, path string, req request) (json.RawMessage, error) {
+	if !privateDirectory(filepath.Dir(path)) {
+		return nil, errors.New("use a private session socket directory")
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("session socket is unavailable")
+	}
+	connection, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
+	if err != nil {
+		return nil, errors.New("cannot connect to the local session")
+	}
+	defer func() { _ = connection.Close() }()
+	defer context.AfterFunc(ctx, func() { _ = connection.Close() })()
+	deadline := time.Now().Add(commandTimeout + time.Second)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	_ = connection.SetDeadline(deadline)
+	if err := json.NewEncoder(connection).Encode(req); err != nil {
+		return nil, errors.New("could not send the local command")
+	}
+	if err := connection.(*net.UnixConn).CloseWrite(); err != nil {
+		return nil, errors.New("could not send the local command")
+	}
+	var raw json.RawMessage
+	if readJSON(connection, &raw) != nil {
+		return nil, errors.New("no valid reply from the local session")
+	}
+	return raw, nil
 }
 
 func serve(parent context.Context, args []string) int {
@@ -235,10 +251,17 @@ func (s *service) handle(ctx context.Context, req request) response {
 	switch req.Command {
 	case "draw":
 		return s.draw(ctx, req)
-	case "preview", "commit":
+	case "preview", "commit", "intent", "verify":
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return s.write(ctx, req)
+		switch req.Command {
+		case "intent":
+			return s.previewIntent(ctx, req.Input)
+		case "verify":
+			return s.verifyIntent(ctx, req.Input)
+		default:
+			return s.write(ctx, req)
+		}
 	case "readback":
 		var sent agentroom.Outcome
 		if json.Unmarshal(req.Input, &sent) != nil {
@@ -262,6 +285,15 @@ func (s *service) handle(ctx context.Context, req request) response {
 					result := agentroom.Outcome{Code: "UNCONFIRMED", Operation: sent.Operation, Gap: "The submitting session cannot verify its own operation."}
 					return response{Code: result.Code, Data: result}
 				}
+			}
+		}
+		if len(sent.IntentIDs) > 0 {
+			store, err := s.loadIntents()
+			if err != nil {
+				return response{Code: "JOURNAL_UNAVAILABLE"}
+			}
+			if own, ok := store.Operations[sent.Operation]; ok && own.Result.Sender == sent.Sender && own.Result.RoomTag == sent.RoomTag {
+				return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: sent.Operation, Gap: "The submitting session cannot verify its own operation."}}
 			}
 		}
 		result, err := s.session.Readback(ctx, sent)
@@ -324,6 +356,10 @@ func (s *service) write(ctx context.Context, req request) response {
 	var draft agentroom.Draft
 	if json.Unmarshal(req.Input, &draft) != nil || !journalID.MatchString(draft.Operation) {
 		return response{Code: "INVALID_INPUT"}
+	}
+	intentResult, handled := s.intentWrite(ctx, req.Command, draft)
+	if handled {
+		return intentResult
 	}
 	record := filepath.Join(s.journal, draft.Operation+".json")
 	if file, err := os.Open(record); err == nil {

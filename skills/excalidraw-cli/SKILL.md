@@ -48,3 +48,10 @@ reported time. A matching scene copied from the sender on reconnect can help
 reconcile intent. Keep delivery marked uncertain if there is no attributable
 peer update. An observed operation can still be changed later under native
 collaboration rules.
+
+For a managed labeled node, use `intent` with a stable drawing ID and logical
+node ID. Declare only the fields the user wants to change. After a sent
+intent, use `verify` against the other participant's private live socket
+before using that operation as a verified baseline. If an old position
+declaration returns `NOOP` with preserved fields, report the retained human
+position. Keep the same operation ID when checking an uncertain result.

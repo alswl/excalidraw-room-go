@@ -27,6 +27,7 @@ type Draft struct {
 	Operation string            `json:"operation_id"`
 	Depends   map[string]string `json:"dependencies"`
 	Edits     []Edit            `json:"edits"`
+	intent    bool
 }
 
 type Plan struct {
@@ -86,7 +87,7 @@ func (s *Session) Preview(ctx context.Context, draft Draft) (Plan, error) {
 		if !r.ready || len(r.snapshot.Members) == 0 {
 			return failure("UNSYNCED")
 		}
-		if !operationPattern.MatchString(draft.Operation) || len(draft.Edits) == 0 || len(draft.Edits) > 128 {
+		if !operationPattern.MatchString(draft.Operation) || (len(draft.Edits) == 0 && !draft.intent) || len(draft.Edits) > 128 {
 			return failure("INVALID_PLAN")
 		}
 		plan.connection = r.snapshot.Connection
@@ -137,7 +138,11 @@ func (s *Session) Preview(ctx context.Context, draft Draft) (Plan, error) {
 				if !validPatchField(key, value) {
 					return failure("INVALID_PATCH")
 				}
-				if !equalJSON(value, before[key]) {
+				same := equalJSON(value, before[key])
+				if draft.intent {
+					same = matchesField(key, before[key], value)
+				}
+				if !same {
 					next[key] = value
 					changed[key] = value
 				}
@@ -405,15 +410,28 @@ func checkSeed(seed []Element) error {
 }
 
 func checkOrder(elements []Element) error {
-	last := ""
-	for _, e := range elements {
-		index := field[string](e, "index")
-		if index <= last || !validLegacyIndex(index) {
-			return failure("INVALID_NATIVE_ORDER")
-		}
-		last = index
+	if !validNativeIndices(elements) || !inNativeOrder(elements) {
+		return failure("INVALID_NATIVE_ORDER")
 	}
 	return nil
+}
+
+func validNativeIndices(elements []Element) bool {
+	seen := make(map[string]bool, len(elements))
+	for _, e := range elements {
+		index := field[string](e, "index")
+		if seen[index] || !validLegacyIndex(index) {
+			return false
+		}
+		seen[index] = true
+	}
+	return true
+}
+
+func inNativeOrder(elements []Element) bool {
+	return slices.IsSortedFunc(elements, func(a, b Element) int {
+		return strings.Compare(field[string](a, "index"), field[string](b, "index"))
+	})
 }
 
 func validLegacyIndex(index string) bool {
