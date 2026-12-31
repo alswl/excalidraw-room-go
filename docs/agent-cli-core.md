@@ -450,3 +450,107 @@ ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
 The product run uses the loopback HTTP file API fixture unless a disposable
 self-hosted storage URL is supplied. Browser canvas visibility, rendering
 parity and independent acceptance remain separate checks.
+
+## Optional arrow-label selection
+
+`layout` previews a label on an existing straight native arrow. Provide
+the arrow ID and its current dependency token, a stable drawing ID, the
+label text and an operation ID. The CLI checks candidate positions against
+element bounds, overlaps and native bindings. If the arrow already has
+the requested label, a repeated unadjusted intent needs no edit.
+Use `adjust_label_id` and the label's dependency token only when the
+user explicitly authorizes editing that existing label.
+
+```sh
+"$work/cli" layout --socket "$work/a.sock" --input layout-request.json
+```
+
+The input is a JSON object with `operation_id`, `drawing_id`, `arrow_id`,
+`label`, and a `dependencies` map from native IDs to observed tokens.
+An optional `bounds` array supplies `[left, top, right, bottom]` in scene
+coordinates. Local selection uses deterministic positions and sends
+zero model requests. One legal candidate is selected locally and an
+empty set returns `NO_LEGAL_CANDIDATES` with reasons. A previously selected
+position can be reused when its intent, dependencies and legal candidates
+still match. A stable satisfied intent returns `NOOP` when committed.
+
+### Current Codex or Claude host
+
+For an explicitly available current host, use `--selector agent --host`.
+If the response state is `awaiting_host`, the current host can inspect the
+sanitized candidate IDs, relative differences and constraints. Return one
+listed ID with the same challenge ID, or omit the candidate ID to
+abstain. The host exchange is local CLI input and output. No subprocess
+or model service is started for it.
+
+```sh
+"$work/cli" layout --socket "$work/a.sock" --selector agent --host --input layout-request.json
+printf '%s\n' '{"challenge_id":"ID_FROM_OFFER","candidate_id":"c2"}' |
+  "$work/cli" choose --socket "$work/a.sock"
+```
+
+Read the resulting local preview before explicitly submitting its
+operation ID through `commit`. In an unattended shell, omit `--host`
+and the CLI uses local placement. An expired or invalid host answer
+cannot select a placement, and repeated challenge answers are rejected.
+If the session receives no answer, asking for the same preview after the
+deadline resolves the local fallback. A commit request at that point
+returns the fallback preview for review before it can send an edit.
+
+### OpenAI Decisions authorization and fallback
+
+`--decision openai` authorizes the sanitized geometry summary for this
+operation. Add `--decision-preview` only with authorization for local
+sanitized candidate preview images. The API request uses
+`gpt-6-luna` and a single choice question. The default fallback is local.
+To allow the current host to evaluate the authorized summary after a
+Decision failure, add `--fallback-agent --host`. The host fallback
+receives the summary even when the provider was also authorized to
+receive previews. [OpenAI Decisions request and answer formats](https://developers.openai.com/api/docs/guides/decisions#select-from-fixed-options).
+
+```sh
+"$work/cli" layout --socket "$work/a.sock" --input synthetic-layout.json \
+  --decision openai --fallback-agent --host --budget-ms 2500 \
+  --decision-ms 800 --agent-ms 1300
+```
+
+The 800 ms Decision cap applies by default. `--budget-ms` limits total
+selector waiting, while `--decision-ms` and `--agent-ms` cap individual
+attempts. The host receives only the remaining time within the overall
+deadline. Each authorized selector can be attempted once. Missing
+credentials, refusal, abstention, throttling, invalid IDs and timeouts
+follow the configured fallback. Expired answers are discarded. The
+provider adapter uses the configured `OPENAI_API_KEY` only when an
+authorized Decision attempt is needed. The journal stores operation
+identities and selector results without storing credentials.
+
+Only temporary choice IDs, relative displacement, label dimensions,
+the local arrow vector and a fixed text placeholder are disclosed for
+this annotation task. Authorized previews are schematic PNGs made from
+those same fields. Original text, images, room links and keys, native
+IDs, scene JSON and local paths remain local. Geometry can still reveal
+structure. Obtain separate authorization for any existing real drawing.
+The fixed product self-tests use synthetic inputs and a loopback HTTP
+fixture, with no production credential access.
+
+### Revalidation and self-test
+
+Selection grants no write authority. The CLI rechecks binding
+dependencies and occupied candidate regions after an answer and again
+before commit. A changed dependency can return `CONFLICT` with zero
+write frames even if a model returned a valid ID. Native write results
+still require separate readback.
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
+  -run '^Test(NativeLayoutCLI|NativeDecisionFallbackFixture|DecisionFixture|Selector|SoleAndEmpty)'
+```
+
+The selection trace records the chosen ID, attempt mode, fallback reason,
+elapsed time, model-call count, and any usage fields returned by the
+provider. The fixture tests cover local, authorized summary, authorized
+preview, throttling, late and invalid answers, absent credentials,
+abstention, empty and sole candidates, and stale dependencies. Real
+provider latency, billed cost, blind preference and rework require the
+separately authorized synthetic benchmark.

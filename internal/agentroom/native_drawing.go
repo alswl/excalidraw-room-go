@@ -425,12 +425,11 @@ func (e *nativeEditor) placeLabel(key string, parent Element) error {
 	}
 	x, y := center(parent)
 	if field[string](parent, "type") == "arrow" {
-		points := field[[][]float64](parent, "points")
-		if len(points) != 2 || len(points[0]) != 2 || len(points[1]) != 2 {
-			return failure("UNSUPPORTED_BINDING")
+		var err error
+		x, y, err = arrowLabelCenter(parent, label)
+		if err != nil {
+			return err
 		}
-		x = field[float64](parent, "x") + (points[0][0]+points[1][0])/2
-		y = field[float64](parent, "y") + (points[0][1]+points[1][1])/2
 	} else if field[float64](label, "width")+10 > field[float64](parent, "width") {
 		return failure("LABEL_DOES_NOT_FIT")
 	}

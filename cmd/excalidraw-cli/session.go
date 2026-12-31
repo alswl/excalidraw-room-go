@@ -30,7 +30,7 @@ const helpText = `excalidraw-cli keeps an independent native room session for ea
   excalidraw-cli COMMAND --socket PATH [--input FILE]
 
 Use --invite - for a secret on stdin. Session socket directories must be private.
-Commands: status, members, watch, inspect, query, draw, preview, intent, commit, readback, verify, edit, undo, import, asset, export, storage-snapshot,
+Commands: status, members, watch, inspect, query, draw, preview, intent, layout, choose, commit, readback, verify, edit, undo, import, asset, export, storage-snapshot,
           reconnect, leave. JSON input defaults to stdin where required.
 Watch accepts --after REVISION. Use leave --allow-last-copy to leave a sole replica.
 `
@@ -40,6 +40,7 @@ type request struct {
 	Input     json.RawMessage `json:"input,omitempty"`
 	After     uint64          `json:"after,omitempty"`
 	AllowLast bool            `json:"allow_last,omitempty"`
+	Selection selectionFlags  `json:"selection,omitempty"`
 }
 
 type service struct {
@@ -48,6 +49,8 @@ type service struct {
 	mu          sync.Mutex
 	plans       map[string]agentroom.Plan
 	intentPlans map[string]stagedIntent
+	selections  map[string]*selectionJob
+	decision    agentroom.DecisionAttempt
 }
 
 func execute(ctx context.Context, args []string) int {
@@ -73,6 +76,14 @@ func execute(ctx context.Context, args []string) int {
 	format := flags.String("format", "excalidraw", "Export format: excalidraw, png, or svg")
 	out := flags.String("output", "", "New export file")
 	previewFile := flags.Bool("preview", false, "Validate a proposed export without creating the file")
+	selector := flags.String("selector", "", "Label selector: local or agent")
+	decision := flags.String("decision", "", "Authorize sanitized geometry for OpenAI Decisions")
+	previewChoice := flags.Bool("decision-preview", false, "Authorize sanitized candidate PNG previews")
+	host := flags.Bool("host", false, "Enable a candidate exchange with the current host agent")
+	fallback := flags.Bool("fallback-agent", false, "Allow the host inside the shared Decision fallback budget")
+	budget := flags.Int("budget-ms", 0, "Total selector waiting budget in milliseconds")
+	decisionBudget := flags.Int("decision-ms", 0, "Decision per-attempt limit in milliseconds")
+	agentBudget := flags.Int("agent-ms", 0, "Host per-attempt limit in milliseconds")
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -85,9 +96,14 @@ func execute(ctx context.Context, args []string) int {
 	if *socket == "" || flags.NArg() != 0 {
 		return writeLocalError(os.Stderr, "Provide --socket and the command flags.")
 	}
-	req := request{Command: args[0], After: *after, AllowLast: *allowLast}
+	policy := selectionFlags{Mode: *selector, Decision: *decision, Preview: *previewChoice, Host: *host, FallbackAgent: *fallback,
+		BudgetMS: *budget, DecisionMS: *decisionBudget, AgentMS: *agentBudget}
+	if args[0] != "layout" && policy != (selectionFlags{}) {
+		return writeLocalError(os.Stderr, "Selector flags apply only to layout previews.")
+	}
+	req := request{Command: args[0], After: *after, AllowLast: *allowLast, Selection: policy}
 	switch req.Command {
-	case "preview", "draw", "query", "intent", "commit", "readback", "verify", "asset", "edit", "undo", "import":
+	case "preview", "draw", "query", "intent", "commit", "readback", "verify", "asset", "edit", "undo", "import", "layout", "choose":
 		reader := io.Reader(os.Stdin)
 		if *input != "-" {
 			file, err := os.Open(*input)
@@ -250,7 +266,8 @@ func serve(parent context.Context, args []string) int {
 			return writeLocalError(os.Stderr, "Cannot create the private invitation file.")
 		}
 	}
-	server := &service{session: session, journal: journal, plans: make(map[string]agentroom.Plan)}
+	server := &service{session: session, journal: journal, plans: make(map[string]agentroom.Plan),
+		decision: agentroom.NewOpenAIDecision(func() string { return os.Getenv("OPENAI_API_KEY") })}
 	writeResponse(os.Stdout, response{Code: "OK", Message: "Local session is listening. Use status to check online readiness."})
 	var clients sync.WaitGroup
 	defer clients.Wait()
@@ -283,12 +300,16 @@ func (s *service) handle(ctx context.Context, req request) response {
 	switch req.Command {
 	case "draw":
 		return s.draw(ctx, req)
-	case "preview", "commit", "intent", "verify", "edit", "undo", "import":
+	case "preview", "commit", "intent", "verify", "edit", "undo", "import", "layout", "choose":
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		switch req.Command {
 		case "intent":
 			return s.previewIntent(ctx, req.Input)
+		case "layout":
+			return s.layout(ctx, req)
+		case "choose":
+			return s.choose(ctx, req.Input)
 		case "verify":
 			return s.verifyIntent(ctx, req.Input)
 		case "edit", "undo", "import":
@@ -439,6 +460,23 @@ func (s *service) write(ctx context.Context, req request) response {
 	} else if exists && (req.Command == "preview" || s.plans[draft.Operation].Operation == "") {
 		return response{Code: "PREVIEW_REQUIRED", Message: "Preview the original relative edit to recover its fixed target."}
 	}
+	if job := s.selections[draft.Operation]; req.Command == "commit" && job != nil && job.State.Challenge != nil &&
+		!time.Now().Before(job.State.Challenge.Deadline) {
+		job.State = job.State.Answer("", time.Now())
+		job.Challenge = ""
+		result := s.finishSelection(ctx, job)
+		if result.Code == "OK" {
+			result.Code = "PREVIEW_REQUIRED"
+			result.Message = "The host wait expired. Review the local fallback before committing."
+		}
+		return result
+	}
+	if job := s.selections[draft.Operation]; job != nil && (req.Command == "preview" || job.Plan == nil) {
+		return response{Code: "PREVIEW_REQUIRED", Message: "Finish the layout selection before committing its operation."}
+	}
+	if _, err := os.Stat(s.selectionPath(draft.Operation)); err == nil && s.plans[draft.Operation].Operation == "" {
+		return response{Code: "PREVIEW_REQUIRED", Message: "The earlier selection is unavailable. Do not replay the operation; use a fresh preview."}
+	}
 	if req.Command == "preview" {
 		return s.stage(ctx, draft)
 	}
@@ -473,6 +511,7 @@ func (s *service) write(ctx context.Context, req request) response {
 		return privateWrite(record, data)
 	})
 	delete(s.plans, draft.Operation)
+	delete(s.selections, draft.Operation)
 	if err != nil {
 		return response{Code: agentroom.Code(err), Data: result}
 	}

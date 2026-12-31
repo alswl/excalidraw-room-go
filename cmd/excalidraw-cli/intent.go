@@ -139,6 +139,13 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 	} else if exists {
 		return conflictIntent("Operation ID already names a fixed relative move.")
 	}
+	if s.selections[wanted.Operation] != nil {
+		return conflictIntent("Operation ID already names a layout preview.")
+	}
+	if _, err := os.Stat(s.selectionPath(wanted.Operation)); err == nil {
+		return conflictIntent("Operation ID already names a selector attempt.")
+	}
+
 	if _, ok := s.plans[wanted.Operation]; ok {
 		return conflictIntent("Operation ID already names a drawing preview.")
 	}

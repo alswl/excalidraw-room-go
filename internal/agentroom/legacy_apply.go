@@ -34,6 +34,7 @@ type Draft struct {
 	remapped                 *NativeRemap
 	observedScope            map[string]string
 	observedOrder            string
+	layout                   *layoutGuard
 }
 
 type Plan struct {
@@ -50,6 +51,8 @@ type Plan struct {
 	verifiedAssets           map[string]string
 	Remapped                 *NativeRemap `json:"remapped,omitempty"`
 	AssetIDs                 []string     `json:"storage_file_ids,omitempty"`
+	layout                   *layoutGuard
+	selection                *SelectionResult
 }
 
 func canonical(raw []byte) []byte {
@@ -105,6 +108,10 @@ func (s *Session) Preview(ctx context.Context, draft Draft) (Plan, error) {
 			return failure("INVALID_PLAN")
 		}
 		plan.connection = r.snapshot.Connection
+		if draft.layout != nil && draft.layout.conn != plan.connection {
+			plan.Conflicts = []string{draft.layout.arrow}
+			return failure("CONFLICT")
+		}
 		if plan.Depends == nil {
 			plan.Depends = make(map[string]string)
 		}
@@ -212,7 +219,16 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 	result := Outcome{Operation: plan.Operation, Code: "UNCONFIRMED", RoomTag: roomTag(s.invite.room)}
 	err := s.call(ctx, func(r *replica) error {
 		result.Sender = r.snapshot.Connection
+		if plan.selection != nil {
+			trace := *plan.selection
+			result.Selection = &trace
+			result.ModelCalls = trace.ModelCalls
+		}
 		if plan.connection == "" || !r.ready || len(r.snapshot.Members) == 0 || result.Sender != plan.connection {
+			if result.Selection != nil {
+				result.Selection.Choice = ""
+				result.Selection.Fallback = slices.Concat(result.Selection.Fallback, []string{"connection_changed"})
+			}
 			result.Gap = "Reconnect and preview against a current online scene."
 			return nil
 		}
@@ -222,6 +238,10 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			result.Conflicts = nativePlanConflicts(current, plan)
 		}
 		if len(result.Conflicts) > 0 {
+			if result.Selection != nil {
+				result.Selection.Choice = ""
+				result.Selection.Fallback = slices.Concat(result.Selection.Fallback, []string{"dependencies_changed"})
+			}
 			result.Code = "CONFLICT"
 			return nil
 		}
@@ -539,3 +559,5 @@ func validPatchField(key string, value json.RawMessage) bool {
 		return false
 	}
 }
+
+func (p Plan) WithSelection(trace SelectionResult) Plan { p.selection = &trace; return p }

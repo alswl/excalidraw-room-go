@@ -39,6 +39,7 @@ type Outcome struct {
 	ModelCalls        int                `json:"model_calls"`
 	SemanticSatisfied *bool              `json:"semantic_satisfied,omitempty"`
 	Undo              *UndoRecord        `json:"undo,omitempty"`
+	Selection         *SelectionResult   `json:"selection,omitempty"`
 }
 
 func (s *Session) Readback(ctx context.Context, sent Outcome) (Outcome, error) {

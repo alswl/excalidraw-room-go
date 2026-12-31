@@ -74,3 +74,21 @@ Use `import` to preview a merge and review the remapped IDs. Preview a
 whole-drawing export for a new output file before writing it. Use
 `storage-snapshot` for explicit offline inspection of a stored scene. Keep
 that evidence separate from live room preflight and peer readback.
+
+## Select an annotation position
+
+Use `layout` for an existing straight arrow. Review its local candidates
+before committing any edit. Default local placement makes no model
+request. When the user authorizes the current host to choose, request
+`--selector agent --host`. Read only the sanitized candidate offer for
+this decision, then return one listed ID through `choose` with the same
+challenge ID, or abstain. Use the returned local preview to check scope.
+An expired answer never grants permission to send a stale plan.
+
+Only pass `--decision openai` for an authorized per-operation geometry
+summary. Separately obtain permission for `--decision-preview`.
+Use `--fallback-agent --host` only if the same summary is authorized for
+the current host. Keep raw drawing files, native IDs, room links,
+credentials and local paths out of selector exchanges. The CLI alone
+validates and submits the resulting plan after explicit commit. A peer
+still independently verifies the actual native update.

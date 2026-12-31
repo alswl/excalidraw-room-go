@@ -192,7 +192,7 @@ func (d Drawing) Draft(snapshot Snapshot) (Draft, error) {
 				// dependency bound to the observed pre-move record.
 				result.Depends[d.ID] = token(node)
 				next := maps.Clone(target)
-				x, y, err := routeArrow(next, start, end)
+				_, _, err = routeArrow(next, start, end)
 				if err != nil {
 					return result, err
 				}
@@ -202,11 +202,11 @@ func (d Drawing) Draft(snapshot Snapshot) (Draft, error) {
 					if err != nil {
 						return result, err
 					}
-					position := field[*float64](label, "labelPosition")
-					if position != nil && *position != .5 {
-						return result, failure("UNSUPPORTED_BINDING")
+					lx, ly, err := arrowLabelCenter(next, label)
+					if err != nil {
+						return result, err
 					}
-					edit, err := moveLabel(label, ref.ID, x, y)
+					edit, err := moveLabel(label, ref.ID, lx, ly)
 					if err != nil {
 						return result, err
 					}

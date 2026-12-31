@@ -84,6 +84,13 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 			return response{Code: "CONFLICT", Message: "This operation ID belongs to a fixed relative move."}
 		}
 	}
+	if s.selections[draft.Operation] != nil {
+		return conflictIntent("Operation ID names a layout preview.")
+	}
+	if _, err := os.Stat(s.selectionPath(draft.Operation)); err == nil {
+		return conflictIntent("Operation ID already names a selector attempt.")
+	}
+
 	result := s.stage(ctx, draft)
 	if result.Code == "OK" && move != nil {
 		data, err := json.Marshal(move)

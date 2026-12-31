@@ -121,7 +121,7 @@ func geometryEdits(current map[string]Element, patches map[string]Element, label
 					}
 				}
 				next := maps.Clone(target)
-				x, y, err := routeArrow(next, final[start], final[end])
+				_, _, err := routeArrow(next, final[start], final[end])
 				if err != nil {
 					return nil, err
 				}
@@ -131,9 +131,12 @@ func geometryEdits(current map[string]Element, patches map[string]Element, label
 					if err != nil {
 						return nil, err
 					}
-					position := field[*float64](label, "labelPosition")
-					if bound.Type != "text" || (position != nil && *position != .5) {
+					if bound.Type != "text" {
 						return nil, failure("UNSUPPORTED_BINDING")
+					}
+					x, y, err := arrowLabelCenter(next, label)
+					if err != nil {
+						return nil, err
 					}
 					if err := reposition(bound.ID, ref.ID, x, y); err != nil {
 						return nil, err

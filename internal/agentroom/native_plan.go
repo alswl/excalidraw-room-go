@@ -23,6 +23,11 @@ func (draft *Draft) captureNativeScope(before map[string]Element) {
 func makeNativePlan(before map[string]Element, draft Draft, plan *Plan) error {
 	seen := make(map[string]bool)
 	plan.native = true
+	plan.layout = draft.layout
+	if extra := draft.layout.newObstacles(before); len(extra) > 0 {
+		plan.Conflicts = extra
+		return failure("CONFLICT")
+	}
 	plan.files = draft.files
 	plan.Remapped = draft.remapped
 	plan.checkOrder = draft.checkOrder
@@ -146,6 +151,7 @@ func nativeOrderToken(scene map[string]Element) string {
 
 func nativePlanConflicts(current map[string]Element, plan Plan) []string {
 	conflicts := staleDependencies(current, plan.Depends)
+	conflicts = append(conflicts, plan.layout.newObstacles(current)...)
 	if len(conflicts) > 0 {
 		return conflicts
 	}
@@ -182,7 +188,7 @@ func knownNativeType(kind string) bool {
 func editableNativeField(key string) bool {
 	return slices.Contains([]string{"x", "y", "width", "height", "angle", "points", "pressures", "text", "originalText", "fontSize", "index", "isDeleted",
 		"locked", "boundElements", "containerId", "frameId", "groupIds", "startBinding", "endBinding", "strokeColor", "backgroundColor",
-		"fillStyle", "strokeStyle", "strokeWidth", "roughness", "opacity"}, key)
+		"fillStyle", "strokeStyle", "strokeWidth", "roughness", "opacity", "labelPosition"}, key)
 }
 
 // RestoreNativeMove restores an already resolved, local preview. The saved
