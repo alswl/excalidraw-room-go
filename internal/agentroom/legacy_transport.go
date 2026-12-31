@@ -30,6 +30,7 @@ const (
 // the connection. All deadlines are scoped to this observation.
 type legacyWebSocketBuilder struct {
 	ctx    context.Context
+	start  <-chan struct{}
 	report func(string)
 }
 
@@ -37,7 +38,7 @@ func (legacyWebSocketBuilder) Name() string { return "websocket" }
 
 func (b legacyWebSocketBuilder) New(s engine.Socket, opts engine.SocketOptionsInterface) engine.Transport {
 	ctx, cancel := context.WithCancel(b.ctx)
-	t := &legacyWebSocket{Transport: engine.NewTransport(s, opts), ctx: ctx, cancel: cancel, report: b.report}
+	t := &legacyWebSocket{Transport: engine.NewTransport(s, opts), ctx: ctx, cancel: cancel, start: b.start, report: b.report}
 	t.Prototype(t)
 	return t
 }
@@ -46,6 +47,7 @@ type legacyWebSocket struct {
 	engine.Transport
 	ctx    context.Context
 	cancel context.CancelFunc
+	start  <-chan struct{}
 	report func(string)
 	conn   atomic.Pointer[websocket.Conn]
 	write  sync.Mutex
@@ -55,6 +57,14 @@ func (*legacyWebSocket) Name() string { return "websocket" }
 
 func (t *legacyWebSocket) DoOpen() {
 	go func() {
+		// Engine.IO starts the transport during construction. Wait for
+		// Socket.IO Connect to install its open and error listeners before
+		// a fast relay can deliver the handshake.
+		select {
+		case <-t.start:
+		case <-t.ctx.Done():
+			return
+		}
 		scheme := "ws"
 		if t.Opts().Secure() {
 			scheme = "wss"
@@ -193,7 +203,7 @@ func (p legacyOrderedParser) NewDecoder() socketparser.Decoder {
 		packet := args[0].(*socketparser.Packet)
 		if data, ok := packet.Data.([]any); packet.Nsp == "/" && ok && len(data) != 0 &&
 			(packet.Type == socketparser.EVENT || packet.Type == socketparser.BINARY_EVENT) {
-			if name, ok := data[0].(string); ok && (name == "client-broadcast" || name == "client-broadcast-v2" || name == "first-in-room" || name == "room-user-change" || name == "new-user") {
+			if name, ok := data[0].(string); ok && (name == "init-room" || name == "client-broadcast" || name == "client-broadcast-v2" || name == "first-in-room" || name == "room-user-change" || name == "new-user") {
 				p.event(name, data[1:])
 				return
 			}

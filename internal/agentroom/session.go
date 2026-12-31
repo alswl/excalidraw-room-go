@@ -190,7 +190,7 @@ func (s *Session) handle(r *replica, event legacyEvent) {
 }
 
 func (s *Session) accept(r *replica, event legacyEvent) error {
-	self := string(r.native.socket.Id())
+	self := string(r.native.socket.Load().Id())
 	r.snapshot.Connection = self
 	if self != "" {
 		r.connections[self] = true

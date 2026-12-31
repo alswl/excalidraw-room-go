@@ -295,7 +295,9 @@ type legacyEvent struct {
 	args []any
 }
 type legacyConnection struct {
-	socket   *socket.Socket
+	socket   atomic.Pointer[socket.Socket]
+	ctx      context.Context
+	done     chan struct{}
 	cancel   context.CancelFunc
 	incoming chan legacyEvent
 	failures chan error
@@ -315,40 +317,132 @@ func startConnection(parent context.Context, endpoint, room string) (*legacyConn
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	c := &legacyConnection{cancel: cancel, incoming: make(chan legacyEvent, 16), failures: make(chan error, 1)}
-	report := func(code string) {
-		select {
-		case c.failures <- failure(code):
-		default:
-		}
+	c := &legacyConnection{ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		incoming: make(chan legacyEvent, 16), failures: make(chan error, 1)}
+	go c.connect(endpoint, room)
+	return c, nil
+}
+
+const (
+	legacyAdmissionTimeout = 10 * time.Second
+	legacyAdmissionRetry   = 750 * time.Millisecond
+)
+
+func (c *legacyConnection) report(code string) {
+	select {
+	case c.failures <- failure(code):
+	default:
 	}
+}
+
+func (c *legacyConnection) connect(endpoint, room string) {
+	defer close(c.done)
+	admission, cancel := context.WithTimeout(c.ctx, legacyAdmissionTimeout)
+	defer cancel()
+	// Retry a silent namespace handshake once on a fresh connection. Some
+	// relays send Engine.IO OPEN before attaching the Socket.IO client.
+	if c.connectAttempt(admission, endpoint, room, true) {
+		c.connectAttempt(admission, endpoint, room, false)
+	}
+}
+
+func (c *legacyConnection) connectAttempt(admission context.Context, endpoint, room string, retry bool) bool {
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	start, engineOpen, namespace := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	initRoom := make(chan struct{}, 1)
 	onEvent := func(name string, args []any) {
+		if name == "init-room" {
+			select {
+			case initRoom <- struct{}{}:
+			default:
+			}
+			return
+		}
+		if c.socket.Load() == nil {
+			return
+		}
 		select {
 		case c.incoming <- legacyEvent{name, args}:
 		case <-ctx.Done():
+		}
+	}
+	report := func(code string) {
+		if ctx.Err() == nil {
+			c.report(code)
 		}
 	}
 	opts := socket.DefaultOptions()
 	opts.SetAutoConnect(false)
 	opts.SetReconnection(false)
 	opts.SetUpgrade(false)
-	opts.SetTimeout(10 * time.Second)
-	opts.SetTransports(types.NewSet[engine.TransportCtor](&legacyWebSocketBuilder{ctx: ctx, report: report}))
+	opts.SetTimeout(legacyAdmissionTimeout)
+	opts.SetTransports(types.NewSet[engine.TransportCtor](&legacyWebSocketBuilder{ctx: ctx, start: start, report: report}))
 	opts.SetParser(legacyOrderedParser{Parser: socketparser.NewParser(), event: onEvent})
-	c.socket = socket.NewManager(endpoint, opts).Socket("/", opts)
-	var joined atomic.Bool
-	_ = c.socket.On("init-room", func(...any) {
-		if joined.CompareAndSwap(false, true) && c.socket.Emit("join-room", room) != nil {
-			report("DISCONNECTED")
+	manager := socket.NewManager(endpoint, opts)
+	client := manager.Socket("/", opts)
+	defer func() {
+		cancel()
+		client.Disconnect()
+	}()
+	_ = client.Once("connect", func(...any) { close(namespace) })
+	_ = client.On("connect_error", func(...any) { report("DISCONNECTED") })
+	_ = client.On("disconnect", func(...any) { report("DISCONNECTED") })
+	client.Connect()
+	_ = manager.Engine().Once("open", func(...any) { close(engineOpen) })
+	close(start)
+	select {
+	case <-engineOpen:
+	case <-admission.Done():
+		report("DISCONNECTED")
+		return false
+	}
+
+	handshake := admission
+	if retry {
+		var stop context.CancelFunc
+		handshake, stop = context.WithTimeout(admission, legacyAdmissionRetry)
+		defer stop()
+	}
+	if !awaitLegacyRoom(handshake, namespace, initRoom) {
+		if retry && admission.Err() == nil {
+			return true
 		}
-	})
-	_ = c.socket.On("connect_error", func(...any) { report("DISCONNECTED") })
-	_ = c.socket.On("disconnect", func(...any) { report("DISCONNECTED") })
-	c.socket.Connect()
-	return c, nil
+		report("DISCONNECTED")
+		return false
+	}
+
+	if ctx.Err() != nil || !client.Connected() {
+		report("DISCONNECTED")
+		return false
+	}
+	c.socket.Store(client)
+	if client.Emit("join-room", room) != nil {
+		report("DISCONNECTED")
+		return false
+	}
+	<-c.ctx.Done()
+	return false
 }
 
-func (c *legacyConnection) close() { c.cancel(); c.socket.Disconnect() }
+func awaitLegacyRoom(ctx context.Context, namespace, initRoom <-chan struct{}) bool {
+	select {
+	case <-namespace:
+	case <-ctx.Done():
+		return false
+	}
+	select {
+	case <-initRoom:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (c *legacyConnection) close() {
+	c.cancel()
+	<-c.done
+}
 
 func (c *legacyConnection) broadcast(aead cipher.AEAD, recipient, kind, sender string, elements []Element) (string, error) {
 	frame := sceneFrame{Type: kind}
@@ -360,7 +454,8 @@ func (c *legacyConnection) broadcast(aead cipher.AEAD, recipient, kind, sender s
 	}
 	iv := make([]byte, aead.NonceSize())
 	rand.Read(iv)
-	if !c.socket.Connected() {
+	client := c.socket.Load()
+	if c.ctx.Err() != nil || client == nil || !client.Connected() {
 		return "", failure("DISCONNECTED")
 	}
 	sealed := aead.Seal(nil, iv, data, nil)
@@ -368,7 +463,7 @@ func (c *legacyConnection) broadcast(aead cipher.AEAD, recipient, kind, sender s
 	if kind == "SCENE_INIT" {
 		receipt = frameReceipt(iv, sealed)
 	}
-	if err := c.socket.Emit("server-broadcast", recipient, types.NewBytesBuffer(sealed), types.NewBytesBuffer(iv)); err != nil {
+	if err := client.Emit("server-broadcast", recipient, types.NewBytesBuffer(sealed), types.NewBytesBuffer(iv)); err != nil {
 		return "", failure("DISCONNECTED")
 	}
 	return receipt, nil
