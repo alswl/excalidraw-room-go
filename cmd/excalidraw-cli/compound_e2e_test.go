@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -340,43 +342,136 @@ func TestNativePublicDrawingExamples(t *testing.T) {
 	t.Log("existing-room replacement produced zero additional write frames and zero token changes on both replicas")
 }
 
-func TestNativeElbowRerouteLimit(t *testing.T) {
-	p := startNativePair(t, false)
-	drawing := json.RawMessage(`{
-	  "type":"excalidraw","version":2,"elements":[
-	    {"id":"left","type":"rectangle","x":10,"y":50,"width":100,"height":40,"angle":0,
-	     "index":"a0","version":1,"versionNonce":101,"isDeleted":false,
-	     "groupIds":[],"boundElements":[{"id":"elbow","type":"arrow"}]},
-	    {"id":"right","type":"rectangle","x":300,"y":150,"width":100,"height":40,"angle":0,
-	     "index":"a1","version":1,"versionNonce":102,"isDeleted":false,
-	     "groupIds":[],"boundElements":[{"id":"elbow","type":"arrow"}]},
-	    {"id":"elbow","type":"arrow","x":116,"y":70,"width":178,"height":100,"angle":0,
-	     "index":"a2","version":1,"versionNonce":103,"isDeleted":false,"elbowed":true,
-	     "points":[[0,0],[80,0],[80,100],[178,100]],"fixedSegments":null,"groupIds":[],
-	     "startBinding":{"elementId":"left","fixedPoint":[1,0.5],"mode":"orbit"},
-	     "endBinding":{"elementId":"right","fixedPoint":[0,0.5],"mode":"orbit"}}
-	  ],"files":{}}
-	`)
-	plan := p.preview("import", "import-elbow", map[string]any{"drawing": drawing})
-	p.apply(plan.Operation)
-	elbow, left := plan.Remapped.Elements["elbow"], plan.Remapped.Elements["left"]
-	beforeA, beforeB := p.a.inspect(), p.b.inspect()
-	assertField(t, beforeB, elbow, "elbowed", true)
-	assertField(t, beforeB, elbow, "points", [][]int{{0, 0}, {80, 0}, {80, 100}, {178, 100}})
-	assertField(t, beforeB, elbow, "startBinding", map[string]any{"elementId": left, "fixedPoint": []float64{1, .5}, "mode": "orbit"})
-	result := p.a.command("edit", 1, map[string]any{
-		"operation_id": "move-elbow-endpoint", "kind": "move", "id": left, "dx": 20,
-		"dependencies": map[string]string{left: beforeA.Depends[left]},
-	})
-	if result.Code != "UNSUPPORTED_BINDING" {
-		t.Fatalf("expected elbow reroute refusal, got %s", result.Code)
+func TestNativeElbowReroute(t *testing.T) {
+	for _, test := range []struct {
+		name, fixed, nextFixed string
+		points                 [][]int
+		labelX, labelY         int
+		staleLabel             bool
+	}{
+		{"sliding-leg", "null", "null", [][]int{{0, 0}, {60, 0}, {60, 80}, {158, 80}}, 176, 120, false},
+		{"fixed-leg", `[{"index":2,"start":[80,0],"end":[80,100],"extension":"keep segment"}]`,
+			`[{"index":4,"start":[60,-20],"end":[60,80],"extension":"keep segment"}]`,
+			[][]int{{0, 0}, {30, 0}, {30, -20}, {60, -20}, {60, 80}, {158, 80}}, 161, 60, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := startNativePair(t, false)
+			initial := p.b.inspect()
+			drawing := json.RawMessage(fmt.Sprintf(`{
+			  "type":"excalidraw","version":2,"elements":[
+			    {"id":"left","type":"rectangle","x":10,"y":50,"width":100,"height":40,"angle":0,
+			     "index":"a0","version":1,"versionNonce":101,"isDeleted":false,
+			     "groupIds":[],"boundElements":[{"id":"elbow","type":"arrow"}]},
+			    {"id":"right","type":"rectangle","x":300,"y":150,"width":100,"height":40,"angle":0,
+			     "index":"a1","version":1,"versionNonce":102,"isDeleted":false,
+			     "groupIds":[],"boundElements":[{"id":"elbow","type":"arrow"}]},
+			    {"id":"elbow","type":"arrow","x":116,"y":70,"width":178,"height":100,"angle":0,
+			     "index":"a2","version":1,"versionNonce":103,"isDeleted":false,"elbowed":true,
+			     "points":[[0,0],[80,0],[80,100],[178,100]],"fixedSegments":%s,"groupIds":[],
+			     "startBinding":{"elementId":"left","fixedPoint":[1,0.5],"mode":"orbit","extension":"keep anchor"},
+			     "endBinding":{"elementId":"right","fixedPoint":[-0.06,0.5],"mode":"orbit"},
+			     "boundElements":[{"id":"label","type":"text"}],"extension":{"route":"keep arrow"}},
+			    {"id":"label","type":"text","x":176,"y":110,"width":40,"height":20,"angle":0,
+			     "index":"a3","version":1,"versionNonce":104,"isDeleted":false,
+			     "containerId":"elbow","groupIds":[],"text":"Elbow","originalText":"Elbow",
+			     "fontSize":20,"fontFamily":5,"extension":"keep label"}
+			  ],"files":{}
+			}`, test.fixed))
+			plan := p.preview("import", "import-elbow", map[string]any{"drawing": drawing})
+			p.apply(plan.Operation)
+			elbow, left, right, label := plan.Remapped.Elements["elbow"], plan.Remapped.Elements["left"], plan.Remapped.Elements["right"], plan.Remapped.Elements["label"]
+			before := p.b.inspect()
+			move := func(op, key string, dx, dy int) agentroom.Plan {
+				t.Helper()
+				return p.preview("edit", op, map[string]any{"kind": "move", "id": key, "dx": dx, "dy": dy,
+					"dependencies": map[string]string{key: p.a.inspect().Depends[key]}})
+			}
+			plan = move("move-elbow-endpoint", left, 20, 20)
+			for _, key := range []string{left, right, elbow, label} {
+				if plan.Depends[key] == "" {
+					t.Fatalf("missing dependency for affected element %s", key)
+				}
+			}
+			p.apply(plan.Operation)
+			view := p.b.inspect()
+			assertField(t, view, left, "x", 30)
+			assertField(t, view, left, "y", 70)
+			assertField(t, view, elbow, "x", 136)
+			assertField(t, view, elbow, "y", 90)
+			assertField(t, view, elbow, "points", test.points)
+			assertField(t, view, elbow, "fixedSegments", json.RawMessage(test.nextFixed))
+			assertField(t, view, elbow, "extension", map[string]string{"route": "keep arrow"})
+			assertField(t, view, label, "x", test.labelX)
+			assertField(t, view, label, "y", test.labelY)
+			assertField(t, view, label, "text", "Elbow")
+			assertField(t, view, label, "extension", "keep label")
+			for key, fields := range map[string][]string{
+				elbow: {"startBinding", "endBinding", "boundElements"}, left: {"boundElements"},
+				right: {"boundElements"}, label: {"containerId"},
+			} {
+				for _, field := range fields {
+					assertField(t, view, key, field, elementField(before, key, field))
+				}
+			}
+			for _, key := range []string{"original-text", "original-shape", right} {
+				if view.Depends[key] != before.Depends[key] ||
+					(initial.Depends[key] != "" && view.Depends[key] != initial.Depends[key]) {
+					t.Fatalf("move changed an unrelated or stationary element: %s", key)
+				}
+			}
+			t.Logf("peer verified world endpoints (136,90) and (294,170), path %v, label (%d,%d), fixed segments %s",
+				test.points, test.labelX, test.labelY, test.nextFixed)
+
+			staged := move("stale-elbow-move", left, 10, 5)
+			changed := right
+			if test.staleLabel {
+				changed = label
+			}
+			peer := nativePair{p.b, p.a, p.dir, p.relay}
+			peer.preview("edit", "peer-changes-dependency", map[string]any{"kind": "style", "id": changed,
+				"style": map[string]string{"strokeColor": "#ff0000"}, "dependencies": map[string]string{changed: view.Depends[changed]}})
+			peer.apply("peer-changes-dependency")
+			beforeA, beforeB := p.a.inspect(), p.b.inspect()
+			result := p.a.command("commit", 5, map[string]string{"operation_id": staged.Operation})
+			conflict := decode[agentroom.Outcome](t, result.Data)
+			if result.Code != "CONFLICT" || conflict.Frames != 0 || !slices.Contains(conflict.Conflicts, changed) ||
+				!strings.Contains(strings.ToLower(result.Message), "reread") {
+				t.Fatalf("stale move did not report the changed dependency with zero write frames: %+v", conflict)
+			}
+			afterA, afterB := p.a.inspect(), p.b.inspect()
+			if !reflect.DeepEqual(beforeA.Depends, afterA.Depends) || !reflect.DeepEqual(beforeB.Depends, afterB.Depends) ||
+				beforeA.Snapshot.WriteFrames != afterA.Snapshot.WriteFrames || beforeB.Snapshot.WriteFrames != afterB.Snapshot.WriteFrames {
+				t.Fatal("stale reroute changed dependencies or emitted a write frame")
+			}
+			t.Log("stale endpoint or label dependency: commit exit 5, reread instruction, zero additional writes or token changes")
+
+			other := move("move-other-elbow-endpoint", right, 10, 10)
+			p.apply(other.Operation)
+			view = p.b.inspect()
+			assertField(t, view, elbow, "x", 136)
+			assertField(t, view, elbow, "y", 90)
+			points := decode[[][]int](t, elementField(view, elbow, "points"))
+			if !slices.Equal(points[len(points)-1], []int{168, 90}) {
+				t.Fatalf("other bound endpoint did not move to (304,180): %v", points)
+			}
+			assertField(t, view, elbow, "startBinding", elementField(before, elbow, "startBinding"))
+			assertField(t, view, elbow, "endBinding", elementField(before, elbow, "endBinding"))
+			assertField(t, view, elbow, "fixedSegments", json.RawMessage(test.nextFixed))
+			t.Log("peer verified the other endpoint at (304,180) and retained both bindings and the fixed run")
+
+			baseline := p.a.inspect()
+			refusal := p.a.command("edit", 1, map[string]any{"operation_id": "unsafe-elbow-move", "kind": "move",
+				"id": left, "dx": 240, "dependencies": map[string]string{left: baseline.Depends[left]}})
+			if refusal.Code != "UNSUPPORTED_BINDING" {
+				t.Fatalf("expected a refusal for a move through the opposite endpoint, got %s", refusal.Code)
+			}
+			current := p.a.inspect()
+			if !reflect.DeepEqual(current.Depends, baseline.Depends) || current.Snapshot.WriteFrames != baseline.Snapshot.WriteFrames {
+				t.Fatal("unsafe move affected the room")
+			}
+			t.Log("unsafe endpoint move: edit exit 1, unchanged tokens and zero additional writes")
+		})
 	}
-	afterA, afterB := p.a.inspect(), p.b.inspect()
-	if !reflect.DeepEqual(beforeA.Depends, afterA.Depends) || !reflect.DeepEqual(beforeB.Depends, afterB.Depends) ||
-		beforeA.Snapshot.WriteFrames != afterA.Snapshot.WriteFrames || beforeB.Snapshot.WriteFrames != afterB.Snapshot.WriteFrames {
-		t.Fatal("unsupported reroute changed dependencies or emitted a write frame")
-	}
-	t.Log("elbow endpoint move exit 1, UNSUPPORTED_BINDING, zero additional writes or token changes")
 }
 
 func TestNativeRelativeEditSurvivesRestart(t *testing.T) {

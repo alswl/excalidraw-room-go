@@ -20,11 +20,7 @@ func renderSVG(d drawing, size ImageResult) []byte {
 	fmt.Fprintf(&out, "<rect x=\"%.4f\" y=\"%.4f\" width=\"%d\" height=\"%d\" %s/>\n", d.min[0], d.min[1], size.Width, size.Height, svgColor("fill", d.background))
 	for _, item := range d.items {
 		if item.asset != nil {
-			p, q, r := item.points[0], item.points[1], item.points[3]
-			fmt.Fprintf(&out, "<image x=\"0\" y=\"0\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" opacity=\"%.4f\" transform=\"matrix(%.4f %.4f %.4f %.4f %.4f %.4f)\" href=\"",
-				float64(item.fill.A)/255, q[0]-p[0], q[1]-p[1], r[0]-p[0], r[1]-p[1], p[0], p[1])
-			_ = xml.EscapeText(&out, []byte(item.asset.url))
-			out.WriteString("\"/>\n")
+			writeSVGImage(&out, item)
 			continue
 		}
 		out.WriteString("<path d=\"")
@@ -48,6 +44,28 @@ func renderSVG(d drawing, size ImageResult) []byte {
 	}
 	out.WriteString("</svg>\n")
 	return out.Bytes()
+}
+
+func writeSVGImage(out *bytes.Buffer, item drawItem) {
+	p, q, r := item.points[0], item.points[1], item.points[3]
+	transform := fmt.Sprintf("opacity=\"%.4f\" transform=\"matrix(%.4f %.4f %.4f %.4f %.4f %.4f)\"",
+		float64(item.fill.A)/255, q[0]-p[0], q[1]-p[1], r[0]-p[0], r[1]-p[1], p[0], p[1])
+	source := item.source
+	if source != fullImage {
+		fmt.Fprintf(out, "<g %s><svg x=\"0\" y=\"0\" width=\"1\" height=\"1\" viewBox=\"%.12g %.12g %.12g %.12g\" preserveAspectRatio=\"none\" overflow=\"hidden\">",
+			transform, source.x, source.y, source.width, source.height)
+	}
+	out.WriteString("<image x=\"0\" y=\"0\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" ")
+	if source == fullImage {
+		out.WriteString(transform + " ")
+	}
+	out.WriteString("href=\"")
+	_ = xml.EscapeText(out, []byte(item.asset.url))
+	out.WriteString("\"/>")
+	if source != fullImage {
+		out.WriteString("</svg></g>")
+	}
+	out.WriteByte('\n')
 }
 
 func svgColor(name string, c color.NRGBA) string {

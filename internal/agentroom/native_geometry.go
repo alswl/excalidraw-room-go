@@ -120,7 +120,16 @@ func (e *nativeEditor) transform(n NativeEdit, selected map[string]bool) error {
 			continue
 		}
 		arrow := e.change(key)
-		if err := rerouteNativeArrow(arrow, e.after); err != nil {
+		var err error
+		if field[bool](arrow, "elbowed") {
+			if n.Kind != "move" || selected[key] {
+				return failure("UNSUPPORTED_BINDING")
+			}
+			err = rerouteNativeElbow(arrow, e.before, e.after)
+		} else {
+			err = rerouteNativeArrow(arrow, e.after)
+		}
+		if err != nil {
 			return err
 		}
 		for _, ref := range field[[]reference](arrow, "boundElements") {

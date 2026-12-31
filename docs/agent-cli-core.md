@@ -488,8 +488,7 @@ export reports the gap and an image import cannot submit a batch. PNG and
 SVG use the bounded CLI renderer. It reports approximations for typography,
 rough strokes, frame clipping and related presentation details. Original
 embedded bytes are kept in the native drawing and SVG data resource.
-Cropped-image rendering and edits to unsupported native binding geometry,
-including elbowed-arrow rerouting, are rejected.
+PNG and SVG render the visible region of a valid native image crop.
 
 `storage-snapshot --storage-url API --invite FILE` explicitly reads the
 self-hosted API's encrypted stored scene. Its result is labeled
@@ -514,25 +513,33 @@ The product run uses the loopback HTTP file API fixture unless a disposable
 self-hosted storage URL is supplied. Browser canvas visibility, rendering
 parity and independent acceptance remain separate checks.
 
-### Reproduce cropped image and elbowed arrow limits
+### Reproduce native crop export and elbow endpoint movement
 
 ```sh
 ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli \
-  -run '^TestNative(CroppedImageExportLimit|ElbowRerouteLimit)$'
+  -run '^TestNative(CroppedImageExport|ElbowReroute)$'
 ```
 
-The cropped PNG fixture exports to `.excalidraw` with exit 0 and retains
-its crop metadata and original embedded bytes. PNG and SVG export exit 1
-with `UNSUPPORTED_PROFILE` and create no output file. The CLI renderer can
-apply a valid source crop while retaining the original embedded bytes.
+The [parent fixture run](https://github.com/alswl/excalidraw-room-go/blob/79d53a3/docs/agent-cli-core.md#reproduce-cropped-image-and-elbowed-arrow-limits)
+records exit 1 for cropped PNG and SVG rendering and for movement of an
+elbow's bound node. The current tests use two CLI processes, a disposable
+room and a loopback file store. The peer cold-reads the original PNG,
+checks its digest and reference, and exports the native file with the
+original crop metadata and embedded bytes. PNG and SVG export exit 0.
+Online and local outputs match. The PNG test checks sampled source pixels
+and the SVG test checks the crop viewport and original image resource.
 
-The peer observes the imported elbow's points and remapped start binding.
-Moving a bound node exits 1 with `UNSUPPORTED_BINDING` before
-staging a change. Both replicas retain their tokens and write-frame counts.
-Supporting that edit requires a validated orthogonal route with preserved
-bindings and user-fixed segments, updated label geometry, and a dependency
-recheck for every affected element before submission.
+Moving a bound node of a supported orthogonal elbow preserves its two
+binding records and reverse references. The rerun moves each endpoint,
+verifies the expected path and label coordinates through a second CLI, and
+checks that an existing fixed run stays at the same world coordinates.
+Moving an endpoint past the safe routing bounds is refused. A changed
+endpoint or label dependency causes commit to exit 5 with affected IDs,
+a reread instruction and zero new write frames. The test covers bound node
+translation. Direct elbow transforms and specialized endpoint geometries
+still require a supported route. Browser parity and real provider checks
+remain separate.
 
 ## Optional arrow-label selection
 

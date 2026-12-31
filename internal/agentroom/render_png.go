@@ -29,7 +29,7 @@ func renderPNG(d drawing, size ImageResult) ([]byte, error) {
 		}
 		switch {
 		case item.asset != nil:
-			if !r.paintImage(points, item.asset.image, item.fill.A) {
+			if !r.paintImage(points, item.asset.image, item.source, item.fill.A) {
 				return nil, failure("LIMIT_EXCEEDED")
 			}
 		default:
@@ -164,7 +164,7 @@ func (r *rasterizer) disc(center point, radius float64, c color.NRGBA) bool {
 	return r.fill(circle, c)
 }
 
-func (r *rasterizer) paintImage(points []point, asset image.Image, opacity uint8) bool {
+func (r *rasterizer) paintImage(points []point, asset image.Image, source imageSource, opacity uint8) bool {
 	minX, minY, maxX, maxY := points[0][0], points[0][1], points[0][0], points[0][1]
 	for _, p := range points[1:] {
 		minX, minY, maxX, maxY = min(minX, p[0]), min(minY, p[1]), max(maxX, p[0]), max(maxY, p[1])
@@ -185,7 +185,9 @@ func (r *rasterizer) paintImage(points []point, asset image.Image, opacity uint8
 			if !(u >= 0 && u < 1 && v >= 0 && v < 1) {
 				continue
 			}
-			at := asset.At(bounds.Min.X+int(u*float64(bounds.Dx())), bounds.Min.Y+int(v*float64(bounds.Dy())))
+			sx := min(bounds.Max.X-1, bounds.Min.X+int((source.x+u*source.width)*float64(bounds.Dx())))
+			sy := min(bounds.Max.Y-1, bounds.Min.Y+int((source.y+v*source.height)*float64(bounds.Dy())))
+			at := asset.At(sx, sy)
 			c := color.NRGBAModel.Convert(at).(color.NRGBA)
 			c.A = uint8((int(c.A)*int(opacity) + 127) / 255)
 			r.over(x, y, c)

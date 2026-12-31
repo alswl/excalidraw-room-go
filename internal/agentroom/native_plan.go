@@ -188,7 +188,7 @@ func knownNativeType(kind string) bool {
 func editableNativeField(key string) bool {
 	return slices.Contains([]string{"x", "y", "width", "height", "angle", "points", "pressures", "text", "originalText", "fontSize", "index", "isDeleted",
 		"locked", "boundElements", "containerId", "frameId", "groupIds", "startBinding", "endBinding", "strokeColor", "backgroundColor",
-		"fillStyle", "strokeStyle", "strokeWidth", "roughness", "opacity", "labelPosition"}, key)
+		"fillStyle", "strokeStyle", "strokeWidth", "roughness", "opacity", "labelPosition", "fixedSegments"}, key)
 }
 
 // RestoreNativeMove restores an already resolved, local preview. The saved

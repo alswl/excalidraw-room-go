@@ -32,12 +32,10 @@ func TestNativeImageRoom(t *testing.T) {
 	testNativeDrawingLoop(t, true)
 }
 
-func TestNativeCroppedImageExportLimit(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	dir := t.TempDir()
-	binary := buildNativeTestCLI(t, ctx, dir)
-	source, err := os.ReadFile(makeImageSeed(t, dir))
+func TestNativeCroppedImageExport(t *testing.T) {
+	t.Setenv("EXCALIDRAW_TEST_STORAGE_URL", "")
+	p := startNativePair(t, true)
+	source, err := os.ReadFile(makeImageSeed(t, p.dir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,36 +43,108 @@ func TestNativeCroppedImageExportLimit(t *testing.T) {
 	image := drawing.Elements[len(drawing.Elements)-1]
 	image["width"], image["height"] = json.RawMessage("32"), json.RawMessage("32")
 	image["crop"] = json.RawMessage(`{"x":16,"y":8,"width":32,"height":32,"naturalWidth":64,"naturalHeight":64}`)
+	drawing.Elements = []agentroom.Element{image}
+	seed := filepath.Join(p.dir, "crop.excalidraw")
 	input, err := json.Marshal(drawing)
 	if err != nil {
 		t.Fatal(err)
 	}
-	seed := filepath.Join(dir, "crop.excalidraw")
 	if err := os.WriteFile(seed, input, 0600); err != nil {
 		t.Fatal(err)
 	}
-	native := filepath.Join(dir, "export.excalidraw")
-	result := testCommand(t, ctx, binary, "export", "--input", seed, "--format", "excalidraw", "--output", native)
+	plan := p.preview("import", "import-crop", map[string]any{"drawing": drawing})
+	p.apply(plan.Operation)
+	imageID, fileID := plan.Remapped.Elements["original-png"], plan.Remapped.Files["fixture-png"]
+	asset := decode[agentroom.AssetEvidence](t, p.b.command("asset", 0, map[string]string{"file_id": fileID}).Data)
+	if asset.Digest != nativePNGDigest || !slices.Equal(asset.ImageIDs, []string{imageID}) {
+		t.Fatalf("crop changed original file or reference: %+v", asset)
+	}
+	native := filepath.Join(p.dir, "online.excalidraw")
+	p.b.command("export", 0, nil, "--output", native)
 	exported, err := os.ReadFile(native)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decode[commandResult](t, result).Code != "OK" || !bytes.Equal(input, exported) {
-		t.Fatal("native export did not preserve crop metadata and embedded original PNG")
+	merged := decode[agentroom.SeedDrawing](t, exported)
+	originalURL := decode[string](t, drawing.Files["fixture-png"]["dataURL"])
+	if decode[string](t, merged.Files[fileID]["dataURL"]) != originalURL {
+		t.Fatal("native export changed original embedded PNG")
 	}
-	t.Log("cropped fixture: excalidraw export exit 0, unchanged crop metadata and embedded PNG")
+	view := decode[inspected](t, p.b.command("query", 0, map[string][]string{"ids": {imageID}}).Data)
+	assertField(t, view, imageID, "crop", image["crop"])
+	assertField(t, view, imageID, "extension", image["extension"])
+	assertField(t, view, imageID, "x", 340)
+	assertField(t, view, imageID, "y", 12)
+	if !bytes.Equal(elementField(inspected{Snapshot: agentroom.Snapshot{Elements: merged.Elements}}, imageID, "crop"), image["crop"]) {
+		t.Fatal("native export changed crop metadata")
+	}
+	t.Logf("cropped fixture: peer asset and native export exit 0, original PNG sha256=%s", asset.Digest)
 	for _, format := range []string{"png", "svg"} {
-		out := filepath.Join(dir, "export."+format)
-		result, err := exec.CommandContext(ctx, binary, "export", "--input", seed, "--format", format, "--output", out).Output()
-		exit, ok := err.(*exec.ExitError)
-		if !ok || exit.ExitCode() != 1 || decode[commandResult](t, result).Code != "UNSUPPORTED_PROFILE" {
-			t.Fatalf("%s export: %v, %s", format, err, result)
+		online, offline := filepath.Join(p.dir, "online."+format), filepath.Join(p.dir, "offline."+format)
+		p.b.command("export", 0, nil, "--format", format, "--output", online)
+		testCommand(t, p.b.ctx, p.b.binary, "export", "--input", native, "--format", format, "--output", offline)
+		remote, err := os.ReadFile(online)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if _, err := os.Stat(out); !os.IsNotExist(err) {
-			t.Fatalf("%s export unexpectedly created output: %v", format, err)
+		local, err := os.ReadFile(offline)
+		if err != nil || !bytes.Equal(remote, local) {
+			t.Fatalf("online and local %s differ: %v", format, err)
 		}
-		t.Logf("cropped fixture: %s export exit 1, UNSUPPORTED_PROFILE, no output file", format)
+		if format == "svg" &&
+			(!bytes.Contains(local, []byte(`viewBox="0.25 0.125 0.5 0.5" preserveAspectRatio="none" overflow="hidden"`)) ||
+				!bytes.Contains(local, []byte(originalURL))) {
+			t.Fatal("SVG did not clip the original embedded image to the crop viewport")
+		}
+		t.Logf("cropped fixture: online and offline %s export exit 0, identical output", format)
 	}
+
+	rasterPath := filepath.Join(p.dir, "isolated.png")
+	testCommand(t, p.b.ctx, p.b.binary, "export", "--input", seed, "--format", "png", "--output", rasterPath)
+	rasterBytes, err := os.ReadFile(rasterPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raster, err := pngimage.Decode(bytes.NewReader(rasterBytes))
+	if err != nil || raster.Bounds().Dx() != 48 || raster.Bounds().Dy() != 48 {
+		t.Fatalf("unexpected crop PNG dimensions: %v", err)
+	}
+	original, err := pngimage.Decode(bytes.NewReader(fixturePNG(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	distinct := false
+	for y := range 32 {
+		for x := range 32 {
+			r, g, b, a := original.At(16+x, 8+y).RGBA()
+			if a != 0xffff {
+				continue
+			}
+			actualR, actualG, actualB, actualA := raster.At(8+x, 8+y).RGBA()
+			if actualR != r || actualG != g || actualB != b || actualA != a {
+				t.Fatalf("PNG pixel (%d,%d) differs from crop source", x, y)
+			}
+			fullR, fullG, fullB, fullA := original.At(2*x, 2*y).RGBA()
+			distinct = distinct || fullR != r || fullG != g || fullB != b || fullA != a
+		}
+	}
+	if !distinct {
+		t.Fatal("fixture did not distinguish cropped and full-image sampling")
+	}
+	t.Log("isolated PNG export exit 0: 32x32 source window and 8px padding verified")
+
+	invalid := bytes.Replace(input, []byte(`"x":16,"y":8`), []byte(`"x":60,"y":8`), 1)
+	badPath := filepath.Join(p.dir, "invalid-crop.png")
+	cmd := exec.CommandContext(p.b.ctx, p.b.binary, "export", "--input", "-", "--format", "png", "--output", badPath)
+	cmd.Stdin = bytes.NewReader(invalid)
+	output, err := cmd.Output()
+	if status, ok := err.(*exec.ExitError); !ok || status.ExitCode() != 1 || decode[commandResult](t, output).Code != "UNSUPPORTED_PROFILE" {
+		t.Fatalf("expected invalid crop refusal: %v %s", err, output)
+	}
+	if _, err := os.Stat(badPath); !os.IsNotExist(err) {
+		t.Fatalf("invalid crop created an output file: %v", err)
+	}
+	t.Log("out-of-bounds source crop: PNG export exit 1, no output file")
 }
 
 func makeImageSeed(t *testing.T, dir string) string {

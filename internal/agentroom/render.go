@@ -26,7 +26,13 @@ type drawItem struct {
 	width  float64
 	dash   string
 	asset  *renderAsset
+	source imageSource
 }
+
+// imageSource is a rectangle in normalized coordinates of the original raster.
+type imageSource struct{ x, y, width, height float64 }
+
+var fullImage = imageSource{width: 1, height: 1}
 
 type drawing struct {
 	items      []drawItem
@@ -182,9 +188,12 @@ func (d *drawing) addElement(element Element, files map[string]Element, cache ma
 		item.points[i] = rotatePoint(p, cx, cy, sine, cosine)
 	}
 	if typeName == "image" {
-		raw := element["crop"]
-		if w <= 0 || h <= 0 || (len(raw) != 0 && !bytes.Equal(raw, []byte("null"))) {
+		if w <= 0 || h <= 0 {
 			return failure("UNSUPPORTED_PROFILE")
+		}
+		item.source, err = imageCrop(element)
+		if err != nil {
+			return err
 		}
 		id := field[string](element, "fileId")
 		asset := cache[id]
@@ -216,6 +225,31 @@ func (d *drawing) addElement(element Element, files map[string]Element, cache ma
 		d.addArrowHead(item, field[string](element, "startArrowhead"), true)
 	}
 	return nil
+}
+
+func imageCrop(element Element) (imageSource, error) {
+	if !present(element, "crop") {
+		return fullImage, nil
+	}
+	var crop struct {
+		X, Y                                       *float64
+		Width, Height, NaturalWidth, NaturalHeight float64
+	}
+	if json.Unmarshal(element["crop"], &crop) != nil || crop.X == nil || crop.Y == nil || *crop.X < 0 || *crop.Y < 0 ||
+		crop.Width <= 0 || crop.Height <= 0 || crop.NaturalWidth <= 0 || crop.NaturalHeight <= 0 {
+		return imageSource{}, failure("UNSUPPORTED_PROFILE")
+	}
+	source := imageSource{*crop.X / crop.NaturalWidth, *crop.Y / crop.NaturalHeight,
+		crop.Width / crop.NaturalWidth, crop.Height / crop.NaturalHeight}
+	// Account for floating-point rounding when a crop reaches the image edge.
+	const edge = 1 + 1e-12
+	if source.x+source.width > edge || source.y+source.height > edge ||
+		source.x >= 1 || source.y >= 1 || source.width <= 0 || source.height <= 0 {
+		return imageSource{}, failure("UNSUPPORTED_PROFILE")
+	}
+	source.width = min(source.width, 1-source.x)
+	source.height = min(source.height, 1-source.y)
+	return source, nil
 }
 
 func rectangle(x, y, w, h float64) []point {
