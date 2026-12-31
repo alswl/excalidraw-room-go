@@ -212,5 +212,5 @@ func TestNativeP1UnprovenPeerLeave(t *testing.T) {
 		"dx": 18, "dependencies": b.inspect().Depends})
 	peer.apply("peer-whole-scene")
 	a.command("leave", 0, nil)
-	t.Log("leave succeeds after an attributed update supplies every current scene revision")
+	t.Log("leave succeeds after a fresh local proof of every current scene revision")
 }

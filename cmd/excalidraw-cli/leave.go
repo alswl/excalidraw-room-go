@@ -30,7 +30,10 @@ func (s *service) leave(ctx context.Context, allowLast bool) response {
 	if err != nil {
 		return responseError(err)
 	}
-	allowed = allowLast || !status.LastCompleteCopy || s.hasLocalCompletePeer(ctx)
+	// Mark this replica as departing before asking for fresh evidence. A
+	// peer must refuse proof while it is evaluating or completing its own
+	// departure, even if it previously sent a full native update.
+	allowed = allowLast || len(status.Elements) == 0 || s.hasLocalCompletePeer(ctx)
 	if !allowed {
 		return response{Code: "LAST_COMPLETE_COPY", Message: "Export before leaving. Use --allow-last-copy to accept possible loss."}
 	}

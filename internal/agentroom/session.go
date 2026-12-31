@@ -41,8 +41,6 @@ type replica struct {
 	buffered      []sceneFrame
 	bufferSize    int
 	verifiedFiles map[string]string
-	completePeer  string
-	completeScene string
 	initial       InitialReceipt
 	handoffs      map[string]InitialReceipt
 	connections   map[string]bool
@@ -214,9 +212,6 @@ func (s *Session) accept(r *replica, event legacyEvent) error {
 			return err
 		}
 		r.snapshot.Members = members
-		if !slices.Contains(members, r.completePeer) {
-			r.completePeer, r.completeScene = "", ""
-		}
 		if !r.ready {
 			r.snapshot.State = "awaiting_initial"
 		}
@@ -264,11 +259,20 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 			return failure("ROOM_ALREADY_EXISTS")
 		}
 		if !r.ready {
+			// Native reconciliation retains unmatched and newer local
+			// revisions. On reconnect, that cache alone cannot establish
+			// that a complete current online scene exists.
+			if olderInitial(r.wire, frame.Payload.Elements) {
+				r.snapshot.State = "awaiting_initial"
+				r.snapshot.Warning = "STALE_INITIAL_SCENE"
+				r.snapshot.Revision++
+				return nil
+			}
 			next := scene{}
 			if err := next.merge(frame.Payload.Elements, nil); err != nil {
 				return err
 			}
-			if frame.receipt != "" && !olderInitial(r.wire, frame.Payload.Elements) {
+			if frame.receipt != "" {
 				r.initial = InitialReceipt{Frame: frame.receipt, Scene: sceneRevision(frame.Payload.Elements),
 					Target: r.snapshot.Connection, ReadAt: time.Now().UTC()}
 			}
@@ -282,6 +286,7 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 			r.buffered, r.bufferSize = nil, 0
 			r.ready, r.localOnly = true, false
 			r.snapshot.Source, r.snapshot.State = "scene_init", "ready"
+			r.snapshot.Warning = ""
 		}
 	case "SCENE_UPDATE":
 		if !r.ready {
@@ -292,11 +297,6 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 			r.bufferSize += size
 		} else if err := mergeUpdate(&r.scene, r.witnesses, frame); err != nil {
 			return err
-		} else if sender := frame.Payload.SocketID; sender != "" && sender != r.snapshot.Connection &&
-			slices.Contains(r.snapshot.Members, sender) && len(r.wire) == len(frame.Payload.Elements) {
-			if digest := sceneRevision(r.wire); digest == sceneRevision(frame.Payload.Elements) {
-				r.completePeer, r.completeScene = sender, digest
-			}
 		}
 	case "JOIN_ANSWERED", "MOUSE_LOCATION", "IDLE_STATUS", "USER_VISIBLE_SCENE_BOUNDS":
 		return nil
@@ -357,7 +357,6 @@ func (s *Session) Reconnect(ctx context.Context) error {
 		r.native = conn
 		r.ready, r.localOnly, r.create = false, false, false
 		r.buffered, r.bufferSize = nil, 0
-		r.completePeer, r.completeScene = "", ""
 		r.initial = InitialReceipt{}
 		// Keep witnesses for revisions that were still current. A stale
 		// initial scene must not revive a superseded witness.
@@ -394,8 +393,8 @@ func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
 				snapshot.UnverifiedImages = append(snapshot.UnverifiedImages, id(e))
 			}
 		}
-		snapshot.LastCompleteCopy = len(r.elements) > 0 &&
-			(r.completePeer == "" || !r.ready || r.completeScene != sceneRevision(r.wire))
+		// A complete peer is only established by a fresh leave check.
+		snapshot.LastCompleteCopy = len(r.elements) > 0
 		if snapshot.LastCompleteCopy && snapshot.Warning == "" {
 			snapshot.Warning = "Export before leaving if this is the last complete replica."
 		}

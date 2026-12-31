@@ -143,7 +143,7 @@ func TestNativeP1HistoricalInitCannotReviveWitness(t *testing.T) {
 	if err := r.acceptScene(initial, 0); err != nil {
 		t.Fatal(err)
 	}
-	if !r.ready || r.witnesses["a"].token != "" {
+	if r.ready || r.snapshot.Warning != "STALE_INITIAL_SCENE" || r.witnesses["a"].token != "" {
 		t.Fatal("historical snapshot recreated a superseded independent witness")
 	}
 }

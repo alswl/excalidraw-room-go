@@ -116,8 +116,9 @@ drawing in `.data`. Save that field to an `.excalidraw` file before leaving the
 last known complete replica. Membership alone does not establish a second
 complete copy. Ordinary `leave` can check a ready CLI in the same private
 socket directory for a matching full scene and current room connection.
-When there is no evidence of another complete copy, `leave` requires
-`--allow-last-copy`.
+It checks again on each departure and excludes a peer whose departure is
+already in progress. When there is no fresh evidence of another complete
+copy, `leave` requires `--allow-last-copy`.
 A journal entry is scoped to its local session
 directory. After a lost commit reply, run `commit` with the original operation
 ID to recover its journaled result. The recovered result reports
@@ -126,6 +127,10 @@ ID to recover its journaled result. The recovered result reports
 Use a new operation ID for a different preview. A peer retains a direct update witness across
 reconnect when that revision was still current. Readback then checks the
 matching native version, nonce and fields in the freshly synchronized scene.
+On reconnect, an initial scene that loses to a retained revision or omits
+a known element or tombstone leaves the session in `awaiting_initial`
+with `STALE_INITIAL_SCENE`. It keeps the last complete replica available for
+export and waits for a current full initial scene before resuming writes.
 An unattributed initial snapshot can show semantic satisfaction and leaves
 independent observation uncertain.
 
@@ -630,6 +635,22 @@ The commit tests discard the local reply and recover the original result
 without adding a write frame. A different preview using a consumed ID is
 rejected. An observed label change can report `semantic_satisfied: false`
 when the same intent requested a position that the CLI preserved.
+
+### Reproduce concurrent leave and stale reconnect guards
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
+  -run '^TestNative(LeavePendingDisconnect|ReconnectRetainsTombstoneAfterDelayedDeparture|ReconnectRejectsIncompleteInitial|P1UnprovenPeerLeave)$'
+```
+
+The leave fixture keeps the first departing socket connected after its
+successful reply. The second leave exits 1 with `LAST_COMPLETE_COPY`
+despite the earlier full-scene UPDATE. The reconnect fixture delays a
+synthetic delete until the connection drops. Rejoining through the stale
+peer preserves the deleted element and rejects an edit with `UNSYNCED`.
+Scene vectors cover older revisions, losing nonces and missing tombstones.
+A qualifying initial scene unlocks writes and merges the buffered updates.
 
 ### Reproduce drawing and CLI review fixes
 

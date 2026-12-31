@@ -731,10 +731,11 @@ func exerciseNativeRaces(t *testing.T, a, b participant, gate *nativeGate) {
 // The gate holds only client edit broadcasts on their way to the stock relay.
 // It makes both local preflights finish before either sees the competing edit.
 type nativeGate struct {
-	url  string
-	mu   sync.Mutex
-	wait <-chan struct{}
-	seen chan struct{}
+	url        string
+	mu         sync.Mutex
+	wait       <-chan struct{}
+	seen       chan struct{}
+	disconnect bool
 }
 
 func newNativeGate(t *testing.T, relay string) *nativeGate {
@@ -770,13 +771,16 @@ func newNativeGate(t *testing.T, relay string) *nativeGate {
 				return
 			}
 			gate.mu.Lock()
-			wait, seen := gate.wait, gate.seen
+			wait, seen, disconnect := gate.wait, gate.seen, gate.disconnect
 			gate.mu.Unlock()
 			if kind == websocket.TextMessage && wait != nil && bytes.Contains(frame, []byte(`["server-broadcast",`)) {
 				seen <- struct{}{}
 				select {
 				case <-wait:
 				case <-r.Context().Done():
+					return
+				}
+				if disconnect {
 					return
 				}
 			}
@@ -791,14 +795,18 @@ func newNativeGate(t *testing.T, relay string) *nativeGate {
 }
 
 func (g *nativeGate) hold() (func(), <-chan struct{}) {
+	return g.holdBroadcast(false)
+}
+
+func (g *nativeGate) holdBroadcast(disconnect bool) (func(), <-chan struct{}) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	wait, seen := make(chan struct{}), make(chan struct{}, 8)
-	g.wait, g.seen = wait, seen
+	g.wait, g.seen, g.disconnect = wait, seen, disconnect
 	release := sync.OnceFunc(func() {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		g.wait, g.seen = nil, nil
+		g.wait, g.seen, g.disconnect = nil, nil, false
 		close(wait)
 	})
 	return release, seen
