@@ -37,6 +37,7 @@ func (s *service) leave(ctx context.Context, allowLast bool) response {
 	if !allowed {
 		return response{Code: "LAST_COMPLETE_COPY", Message: "Export before leaving. Use --allow-last-copy to accept possible loss."}
 	}
+	s.leaveApproved = true
 	return response{Code: "OK"}
 }
 

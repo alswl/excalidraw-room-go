@@ -27,7 +27,7 @@ func TestNativeLeavePendingDisconnect(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
-	buildNativeTestCLI(t, ctx, dir)
+	binary := buildNativeTestCLI(t, ctx, dir)
 	relay := server.New(config.Config{CORSOrigin: "*", StaticDir: "../../public"})
 	web := httptest.NewServer(relay.Handler)
 	t.Cleanup(func() { _ = relay.Close(); web.Close() })
@@ -59,6 +59,11 @@ func TestNativeLeavePendingDisconnect(t *testing.T) {
 	fresh := waitLeaveRaceView(t, ctx, a.session, 2, nil)
 	waitLeaveRaceView(t, ctx, b.session, 2, fresh.Tokens())
 
+	cli := participant{t: t, ctx: ctx, binary: binary, socket: a.socket}
+	cli.command("preview", 0, agentroom.Draft{Operation: "queued-after-leave", Depends: fresh.Tokens(), Edits: []agentroom.Edit{
+		{ID: "original-text", Set: agentroom.Element{"text": json.RawMessage(`"Must not be sent"`)}},
+	}})
+
 	leave := func(path string) string {
 		t.Helper()
 		raw, err := exchangeLocal(ctx, path, request{Command: "leave"})
@@ -72,6 +77,13 @@ func TestNativeLeavePendingDisconnect(t *testing.T) {
 	}
 	// Hold the departing service open after replying, before its native
 	// disconnect. The remaining peer still sees both live connections.
+	if result := cli.command("commit", 1, map[string]string{"operation_id": "queued-after-leave"}); result.Code != "LEAVE_IN_PROGRESS" {
+		t.Fatalf("queued commit returned %s", result.Code)
+	}
+	after := waitLeaveRaceView(t, ctx, a.session, 2, fresh.Tokens())
+	if after.WriteFrames != fresh.WriteFrames {
+		t.Fatal("queued commit sent another frame")
+	}
 	waitLeaveRaceView(t, ctx, b.session, 2, fresh.Tokens())
 	code := leave(b.socket)
 	t.Logf("first ordinary leave exit 0; concurrent leave while first remains connected exit %d: %s", exitCode(code), code)
@@ -96,7 +108,11 @@ func startLeaveRaceService(t *testing.T, ctx context.Context, relay, dir, name s
 	if err := os.Chmod(path, 0600); err != nil {
 		t.Fatal(err)
 	}
-	service := &service{session: session, socket: path}
+	journal := path + ".operations"
+	if err := os.Mkdir(journal, 0700); err != nil {
+		t.Fatal(err)
+	}
+	service := &service{session: session, socket: path, journal: journal, plans: make(map[string]agentroom.Plan)}
 	go func() {
 		for {
 			conn, err := socket.AcceptUnix()

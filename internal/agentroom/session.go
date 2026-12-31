@@ -259,29 +259,30 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 			return failure("ROOM_ALREADY_EXISTS")
 		}
 		if !r.ready {
-			// Native reconciliation retains unmatched and newer local
-			// revisions. On reconnect, that cache alone cannot establish
-			// that a complete current online scene exists.
-			if olderInitial(r.wire, frame.Payload.Elements) {
+			// Use only packets observed on the new connection to test
+			// completeness. The retained scene is the comparison baseline.
+			next := scene{}
+			if err := next.merge(frame.Payload.Elements, nil); err != nil {
+				return err
+			}
+			witnesses := maps.Clone(r.witnesses)
+			for _, buffered := range r.buffered {
+				if err := mergeUpdate(&next, witnesses, buffered); err != nil {
+					return err
+				}
+			}
+			if olderInitial(r.wire, next.wire) {
 				r.snapshot.State = "awaiting_initial"
 				r.snapshot.Warning = "STALE_INITIAL_SCENE"
 				r.snapshot.Revision++
 				return nil
 			}
-			next := scene{}
-			if err := next.merge(frame.Payload.Elements, nil); err != nil {
-				return err
-			}
 			if frame.receipt != "" {
 				r.initial = InitialReceipt{Frame: frame.receipt, Scene: sceneRevision(frame.Payload.Elements),
 					Target: r.snapshot.Connection, ReadAt: time.Now().UTC()}
 			}
-			for _, buffered := range r.buffered {
-				if err := mergeUpdate(&next, r.witnesses, buffered); err != nil {
-					return err
-				}
-			}
 			r.scene = next
+			r.witnesses = witnesses
 			r.snapshot.Buffered = len(r.buffered)
 			r.buffered, r.bufferSize = nil, 0
 			r.ready, r.localOnly = true, false

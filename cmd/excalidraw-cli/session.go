@@ -45,15 +45,16 @@ type request struct {
 }
 
 type service struct {
-	session     *agentroom.Session
-	socket      string
-	departing   atomic.Bool
-	journal     string
-	mu          sync.Mutex
-	plans       map[string]agentroom.Plan
-	intentPlans map[string]stagedIntent
-	selections  map[string]*selectionJob
-	decision    agentroom.DecisionAttempt
+	session       *agentroom.Session
+	socket        string
+	departing     atomic.Bool
+	journal       string
+	mu            sync.Mutex
+	leaveApproved bool
+	plans         map[string]agentroom.Plan
+	intentPlans   map[string]stagedIntent
+	selections    map[string]*selectionJob
+	decision      agentroom.DecisionAttempt
 }
 
 func execute(ctx context.Context, args []string) int {
@@ -335,10 +336,18 @@ func (s *service) handle(ctx context.Context, req request) response {
 	switch req.Command {
 	case "draw":
 		return s.draw(ctx, req)
-	case "preview", "commit", "intent", "verify", "edit", "undo", "import", "layout", "choose":
+	case "preview", "commit", "intent", "verify", "edit", "undo", "import", "layout", "choose", "reconnect":
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.leaveApproved {
+			return response{Code: "LEAVE_IN_PROGRESS"}
+		}
 		switch req.Command {
+		case "reconnect":
+			if err := s.session.Reconnect(ctx); err != nil {
+				return responseError(err)
+			}
+			return response{Code: "OK", Message: "Reconnecting. Wait for a fresh initial scene."}
 		case "intent":
 			return s.previewIntent(ctx, req.Input)
 		case "layout":
@@ -372,11 +381,6 @@ func (s *service) handle(ctx context.Context, req request) response {
 			return responseError(err)
 		}
 		return response{Code: "OK", Message: "Verified cold storage bytes for a live image reference.", Data: evidence}
-	case "reconnect":
-		if err := s.session.Reconnect(ctx); err != nil {
-			return responseError(err)
-		}
-		return response{Code: "OK", Message: "Reconnecting. Wait for a fresh initial scene."}
 	}
 	status, err := s.session.Snapshot(ctx)
 	if err != nil {
