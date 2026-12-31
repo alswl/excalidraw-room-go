@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -205,4 +206,35 @@ func TestNativePreviewChecksSelectionJournalIO(t *testing.T) {
 			t.Fatal("cached intent preview ignored an unreadable selection journal")
 		}
 	})
+}
+
+func TestNativeJoinRejectsSeedArgument(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), commandTimeout)
+	defer cancel()
+	binary := buildNativeTestCLI(t, ctx, dir)
+	socket := filepath.Join(dir, "join.sock")
+	for _, seedFlag := range []string{"--seed=fixture.excalidraw", "--seed="} {
+		t.Run(seedFlag, func(t *testing.T) {
+			cmd := exec.CommandContext(ctx, binary, "serve", "--socket", socket, "--relay", "http://127.0.0.1:1",
+				"--invite", filepath.Join(dir, "unused-invite"), seedFlag)
+			output, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				t.Fatalf("join with %s did not return an exit status: %v %s", seedFlag, err, output)
+			}
+			t.Logf("join with %s exit %d: %s", seedFlag, exit.ExitCode(), output)
+			if exit.ExitCode() != 2 || !strings.Contains(string(output), "--seed") {
+				t.Fatal("join with --seed must return an argument error")
+			}
+			for _, path := range []string{socket, socket + ".operations"} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("argument parsing created session state at %s: %v", path, err)
+				}
+			}
+		})
+	}
 }

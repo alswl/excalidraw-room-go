@@ -1,6 +1,7 @@
 package agentroom
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"maps"
@@ -32,6 +33,11 @@ type witness struct {
 	at     time.Time
 }
 
+type pendingInitial struct {
+	sceneFrame
+	size int
+}
+
 type replica struct {
 	native *legacyConnection
 	scene
@@ -41,7 +47,7 @@ type replica struct {
 	localOnly        bool
 	hasCompleteScene bool
 	witnesses        map[string]witness
-	pendingInitials  []sceneFrame
+	pendingInitials  []pendingInitial
 	initialBytes     int
 	buffered         []sceneFrame
 	bufferSize       int
@@ -268,15 +274,12 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 		}
 		if !r.ready {
 			frame.observedAt = time.Now().UTC()
-			if err := r.reconcileInitial(frame); err != nil {
+			keep, err := r.considerInitial(frame)
+			if err != nil {
 				return err
 			}
-			if !r.ready {
-				if len(r.pendingInitials) >= maxPendingSceneFrames || r.initialBytes+size > maxPendingSceneBytes {
-					return failure("LIMIT_EXCEEDED")
-				}
-				r.pendingInitials = append(r.pendingInitials, frame)
-				r.initialBytes += size
+			if keep {
+				r.retainInitial(frame, size)
 			}
 		}
 	case "SCENE_UPDATE":
@@ -287,12 +290,16 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 			}
 			r.buffered = append(r.buffered, frame)
 			r.bufferSize += size
-			for _, initial := range r.pendingInitials {
-				if err := r.reconcileInitial(initial); err != nil {
+			for i := len(r.pendingInitials) - 1; i >= 0; i-- {
+				keep, err := r.considerInitial(r.pendingInitials[i].sceneFrame)
+				if err != nil {
 					return err
 				}
 				if r.ready {
 					break
+				}
+				if !keep {
+					r.dropInitial(i)
 				}
 			}
 		} else if err := mergeUpdate(&r.scene, r.witnesses, frame); err != nil {
@@ -311,6 +318,43 @@ const (
 	maxPendingSceneFrames = 32
 	maxPendingSceneBytes  = 8 << 20
 )
+
+func (r *replica) considerInitial(frame sceneFrame) (keep bool, err error) {
+	err = r.reconcileInitial(frame)
+	if Code(err) == "LIMIT_EXCEEDED" {
+		// The candidate cannot accommodate the observed updates. Other
+		// candidates on this connection may still produce a complete scene.
+		r.snapshot.State = "awaiting_initial"
+		r.snapshot.Warning = "LIMIT_EXCEEDED"
+		return false, nil
+	}
+	return err == nil && !r.ready, err
+}
+
+func (r *replica) retainInitial(frame sceneFrame, size int) {
+	if size > maxPendingSceneBytes {
+		return
+	}
+	for i, pending := range r.pendingInitials {
+		if slices.EqualFunc(pending.Payload.Elements, frame.Payload.Elements, func(a, b Element) bool {
+			return maps.EqualFunc(a, b, func(left, right json.RawMessage) bool { return bytes.Equal(left, right) })
+		}) {
+			// Keep the newest actual frame, including its own receipt and timestamp.
+			r.dropInitial(i)
+			break
+		}
+	}
+	for len(r.pendingInitials) >= maxPendingSceneFrames || r.initialBytes+size > maxPendingSceneBytes {
+		r.dropInitial(0)
+	}
+	r.pendingInitials = append(r.pendingInitials, pendingInitial{sceneFrame: frame, size: size})
+	r.initialBytes += size
+}
+
+func (r *replica) dropInitial(index int) {
+	r.initialBytes -= r.pendingInitials[index].size
+	r.pendingInitials = slices.Delete(r.pendingInitials, index, index+1)
+}
 
 func (r *replica) reconcileInitial(frame sceneFrame) error {
 	// Use one actual initial frame and the updates observed on this

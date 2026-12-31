@@ -75,7 +75,8 @@ handoff evidence. Follow the [local handoff example](../../docs/agent-cli-core.m
 
 When seeding a new room with embedded images, configure both participants
 with the existing self-hosted HTTP storage API via `--storage-url`. Keep
-the original drawing file. After `ready`, query the live image reference and
+the original drawing file. Initial-scene handoff forwards existing image
+references. After `ready`, query the live image reference and
 run `asset` on the other participant with `{"file_id":"..."}`. Compare the reported
 SHA-256 with the original image bytes. Record the scene reference, storage
 readback and any browser visibility check as separate evidence.

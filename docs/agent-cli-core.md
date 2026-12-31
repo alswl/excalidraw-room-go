@@ -140,8 +140,11 @@ reconnect when that revision was still current. Readback then checks the
 matching native version, nonce and fields in the freshly synchronized scene.
 On reconnect, the CLI checks each received initial scene independently with
 the updates observed on that connection. A subsequent update can complete
-a previously insufficient initial scene. The result must cover retained
-revisions and tombstones to enable writes. An incomplete result stays in
+a previously insufficient initial scene. Within the initial-frame buffer
+limit, the CLI retains recent candidates and replaces duplicate scene
+contents with the latest received frame. A candidate that would exceed the
+scene limit after merging updates is discarded. The result must cover
+retained revisions and tombstones to enable writes. An incomplete result stays in
 `awaiting_initial` with `STALE_INITIAL_SCENE`. Disconnect clears pending frames.
 The last complete scene remains available for export. A receipt describes
 its original initial scene and arrival time. Update witnesses keep their
@@ -378,11 +381,11 @@ printf '%s\n' '{"file_id":"FILE_ID_FROM_INSPECT"}' |
 "$work/cli" export --socket "$work/a.sock" | jq '.data' > "$work/roundtrip.excalidraw"
 ```
 
-Export includes the cold-read file records in `.data.files`. Check the
-command's exit code before treating the export as complete. With missing
-image bytes, export returns `UNCONFIRMED`. Before a participant answers an
-initial-scene request with image references, it checks the referenced files
-through the configured API.
+An initial-scene handoff forwards the existing scene and its image references.
+Use `asset` or `export` to check resource availability through the configured
+API. Export includes verified file records in `.data.files` and returns
+`UNCONFIRMED` when image bytes are unavailable. Check the command's exit code
+before treating the export as complete.
 
 ### Product rerun for FR-007 and A01
 
