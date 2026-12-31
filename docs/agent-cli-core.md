@@ -7,8 +7,8 @@ own live replica. The relay forwards encrypted scene messages.
 
 | Input | Revision or profile |
 | --- | --- |
-| Go relay | `083f238` |
-| Go toolchain for product self-tests | `go1.26.11`, with `GOTOOLCHAIN=local` |
+| Go relay | [c0a55bf](https://github.com/alswl/excalidraw-room-go/commit/c0a55bf176786c5d00a2d96e6e299d7455cccbd5), official Socket.IO Go v3.0.6 |
+| Go toolchain for product self-tests | Go 1.26.5, as declared in `go.mod`, with `GOTOOLCHAIN=local` |
 | Upstream browser | [65d0ecd](https://github.com/excalidraw/excalidraw/tree/65d0ecd9010eb5aaba3e504ca7c5bf851e36489e) |
 | Official relay | [03ff435](https://github.com/excalidraw/excalidraw-room/tree/03ff435860b508d7cd9e005cfc90f7977ae2a593) |
 | Existing browser fork | [704168cd](https://github.com/alswl/excalidraw/tree/704168cd) |
@@ -33,7 +33,7 @@ Pinned source review covers the [browser handshake](https://github.com/excalidra
 and [official relay forwarding](https://github.com/excalidraw/excalidraw-room/blob/03ff435860b508d7cd9e005cfc90f7977ae2a593/src/index.ts).
 Runtime compatibility requires a separate recorded run for each combination.
 
-## Foundation self-test
+## Historical foundation self-test
 
 On darwin/arm64, Go 1.26.11 built both binaries from the product tree. The
 Go relay files matched `083f238`. `go test ./...` exited 0.
@@ -63,15 +63,16 @@ Unix socket paths within the platform limit.
 
 ```sh
 work=$(mktemp -d /tmp/excalidraw-cli.XXXXXX)
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local go build -o "$work/relay" ./cmd/server
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local go build -o "$work/cli" ./cmd/excalidraw-cli
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local go build -o "$work/relay" ./cmd/server
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local go build -o "$work/cli" ./cmd/excalidraw-cli
 PORT=3002 "$work/relay" &
 "$work/cli" serve --socket "$work/a.sock" --relay http://127.0.0.1:3002 \
   --create --invite-out "$work/invite" --seed cmd/excalidraw-cli/testdata/native-loop.excalidraw &
 ```
 
 Wait for A's invitation file and check that A reports `ready`. Then start B
-in the same shell.
+in the same shell. Use `--invite` for joining and `--invite-out` for
+creation. Passing either flag in the other mode exits 2.
 
 ```sh
 "$work/cli" status --socket "$work/a.sock"
@@ -142,10 +143,11 @@ On reconnect, the CLI checks each received initial scene independently with
 the updates observed on that connection. A subsequent update can complete
 a previously insufficient initial scene. Within the initial-frame buffer
 limit, the CLI retains recent candidates and replaces duplicate scene
-contents with the latest received frame. A candidate that would exceed the
-scene limit after merging updates is discarded. The result must cover
-retained revisions and tombstones to enable writes. An incomplete result stays in
-`awaiting_initial` with `STALE_INITIAL_SCENE`. Disconnect clears pending frames.
+contents with the latest received frame. An oversized projection stays in
+`awaiting_initial` with `LIMIT_EXCEEDED`. A later update can shrink a retained
+candidate's projection. A projection within the scene limit that still lacks
+known revisions or tombstones reports `STALE_INITIAL_SCENE`. Only a compatible
+projection within the limit enables writes. Disconnect clears pending frames.
 The last complete scene remains available for export. A receipt describes
 its original initial scene and arrival time. Update witnesses keep their
 own observation times.
@@ -185,9 +187,9 @@ is `public/test64.png`, SHA-256
 `c26e483d464cc792f55a661d5379cd72ef534e9666b0115dd9e5d9277076841d`.
 
 ```sh
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli -run '^TestNative'
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -count=1 ./...
 ```
 
@@ -308,9 +310,9 @@ separate supported editing path.
 ### Convergence self-test
 
 ```sh
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli -run '^TestNativeIntentConvergence$'
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -count=1 ./...
 ```
 
@@ -390,7 +392,7 @@ before treating the export as complete.
 ### Product rerun for FR-007 and A01
 
 ```sh
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
   -run '^Test(NativeTwoCLIs|NativeImage|StorageReadback)'
 ```
@@ -579,7 +581,7 @@ and cannot satisfy live-room write preflight or peer readback.
 ### A14–A16 product rerun
 
 ```sh
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
   -run '^Test(Native(DrawingMatrix|StructureAndUndoMatrix|PublicDrawingExamples|FrameMembershipPreflight|RelativeEditSurvivesRestart|FileMatrix|ImportRequiresCompatibleStorage)|StoredScene)'
 ```
@@ -597,7 +599,7 @@ parity and independent acceptance remain separate checks.
 ### Reproduce native crop export and elbow endpoint movement
 
 ```sh
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli \
   -run '^TestNative(CroppedImageExport|ElbowReroute)$'
 ```
@@ -631,7 +633,7 @@ of bound elbows still require a supported route.
 ### Reproduce the index, intent and scene handoff fixes
 
 ```sh
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom -run '^TestNativeP1'
 ```
 
@@ -649,7 +651,7 @@ the other participant holds the complete scene.
 ### Reproduce local handoff and operation recovery
 
 ```sh
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
   -run '^TestNative(LocalInitialProof|LocalInitialIntent|InitialReceiptChecks|LostCommitReply|CommitReplyUnavailable|ReusedOperationID|IntentSemanticReadback)$'
 ```
@@ -665,7 +667,7 @@ when the same intent requested a position that the CLI preserved.
 ### Reproduce concurrent leave and stale reconnect guards
 
 ```sh
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
   -run '^TestNative(LeavePendingDisconnect|ReconnectRetainsTombstoneAfterDelayedDeparture|ReconnectRejectsIncompleteInitial|P1UnprovenPeerLeave)$'
 ```
@@ -682,7 +684,7 @@ same connection.
 ### Reproduce departure follow-up fixes
 
 ```sh
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
   -run '^TestNative(UnreadableReceiptKeepsOperationID|ElbowTranslateAndRotation|SeedFIFOAndSubcommandHelp|CommitCountsOnlyQueuedUpdate)$'
 ```
@@ -706,7 +708,7 @@ readback of the rotated shape.
 ### Reproduce drawing and CLI review fixes
 
 ```sh
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli -run '^TestNative(Review|ElbowReroute)'
 ```
 
@@ -811,7 +813,7 @@ write frames even if a model returned a valid ID. Native write results
 still require separate readback.
 
 ```sh
-ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
   -run '^Test(NativeLayoutCLI|NativeDecisionFallbackFixture|DecisionFixture|Selector|SoleAndEmpty)'
 ```

@@ -162,11 +162,19 @@ type scene struct {
 }
 
 func (s *scene) merge(incoming []Element, editing map[string]bool) error {
-	local := make(map[string]Element, len(s.wire))
-	for _, e := range s.wire {
+	next, err := mergeSceneWire(s.wire, incoming, editing)
+	if err != nil {
+		return err
+	}
+	return s.installWire(next)
+}
+
+func mergeSceneWire(current, incoming []Element, editing map[string]bool) ([]Element, error) {
+	local := make(map[string]Element, len(current))
+	for _, e := range current {
 		local[id(e)] = e
 	}
-	next := make([]Element, 0, len(s.wire)+len(incoming))
+	next := make([]Element, 0, len(current)+len(incoming))
 	for _, e := range incoming {
 		key := id(e)
 		if current := local[key]; current != nil && (editing[key] || !newer(current, e)) {
@@ -175,19 +183,23 @@ func (s *scene) merge(incoming []Element, editing map[string]bool) error {
 		next = append(next, e)
 		delete(local, key)
 	}
-	for _, e := range s.wire {
+	for _, e := range current {
 		if local[id(e)] != nil {
 			next = append(next, e)
 		}
 	}
 	if len(next) > maxElements {
-		return failure("LIMIT_EXCEEDED")
+		return nil, failure("LIMIT_EXCEEDED")
 	}
+	sortScene(next)
+	return next, nil
+}
+
+func (s *scene) installWire(next []Element) error {
 	size, err := json.Marshal(next)
 	if err != nil || len(size) > legacyFrameLimit-1024 {
 		return failure("LIMIT_EXCEEDED")
 	}
-	sortScene(next)
 	s.wire = next
 	s.elements = repairDuplicateIndices(next)
 	return nil

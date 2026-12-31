@@ -221,15 +221,20 @@ func serve(parent context.Context, args []string) int {
 		}
 		return 2
 	}
-	if !*create {
-		var suppliedSeed bool
-		flags.Visit(func(f *flag.Flag) { suppliedSeed = suppliedSeed || f.Name == "seed" })
-		if suppliedSeed {
-			return argumentError("Use --seed only with serve --create.")
+	var wrongModeFlag string
+	flags.Visit(func(f *flag.Flag) {
+		if (*create && f.Name == "invite") || (!*create && (f.Name == "invite-out" || f.Name == "seed")) {
+			wrongModeFlag = f.Name
 		}
+	})
+	if wrongModeFlag == "invite" {
+		return argumentError("Use --invite only when joining an existing room.")
+	}
+	if wrongModeFlag != "" {
+		return argumentError("Use --" + wrongModeFlag + " only with serve --create.")
 	}
 	if *socket == "" || *relay == "" || flags.NArg() != 0 || !privateDirectory(filepath.Dir(*socket)) ||
-		(*create && (*inviteOut == "" || *invitePath != "")) || (!*create && (*invitePath == "" || *inviteOut != "")) {
+		(*create && *inviteOut == "") || (!*create && *invitePath == "") {
 		return writeLocalError(os.Stderr, "Provide --relay, a socket in a private directory, and either --invite or --create with --invite-out.")
 	}
 	var input string

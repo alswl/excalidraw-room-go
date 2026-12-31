@@ -274,11 +274,10 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 		}
 		if !r.ready {
 			frame.observedAt = time.Now().UTC()
-			keep, err := r.considerInitial(frame)
-			if err != nil {
+			if err := r.considerInitial(frame); err != nil {
 				return err
 			}
-			if keep {
+			if !r.ready {
 				r.retainInitial(frame, size)
 			}
 		}
@@ -291,15 +290,11 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 			r.buffered = append(r.buffered, frame)
 			r.bufferSize += size
 			for i := len(r.pendingInitials) - 1; i >= 0; i-- {
-				keep, err := r.considerInitial(r.pendingInitials[i].sceneFrame)
-				if err != nil {
+				if err := r.considerInitial(r.pendingInitials[i].sceneFrame); err != nil {
 					return err
 				}
 				if r.ready {
 					break
-				}
-				if !keep {
-					r.dropInitial(i)
 				}
 			}
 		} else if err := mergeUpdate(&r.scene, r.witnesses, frame); err != nil {
@@ -319,16 +314,16 @@ const (
 	maxPendingSceneBytes  = 8 << 20
 )
 
-func (r *replica) considerInitial(frame sceneFrame) (keep bool, err error) {
-	err = r.reconcileInitial(frame)
+func (r *replica) considerInitial(frame sceneFrame) error {
+	err := r.reconcileInitial(frame)
 	if Code(err) == "LIMIT_EXCEEDED" {
-		// The candidate cannot accommodate the observed updates. Other
-		// candidates on this connection may still produce a complete scene.
+		// Keep the original frame within the pending budget. A later
+		// revision can shrink the projection on this connection.
 		r.snapshot.State = "awaiting_initial"
 		r.snapshot.Warning = "LIMIT_EXCEEDED"
-		return false, nil
+		return nil
 	}
-	return err == nil && !r.ready, err
+	return err
 }
 
 func (r *replica) retainInitial(frame sceneFrame, size int) {
@@ -359,17 +354,25 @@ func (r *replica) dropInitial(index int) {
 func (r *replica) reconcileInitial(frame sceneFrame) error {
 	// Use one actual initial frame and the updates observed on this
 	// connection. The retained scene is only the comparison baseline.
-	next := scene{}
-	if err := next.merge(frame.Payload.Elements, nil); err != nil {
+	wire, err := mergeSceneWire(nil, frame.Payload.Elements, nil)
+	if err != nil {
 		return err
 	}
 	witnesses := maps.Clone(r.witnesses)
 	for _, buffered := range r.buffered {
-		if err := mergeUpdate(&next, witnesses, buffered); err != nil {
+		wire, err = mergeSceneWire(wire, buffered.Payload.Elements, nil)
+		if err != nil {
 			return err
 		}
+		recordUpdateWitnesses(wire, witnesses, buffered)
 	}
-	if olderInitial(r.wire, next.wire) {
+	// Intermediate records are bounded by the pending frames. Check the
+	// final wire size before publishing any scene or witness.
+	next := scene{}
+	if err := next.installWire(wire); err != nil {
+		return err
+	}
+	if olderInitial(r.wire, wire) {
 		r.snapshot.State = "awaiting_initial"
 		r.snapshot.Warning = "STALE_INITIAL_SCENE"
 		return nil
@@ -419,8 +422,13 @@ func mergeUpdate(s *scene, witnesses map[string]witness, frame sceneFrame) error
 	if err := s.merge(frame.Payload.Elements, nil); err != nil {
 		return err
 	}
+	recordUpdateWitnesses(s.wire, witnesses, frame)
+	return nil
+}
+
+func recordUpdateWitnesses(wire []Element, witnesses map[string]witness, frame sceneFrame) {
 	if frame.Payload.SocketID != "" {
-		live := byID(s.wire)
+		live := byID(wire)
 		for _, e := range frame.Payload.Elements {
 			received := token(e)
 			if received == token(live[id(e)]) && witnesses[id(e)].token != received {
@@ -428,7 +436,6 @@ func mergeUpdate(s *scene, witnesses map[string]witness, frame sceneFrame) error
 			}
 		}
 	}
-	return nil
 }
 
 func (s *Session) Reconnect(ctx context.Context) error {

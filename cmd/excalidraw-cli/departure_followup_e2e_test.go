@@ -238,3 +238,42 @@ func TestNativeJoinRejectsSeedArgument(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeServeRejectsWrongModeInvitationFlags(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), commandTimeout)
+	defer cancel()
+	binary := buildNativeTestCLI(t, ctx, dir)
+	socket := filepath.Join(dir, "room.sock")
+	invite := filepath.Join(dir, "invite")
+	output := filepath.Join(dir, "generated-invite")
+	for _, tc := range []struct {
+		name string
+		args []string
+		flag string
+	}{
+		{"join with invite-out", []string{"--invite", invite, "--invite-out", output}, "--invite-out"},
+		{"join with empty invite-out", []string{"--invite", invite, "--invite-out="}, "--invite-out"},
+		{"create with invite", []string{"--create", "--invite-out", output, "--invite", invite}, "--invite"},
+		{"create with empty invite", []string{"--create", "--invite-out", output, "--invite="}, "--invite"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"serve", "--socket", socket, "--relay", "http://127.0.0.1:1"}, tc.args...)
+			cmd := exec.CommandContext(ctx, binary, args...)
+			body, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				t.Fatalf("serve %v: %v %s", args, err, body)
+			}
+			t.Logf("serve %v exit %d: %s", args, exit.ExitCode(), body)
+			if exit.ExitCode() != 2 || !strings.Contains(string(body), tc.flag) {
+				t.Fatalf("%s in the wrong mode must return an argument error", tc.flag)
+			}
+			for _, path := range []string{socket, socket + ".operations", output} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("argument parsing created state at %s: %v", path, err)
+				}
+			}
+		})
+	}
+}

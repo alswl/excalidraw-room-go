@@ -1,11 +1,17 @@
 package agentroom
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/alswl/excalidraw-room-go/pkg/config"
+	"github.com/alswl/excalidraw-room-go/pkg/server"
 
 	"github.com/zishang520/socket.io/v3/pkg/types"
 )
@@ -88,22 +94,23 @@ func TestNativeOversizedInitialCandidateLeavesConnectionPending(t *testing.T) {
 			if updateFirst {
 				send("SCENE_UPDATE", bigUpdate)
 			}
-			rejected := send("SCENE_INIT", bigInitial)
+			oversized := send("SCENE_INIT", bigInitial)
 			if !updateFirst {
 				send("SCENE_UPDATE", bigUpdate)
 			}
 			if r.ready || r.initial.Frame != "" || sceneRevision(r.wire) != retained ||
-				len(r.pendingInitials) != 0 || r.initialBytes != 0 || len(r.buffered) != 1 {
-				t.Fatal("an oversized candidate leaked state or discarded a valid update")
+				len(r.pendingInitials) != 1 || r.pendingInitials[0].receipt != oversized.receipt ||
+				r.initialBytes > maxPendingSceneBytes || len(r.buffered) != 1 || r.bufferSize > maxPendingSceneBytes {
+				t.Fatal("an oversized projection published state or changed the pending frame budget")
 			}
 			send("SCENE_INIT", vectorElement("node", "a0", 4, 1, false))
 			if r.ready {
-				t.Fatal("missing tombstone enabled writes after a candidate was discarded")
+				t.Fatal("missing tombstone enabled writes with a smaller candidate")
 			}
 			fresh := send("SCENE_INIT", vectorElement("node", "a0", 4, 1, false), vectorElement("deleted", "a1", 7, 1, true))
-			if !r.ready || r.initial.Frame != fresh.receipt || r.initial.Frame == rejected.receipt ||
+			if !r.ready || r.initial.Frame != fresh.receipt || r.initial.Frame == oversized.receipt ||
 				byID(r.wire)["update-padding"] == nil || byID(r.wire)["init-padding"] != nil {
-				t.Fatal("qualifying INIT did not reconcile independently of the dropped candidate")
+				t.Fatal("qualifying INIT did not reconcile independently of the oversized candidate")
 			}
 		})
 	}
@@ -177,5 +184,129 @@ func TestNativePendingUpdateBudgetRemainsBounded(t *testing.T) {
 	}
 	if r.ready || len(r.buffered) != 1 || r.bufferSize > maxPendingSceneBytes {
 		t.Fatal("the UPDATE retention budget changed")
+	}
+}
+
+func TestNativePendingInitialRecoversAfterOversizedProjection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	relay := server.New(config.Config{CORSOrigin: "*", StaticDir: "../../public"})
+	web := httptest.NewServer(relay.Handler)
+	t.Cleanup(func() { _ = relay.Close(); web.Close() })
+	invite, err := ParseInvite(NewInvite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := vectorElement("node", "a0", 4, 1, false)
+	deleted := vectorElement("deleted", "a1", 7, 1, true)
+	setBounds(node, 10, 20, 100, 70)
+	setBounds(deleted, 10, 20, 100, 70)
+	session, err := StartSession(ctx, web.URL, invite, true, []Element{node, deleted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	var status Snapshot
+	wait := func(check func(*replica) bool) {
+		t.Helper()
+		for {
+			var matched bool
+			err := session.call(ctx, func(r *replica) error {
+				status = r.snapshot
+				matched = check(r)
+				return nil
+			})
+			if err != nil || status.State == "disconnected" {
+				t.Fatalf("room stopped: state=%s warning=%s err=%v", status.State, status.Warning, err)
+			}
+			if matched {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	wait(func(r *replica) bool { return r.ready && len(r.snapshot.Members) == 1 })
+	previousConnection := status.Connection
+	peer, err := startConnection(ctx, web.URL, invite.room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.close()
+	wait(func(r *replica) bool { return len(r.snapshot.Members) == 2 })
+	peerID := string(peer.socket.Load().Id())
+	if err := session.Reconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wait(func(r *replica) bool {
+		return r.snapshot.State == "awaiting_initial" && r.snapshot.Connection != previousConnection && len(r.snapshot.Members) == 2
+	})
+	connection := status.Connection
+	send := func(kind string, elements ...Element) string {
+		t.Helper()
+		receipt, err := peer.broadcast(ctx, invite.aead, connection, kind, peerID, elements)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return receipt
+	}
+	checkPending := func(warning string) {
+		t.Helper()
+		snapshot, err := session.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("state=%s warning=%s connection=%s writes=%d", snapshot.State, snapshot.Warning, snapshot.Connection, snapshot.WriteFrames)
+		if snapshot.State != "awaiting_initial" || snapshot.Warning != warning || snapshot.Connection != connection ||
+			snapshot.WriteFrames != 0 || snapshot.Tokens()["deleted"] != token(deleted) || snapshot.Tokens()["node"] != token(node) {
+			t.Fatal("pending projection changed the retained scene or connection")
+		}
+		if _, err := session.Preview(ctx, Draft{}); Code(err) != "UNSYNCED" {
+			t.Fatalf("preview while pending: %v", err)
+		}
+	}
+	nextNode := vectorElement("node", "a0", 5, 1, false)
+	setBounds(nextNode, 10, 20, 100, 70)
+	nextNode.set("metadata", strings.Repeat("i", 3<<20))
+	initial := send("SCENE_INIT", nextNode)
+	var initialAt time.Time
+	wait(func(r *replica) bool {
+		if len(r.pendingInitials) != 1 {
+			return false
+		}
+		initialAt = r.pendingInitials[0].observedAt
+		return true
+	})
+	checkPending("STALE_INITIAL_SCENE")
+	padding := vectorElement("update-padding", "a2", 1, 1, false)
+	setBounds(padding, 110, 20, 100, 70)
+	padding.set("metadata", strings.Repeat("u", 3<<20))
+	send("SCENE_UPDATE", padding)
+	wait(func(r *replica) bool { return r.snapshot.Warning == "LIMIT_EXCEEDED" })
+	checkPending("LIMIT_EXCEEDED")
+	final := vectorElement("update-padding", "a2", 2, 1, false)
+	setBounds(final, 110, 20, 100, 70)
+	send("SCENE_UPDATE", final, deleted)
+	var finalReceipt InitialReceipt
+	var observed witness
+	var frames, pending, pendingBytes int
+	wait(func(r *replica) bool {
+		frames, pending = len(r.buffered), len(r.pendingInitials)
+		pendingBytes = r.initialBytes + r.bufferSize
+		finalReceipt, observed = r.initial, r.witnesses["update-padding"]
+		return r.ready || frames == 2
+	})
+	snapshot, err := session.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("recovery: state=%s warning=%s connection=%s pending=%d buffered=%d writes=%d",
+		status.State, status.Warning, status.Connection, pending, frames, status.WriteFrames)
+	if snapshot.State != "ready" || status.Warning != "" || snapshot.Connection != connection || snapshot.Buffered != 2 ||
+		finalReceipt.Frame != initial || !finalReceipt.ReadAt.Equal(initialAt) || finalReceipt.Target != connection ||
+		finalReceipt.Scene != sceneRevision([]Element{nextNode}) || snapshot.WriteFrames != 0 || frames != 0 || pending != 0 || pendingBytes != 0 ||
+		snapshot.Tokens()["node"] != token(nextNode) || snapshot.Tokens()["deleted"] != token(deleted) ||
+		snapshot.Tokens()["update-padding"] != token(final) || observed.token != token(final) ||
+		observed.sender != peerID || !observed.at.After(initialAt) {
+		t.Fatal("the compatible, bounded projection did not admit the original INIT and preserve update attribution")
 	}
 }
