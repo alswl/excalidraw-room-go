@@ -12,10 +12,19 @@ import (
 	"github.com/alswl/excalidraw-room-go/pkg/cli/dal"
 )
 
-func exportLocal(ctx context.Context, io common.Streams, opts ClientOptions) int {
-	if !opts.Stdout && opts.Output == "" || (opts.Format != "excalidraw" && opts.Format != "png" && opts.Format != "svg") {
-		return common.WriteLocalError(io.Err, "Provide --output or --stdout and use the excalidraw, png, or svg format.")
+func exportUsageError(opts ClientOptions) string {
+	switch {
+	case opts.Stdout && opts.Output != "":
+		return "Choose either stdout or a named output file."
+	case opts.Format != "excalidraw" && opts.Format != "png" && opts.Format != "svg":
+		return "Use --format excalidraw, png, or svg."
+	case !opts.Stdout && opts.Output == "" && (opts.Socket == "" || opts.Format != "excalidraw" || opts.Preview):
+		return "Provide --output or --stdout for this export."
 	}
+	return ""
+}
+
+func exportLocal(ctx context.Context, io common.Streams, opts ClientOptions) int {
 	input, err := dal.ReadCommandJSON[json.RawMessage](ctx, io.In, opts.Input)
 	if ctx.Err() != nil {
 		return common.WriteLocalError(io.Err, "Drawing input was cancelled.")
@@ -35,9 +44,6 @@ func saveDrawing(ctx context.Context, io common.Streams, source json.RawMessage,
 		return cancelledExport(io)
 	}
 	format, output := opts.Format, opts.Output
-	if format != "excalidraw" && format != "png" && format != "svg" {
-		return io.Render(common.Response{Code: "INVALID_FORMAT"})
-	}
 	if !opts.Stdout {
 		if _, err := os.Lstat(output); !errors.Is(err, os.ErrNotExist) || !exportDirectoryExists(output) {
 			return common.WriteLocalError(io.Err, "Choose a new output file in an existing directory.")

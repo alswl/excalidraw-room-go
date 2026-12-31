@@ -35,19 +35,20 @@ type service struct {
 }
 
 func RunClient(ctx context.Context, io common.Streams, command string, opts ClientOptions) int {
-	if command == "export" && opts.Output == "-" {
-		opts.Stdout, opts.Output = true, ""
-	}
-	if opts.Stdout && opts.Output != "" {
-		common.WriteLocalError(io.Err, "Choose either stdout or a named output file.")
-		return 2
-	}
-	if opts.Stdout && !opts.Preview {
-		// The drawing owns stdout. Keep diagnostic responses on stderr.
-		io.Mode = common.Plain
-	}
-	if command == "export" && opts.Socket == "" {
-		return exportLocal(ctx, io, opts)
+	if command == "export" {
+		if opts.Output == "-" {
+			opts.Stdout, opts.Output = true, ""
+		}
+		if message := exportUsageError(opts); message != "" {
+			return common.WriteUsageError(io.Err, message)
+		}
+		if opts.Stdout && !opts.Preview {
+			// The drawing owns stdout. Keep diagnostic responses on stderr.
+			io.Mode = common.Plain
+		}
+		if opts.Socket == "" {
+			return exportLocal(ctx, io, opts)
+		}
 	}
 	if opts.Socket == "" {
 		common.WriteLocalError(io.Err, "Provide --socket and the command flags.")
@@ -98,9 +99,6 @@ func RunClient(ctx context.Context, io common.Streams, command string, opts Clie
 		if result.Code == "OK" {
 			return saveDrawing(ctx, io, result.Data, opts)
 		}
-	}
-	if req.Command == "export" && (opts.Format != "excalidraw" || opts.Preview) && opts.Output == "" && !opts.Stdout {
-		return common.WriteLocalError(io.Err, "Provide --output or --stdout for a rendered export.")
 	}
 	return io.RenderWire(raw)
 }

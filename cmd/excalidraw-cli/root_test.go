@@ -13,6 +13,11 @@ import (
 )
 
 func TestRootCommand(t *testing.T) {
+	socketDir := t.TempDir()
+	if err := os.Chmod(socketDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	missingSocket := filepath.Join(socketDir, "unused.sock")
 	for _, tc := range []struct {
 		name     string
 		args     []string
@@ -33,6 +38,13 @@ func TestRootCommand(t *testing.T) {
 		{"storage missing URL", []string{"storage-snapshot", "--invite", "unused.invite"}, "", "--storage-url", 2},
 		{"serve socket directory I/O", []string{"serve", "--socket", "missing-dir/unused.sock", "--relay", "http://127.0.0.1:1", "--invite", "unused.invite"}, "", "private", 1},
 		{"storage invitation I/O", []string{"storage-snapshot", "--storage-url", "http://127.0.0.1:1", "--invite", "unused.invite"}, "", "owner-only", 1},
+		{"local export missing output", []string{"export", "--input", "-"}, "", "--output", 2},
+		{"local export invalid format", []string{"export", "--input", "-", "--output", "-", "--format", "pdf"}, "", "--format", 2},
+		{"online rendered export missing output", []string{"export", "--socket", missingSocket, "--format", "png"}, "", "--output", 2},
+		{"online dry run missing output", []string{"export", "--socket", missingSocket, "--dry-run"}, "", "--output", 2},
+		{"online export invalid format without output", []string{"export", "--socket", missingSocket, "--format", "pdf"}, "", "--format", 2},
+		{"online export invalid format with output", []string{"export", "--socket", missingSocket, "--output", "-", "--format", "pdf"}, "", "--format", 2},
+		{"online plain scene remains valid", []string{"export", "--socket", missingSocket}, "", "session socket is unavailable", 1},
 		{"unknown command", []string{"not-a-command"}, "", "unknown command", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

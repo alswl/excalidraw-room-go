@@ -81,8 +81,10 @@ metadata without writing drawing bytes or creating a file.
 Export requires a new output file in a directory that supports hard links.
 The CLI stages disk exports in a private file and publishes them atomically.
 Ctrl-C or SIGTERM during rendering or before publication exits 1 and
-removes any staged file. A raw stdout consumer can receive a partial stream
-if it has already begun reading when cancellation arrives. `serve --invite-out`
+removes any staged file. The CLI also exits promptly if stdout is blocked
+by a pipe whose reader remains open. A raw stdout consumer can receive a
+partial stream if drawing bytes were already written when cancellation
+arrived. `serve --invite-out`
 writes the invitation to a private file. Room edits require
 a preview followed by a separate `commit` with the operation ID. Leave uses
 `--allow-last-copy` or its `--force` alias to explicitly accept the last-copy
@@ -90,7 +92,10 @@ warning. Ctrl-C and SIGTERM cancel waiting and input.
 
 Exit codes remain `0` for success, `1` for an I/O or command failure, `2` for
 argument errors, `5` for a conflict and `6` for an unconfirmed result. Missing
-required flags on `serve` and `storage-snapshot` are argument errors.
+required flags on `serve` and `storage-snapshot` are argument errors. Export
+also exits 2 for an unsupported `--format` value or a missing destination on
+a local, rendered, or dry-run export. A live Excalidraw export with no
+destination still returns the scene in the usual response envelope.
 
 ## Go CLI guide conformance
 

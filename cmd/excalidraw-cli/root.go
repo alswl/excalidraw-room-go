@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/alswl/excalidraw-room-go/pkg/cli/config"
 	"github.com/spf13/cobra"
@@ -55,8 +56,10 @@ func Execute() int {
 	defer cancel()
 	root := newRoot()
 	root.SetIn(os.Stdin)
-	root.SetOut(os.Stdout)
-	root.SetErr(os.Stderr)
+	root.SetOut(processOutput{ctx: ctx, file: os.Stdout})
+	// Keep cancellation diagnostics best-effort even if stderr is redirected
+	// to the same unread pipe.
+	root.SetErr(processOutput{ctx: ctx, file: os.Stderr, grace: 100 * time.Millisecond})
 	args := os.Args[1:]
 	if len(args) > 1 && (args[0] == "--help" || args[0] == "-h") {
 		return argumentError(root.ErrOrStderr(), "Help accepts no extra arguments.")
@@ -84,6 +87,9 @@ func executeCommand(ctx context.Context, root *cobra.Command) int {
 	var code commandExit
 	if errors.As(err, &code) {
 		return int(code)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return 1
 	}
 	_, _ = fmt.Fprintln(root.ErrOrStderr(), err)
 	return 2

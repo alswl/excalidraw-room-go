@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
 	"github.com/alswl/excalidraw-room-go/pkg/cli/services"
@@ -20,7 +19,7 @@ func commandStreams(cmd *cobra.Command) common.Streams {
 	if plainOutput {
 		io.Mode = common.Plain
 	} else if !jsonOutput {
-		if file, ok := io.Out.(*os.File); ok && term.IsTerminal(int(file.Fd())) {
+		if file, ok := io.Out.(interface{ Fd() uintptr }); ok && term.IsTerminal(int(file.Fd())) {
 			io.Mode = common.Human
 		}
 	}
