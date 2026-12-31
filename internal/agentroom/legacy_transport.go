@@ -11,12 +11,11 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/zishang520/engine.io-client-go/engine"
-	"github.com/zishang520/engine.io-go-parser/packet"
-	engineparser "github.com/zishang520/engine.io-go-parser/parser"
-	"github.com/zishang520/engine.io/v2/events"
-	"github.com/zishang520/engine.io/v2/types"
-	socketparser "github.com/zishang520/socket.io-go-parser/v2/parser"
+	"github.com/zishang520/socket.io/clients/engine/v3"
+	"github.com/zishang520/socket.io/parsers/engine/v3/packet"
+	engineparser "github.com/zishang520/socket.io/parsers/engine/v3/parser"
+	socketparser "github.com/zishang520/socket.io/parsers/socket/v3/parser"
+	"github.com/zishang520/socket.io/v3/pkg/types"
 )
 
 const (
@@ -217,7 +216,7 @@ type legacyOrderedParser struct {
 
 func (p legacyOrderedParser) NewDecoder() socketparser.Decoder {
 	wire := p.Parser.NewDecoder()
-	d := &legacyOrderedDecoder{EventEmitter: events.New(), wire: wire}
+	d := &legacyOrderedDecoder{EventEmitter: types.NewEventEmitter(), wire: wire}
 	_ = wire.On("decoded", func(args ...any) {
 		packet := args[0].(*socketparser.Packet)
 		if data, ok := packet.Data.([]any); packet.Nsp == "/" && ok && len(data) != 0 &&
@@ -233,7 +232,7 @@ func (p legacyOrderedParser) NewDecoder() socketparser.Decoder {
 }
 
 type legacyOrderedDecoder struct {
-	events.EventEmitter
+	types.EventEmitter
 	wire socketparser.Decoder
 }
 

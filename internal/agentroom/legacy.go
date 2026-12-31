@@ -18,10 +18,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/zishang520/engine.io-client-go/engine"
-	"github.com/zishang520/engine.io/v2/types"
-	socket "github.com/zishang520/socket.io-client-go/socket"
-	socketparser "github.com/zishang520/socket.io-go-parser/v2/parser"
+	"github.com/zishang520/socket.io/clients/engine/v3"
+	socket "github.com/zishang520/socket.io/clients/socket/v3"
+	socketparser "github.com/zishang520/socket.io/parsers/socket/v3/parser"
+	"github.com/zishang520/socket.io/v3/pkg/types"
 )
 
 const maxElements = 10000

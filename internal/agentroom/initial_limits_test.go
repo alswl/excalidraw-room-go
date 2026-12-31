@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zishang520/engine.io/v2/types"
+	"github.com/zishang520/socket.io/v3/pkg/types"
 )
 
 func TestNativePendingInitialBudgetKeepsRecentFrames(t *testing.T) {

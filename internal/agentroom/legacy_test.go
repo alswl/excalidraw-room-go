@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/zishang520/engine.io/v2/types"
+	"github.com/zishang520/socket.io/v3/pkg/types"
 )
 
 func vectorElement(id, index string, version, nonce int64, deleted bool) Element {
