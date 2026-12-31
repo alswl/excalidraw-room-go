@@ -32,6 +32,51 @@ func TestNativeImageRoom(t *testing.T) {
 	testNativeDrawingLoop(t, true)
 }
 
+func TestNativeCroppedImageExportLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	binary := buildNativeTestCLI(t, ctx, dir)
+	source, err := os.ReadFile(makeImageSeed(t, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	drawing := decode[agentroom.SeedDrawing](t, source)
+	image := drawing.Elements[len(drawing.Elements)-1]
+	image["width"], image["height"] = json.RawMessage("32"), json.RawMessage("32")
+	image["crop"] = json.RawMessage(`{"x":16,"y":8,"width":32,"height":32,"naturalWidth":64,"naturalHeight":64}`)
+	input, err := json.Marshal(drawing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := filepath.Join(dir, "crop.excalidraw")
+	if err := os.WriteFile(seed, input, 0600); err != nil {
+		t.Fatal(err)
+	}
+	native := filepath.Join(dir, "export.excalidraw")
+	result := testCommand(t, ctx, binary, "export", "--input", seed, "--format", "excalidraw", "--output", native)
+	exported, err := os.ReadFile(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decode[commandResult](t, result).Code != "OK" || !bytes.Equal(input, exported) {
+		t.Fatal("native export did not preserve crop metadata and embedded original PNG")
+	}
+	t.Log("cropped fixture: excalidraw export exit 0, unchanged crop metadata and embedded PNG")
+	for _, format := range []string{"png", "svg"} {
+		out := filepath.Join(dir, "export."+format)
+		result, err := exec.CommandContext(ctx, binary, "export", "--input", seed, "--format", format, "--output", out).Output()
+		exit, ok := err.(*exec.ExitError)
+		if !ok || exit.ExitCode() != 1 || decode[commandResult](t, result).Code != "UNSUPPORTED_PROFILE" {
+			t.Fatalf("%s export: %v, %s", format, err, result)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Fatalf("%s export unexpectedly created output: %v", format, err)
+		}
+		t.Logf("cropped fixture: %s export exit 1, UNSUPPORTED_PROFILE, no output file", format)
+	}
+}
+
 func makeImageSeed(t *testing.T, dir string) string {
 	t.Helper()
 	content, err := os.ReadFile(filepath.Join("testdata", "native-loop.excalidraw"))

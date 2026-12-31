@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -271,6 +272,111 @@ func TestNativeFrameMembershipPreflight(t *testing.T) {
 	if stale.Frames != 0 || !reflect.DeepEqual(stale.Conflicts, []string{"child"}) {
 		t.Fatalf("incoming frame membership was not detected: %+v", stale)
 	}
+}
+
+func TestNativePublicDrawingExamples(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("testdata", "native-public-examples.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	examples := decode[map[string]map[string]any](t, content)
+	p := startNativePair(t, false)
+	request := func(example, target string) map[string]any {
+		t.Helper()
+		body := examples[example]
+		current := decode[inspected](t, p.a.command("query", 0, map[string][]string{"ids": {target}}).Data)
+		if current.Depends[target] == "" {
+			t.Fatalf("no current token for %s", target)
+		}
+		body["dependencies"] = current.Depends
+		return body
+	}
+
+	initial := p.b.inspect()
+	order := decode[agentroom.Plan](t, p.a.command("edit", 0, request("order", "original-text")).Data)
+	p.apply(order.Operation)
+	ordered := p.b.inspect()
+	for _, view := range []inspected{initial, ordered} {
+		if len(view.Snapshot.Elements) != 2 {
+			t.Fatalf("expected two fixture elements, got %d", len(view.Snapshot.Elements))
+		}
+	}
+	if decode[string](t, initial.Snapshot.Elements[0]["id"]) != "original-text" ||
+		decode[string](t, ordered.Snapshot.Elements[0]["id"]) != "original-shape" ||
+		decode[string](t, ordered.Snapshot.Elements[1]["id"]) != "original-text" {
+		t.Fatal("order example did not bring the text to the front")
+	}
+	t.Log("peer order from back to front: original-shape, original-text")
+
+	duplicate := decode[agentroom.Plan](t, p.a.command("edit", 0, request("duplicate", "original-shape")).Data)
+	if duplicate.Remapped == nil || duplicate.Remapped.Elements["original-shape"] == "" {
+		t.Fatal("duplicate preview did not remap the source ID")
+	}
+	copyID := duplicate.Remapped.Elements["original-shape"]
+	p.apply(duplicate.Operation)
+	copied := decode[inspected](t, p.b.command("query", 0, map[string][]string{"ids": {copyID}}).Data)
+	assertField(t, copied, copyID, "type", "ellipse")
+	assertField(t, copied, copyID, "x", 224)
+	assertField(t, copied, copyID, "y", 36)
+	assertField(t, copied, copyID, "extension", map[string]any{"fixture": []any{"keep", 7}})
+	t.Log("peer query exit 0: remapped ellipse at (224, 36) retains its opaque extension")
+
+	beforeA, beforeB := p.a.inspect(), p.b.inspect()
+	if len(beforeB.Depends) != 3 || beforeB.Depends["original-text"] != ordered.Depends["original-text"] ||
+		beforeB.Depends["original-shape"] != ordered.Depends["original-shape"] {
+		t.Fatal("duplicate changed the originals or produced an unexpected number of elements")
+	}
+	if result := p.a.command("edit", 1, request("replace", "original-text")); result.Code != "UNKNOWN_DRAWING_OPERATION" {
+		t.Fatalf("expected existing-room replacement refusal, got %s", result.Code)
+	}
+	if result := p.a.command("commit", 1, map[string]any{"operation_id": examples["replace"]["operation_id"]}); result.Code != "PREVIEW_REQUIRED" {
+		t.Fatalf("rejected operation became committable: %s", result.Code)
+	}
+	afterA, afterB := p.a.inspect(), p.b.inspect()
+	if !reflect.DeepEqual(beforeA.Depends, afterA.Depends) || !reflect.DeepEqual(beforeB.Depends, afterB.Depends) ||
+		beforeA.Snapshot.WriteFrames != afterA.Snapshot.WriteFrames || beforeB.Snapshot.WriteFrames != afterB.Snapshot.WriteFrames {
+		t.Fatal("replacement attempt changed dependencies or emitted a write frame")
+	}
+	t.Log("existing-room replacement produced zero additional write frames and zero token changes on both replicas")
+}
+
+func TestNativeElbowRerouteLimit(t *testing.T) {
+	p := startNativePair(t, false)
+	drawing := json.RawMessage(`{
+	  "type":"excalidraw","version":2,"elements":[
+	    {"id":"left","type":"rectangle","x":10,"y":50,"width":100,"height":40,"angle":0,
+	     "index":"a0","version":1,"versionNonce":101,"isDeleted":false,
+	     "groupIds":[],"boundElements":[{"id":"elbow","type":"arrow"}]},
+	    {"id":"right","type":"rectangle","x":300,"y":150,"width":100,"height":40,"angle":0,
+	     "index":"a1","version":1,"versionNonce":102,"isDeleted":false,
+	     "groupIds":[],"boundElements":[{"id":"elbow","type":"arrow"}]},
+	    {"id":"elbow","type":"arrow","x":116,"y":70,"width":178,"height":100,"angle":0,
+	     "index":"a2","version":1,"versionNonce":103,"isDeleted":false,"elbowed":true,
+	     "points":[[0,0],[80,0],[80,100],[178,100]],"fixedSegments":null,"groupIds":[],
+	     "startBinding":{"elementId":"left","fixedPoint":[1,0.5],"mode":"orbit"},
+	     "endBinding":{"elementId":"right","fixedPoint":[0,0.5],"mode":"orbit"}}
+	  ],"files":{}}
+	`)
+	plan := p.preview("import", "import-elbow", map[string]any{"drawing": drawing})
+	p.apply(plan.Operation)
+	elbow, left := plan.Remapped.Elements["elbow"], plan.Remapped.Elements["left"]
+	beforeA, beforeB := p.a.inspect(), p.b.inspect()
+	assertField(t, beforeB, elbow, "elbowed", true)
+	assertField(t, beforeB, elbow, "points", [][]int{{0, 0}, {80, 0}, {80, 100}, {178, 100}})
+	assertField(t, beforeB, elbow, "startBinding", map[string]any{"elementId": left, "fixedPoint": []float64{1, .5}, "mode": "orbit"})
+	result := p.a.command("edit", 1, map[string]any{
+		"operation_id": "move-elbow-endpoint", "kind": "move", "id": left, "dx": 20,
+		"dependencies": map[string]string{left: beforeA.Depends[left]},
+	})
+	if result.Code != "UNSUPPORTED_BINDING" {
+		t.Fatalf("expected elbow reroute refusal, got %s", result.Code)
+	}
+	afterA, afterB := p.a.inspect(), p.b.inspect()
+	if !reflect.DeepEqual(beforeA.Depends, afterA.Depends) || !reflect.DeepEqual(beforeB.Depends, afterB.Depends) ||
+		beforeA.Snapshot.WriteFrames != afterA.Snapshot.WriteFrames || beforeB.Snapshot.WriteFrames != afterB.Snapshot.WriteFrames {
+		t.Fatal("unsupported reroute changed dependencies or emitted a write frame")
+	}
+	t.Log("elbow endpoint move exit 1, UNSUPPORTED_BINDING, zero additional writes or token changes")
 }
 
 func TestNativeRelativeEditSurvivesRestart(t *testing.T) {

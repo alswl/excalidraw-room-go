@@ -25,12 +25,16 @@ changes when agreeing on the edit.
    Connection IDs change on reconnect. Use `watch --after REVISION` to wait
    for a scene or connection change and inspect the new state.
 3. Run `inspect` or `query` and keep the dependency tokens for the IDs you
-   plan to edit. Submit `draw` with a new operation ID to preview the plan.
+   plan to edit. Preview with `draw` for simple nodes and arrows, `edit` for
+   scoped native edits, `intent` for managed nodes, or the dedicated
+   `layout`, `import`, and `undo` commands. Use a new operation ID.
    Review all changed elements and references. Ask the user before overwriting
    another participant's changes. See the [command examples](../../docs/agent-cli-core.md).
-4. Commit the approved operation ID once. Exit 6 with `UNCONFIRMED` means
+4. Pass `{"operation_id":"..."}` to `commit` for the approved operation.
+   Exit 6 with `UNCONFIRMED` means
    the outcome requires separate readback. Share the result JSON with another
-   participant so they can run `readback` through their own live connection.
+   participant so they can pass it to `readback --input FILE` through their
+   own live connection.
    Record the affected IDs, per-item evidence and time of observation.
 5. After exit 5 (`CONFLICT`) or an uncertain or partial result, reread the
    affected objects and compare each intended field. Reconnect when the live
@@ -51,38 +55,43 @@ collaboration rules.
 
 For a managed labeled node, use `intent` with a stable drawing ID and logical
 node ID. Declare only the fields the user wants to change. After a sent
-intent, use `verify` against the other participant's private live socket
-before using that operation as a verified baseline. If an old position
+intent, run `verify` on the submitting socket with the operation ID and
+the peer's private live socket as `observer_socket`. Use the operation as a
+verified baseline after the peer observes it. If an old position
 declaration returns `NOOP` with preserved fields, report the retained human
 position. Keep the same operation ID when checking an uncertain result.
 
 When seeding a new room with embedded images, configure both participants
 with the existing self-hosted HTTP storage API via `--storage-url`. Keep
 the original drawing file. After `ready`, query the live image reference and
-run `asset` on the other participant with that file ID. Compare the reported
+run `asset` on the other participant with `{"file_id":"..."}`. Compare the reported
 SHA-256 with the original image bytes. Record the scene reference, storage
 readback and any browser visibility check as separate evidence.
 
 For compound drawing, use `edit` and supply the affected native IDs and
 tokens. Query relevant groups or frames before preview. Review derived
 geometry, references and layer changes in the preview before committing.
+See the [layer order and duplicate examples](../../docs/agent-cli-core.md#reproduce-layer-order-duplication-and-replacement-refusal).
 Use `undo` only for an operation in your local journal. If a dependency
 changed, reread the affected elements and ask the user before proposing
 another edit.
 
-Use `import` to preview a merge and review the remapped IDs. Preview a
-whole-drawing export for a new output file before writing it. Use
-`storage-snapshot` for explicit offline inspection of a stored scene. Keep
-that evidence separate from live room preflight and peer readback.
+Use `import` to preview a merge and review the remapped IDs. An existing
+room rejects whole-scene replacement. Use `serve --create --seed FILE` for
+a separate room or `export --preview` with a new output path for a new
+file. Use `storage-snapshot --storage-url API --invite FILE` to inspect the
+stored scene over HTTP. Check live room preflight and peer readback through
+live sessions.
 
 ## Select an annotation position
 
 Use `layout` for an existing straight arrow. Review its local candidates
 before committing any edit. Default local placement makes no model
 request. When the user authorizes the current host to choose, request
-`--selector agent --host`. Read only the sanitized candidate offer for
-this decision, then return one listed ID through `choose` with the same
-challenge ID, or abstain. Use the returned local preview to check scope.
+`--selector agent --host`. If the preview returns `awaiting_host`, read only
+the sanitized candidate offer for this decision. Return one listed ID
+through `choose` with the same challenge ID, or abstain. Use the resulting
+preview to check scope.
 An expired answer never grants permission to send a stale plan.
 
 Only pass `--decision openai` for an authorized per-operation geometry

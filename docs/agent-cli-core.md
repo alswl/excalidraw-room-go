@@ -396,6 +396,69 @@ element versions, nonces and relevant scope again. When the inverse is
 stale, reread the reported IDs. Records written before inverse recording
 became available have no undo data.
 
+### Reproduce layer order, duplication and replacement refusal
+
+Start a fresh disposable pair using the seed and sockets in [Work with
+another participant](#work-with-another-participant). Use the
+[JSON requests](../cmd/excalidraw-cli/testdata/native-public-examples.json)
+from the checkout root. Fetch a fresh token for each target. The duplicate
+request uses `id` as a seed for the new ID and `ids` for the source elements.
+
+```sh
+examples=cmd/excalidraw-cli/testdata/native-public-examples.json
+
+preview_example() {
+  jq -n --arg id "$2" '{ids:[$id]}' |
+    "$work/cli" query --socket "$work/a.sock" > "$work/example-target.json" &&
+  jq --arg example "$1" --slurpfile target "$work/example-target.json" \
+    '.[$example] + {dependencies:$target[0].data.dependencies}' "$examples" |
+    "$work/cli" edit --socket "$work/a.sock"
+}
+
+preview_example order original-text > "$work/order-plan.json"
+cat "$work/order-plan.json"
+# After reviewing the plan, expect exit 6 and one write frame.
+rc=0
+jq '{operation_id:.data.operation_id}' "$work/order-plan.json" |
+  "$work/cli" commit --socket "$work/a.sock" > "$work/order-result.json" || rc=$?
+test "$rc" -eq 6 && jq -e '.code == "UNCONFIRMED" and .data.write_frames == 1' "$work/order-result.json"
+"$work/cli" readback --socket "$work/b.sock" --input "$work/order-result.json"
+"$work/cli" inspect --socket "$work/b.sock" | jq '[.data.snapshot.elements[].id]'
+# Expected back-to-front order: ["original-shape", "original-text"]
+
+preview_example duplicate original-shape > "$work/duplicate-plan.json"
+cat "$work/duplicate-plan.json"
+# After reviewing the plan, expect exit 6 and one write frame.
+rc=0
+jq '{operation_id:.data.operation_id}' "$work/duplicate-plan.json" |
+  "$work/cli" commit --socket "$work/a.sock" > "$work/duplicate-result.json" || rc=$?
+test "$rc" -eq 6 && jq -e '.code == "UNCONFIRMED" and .data.write_frames == 1' "$work/duplicate-result.json"
+"$work/cli" readback --socket "$work/b.sock" --input "$work/duplicate-result.json"
+jq '{ids:[.data.remapped.elements["original-shape"]]}' "$work/duplicate-plan.json" |
+  "$work/cli" query --socket "$work/b.sock" |
+  jq '.data.snapshot.elements[] | {id,type,x,y,extension}'
+# Expected: a new ellipse at (224, 36) with the original extension.
+```
+
+Both successful previews exit 0. Peer readback exits 0 with `OBSERVED`
+once the peer sees the update. For the same live room, the following
+negative example attempts the unsupported whole-scene `replace` operation.
+The target and token are valid so the refusal comes from the operation kind.
+
+```sh
+rc=0
+preview_example replace original-text > "$work/replace-result.json" || rc=$?
+test "$rc" -eq 1 && jq -e '.code == "UNKNOWN_DRAWING_OPERATION"' "$work/replace-result.json"
+
+rc=0
+jq '.replace | {operation_id}' "$examples" |
+  "$work/cli" commit --socket "$work/a.sock" > "$work/replace-commit.json" || rc=$?
+test "$rc" -eq 1 && jq -e '.code == "PREVIEW_REQUIRED"' "$work/replace-commit.json"
+```
+
+The [product test](#a14a16-product-rerun) also checks that both replicas
+retain every dependency token and their write-frame counters.
+
 ### Import, export and stored snapshots
 
 `import` previews a merge into the current live room. Supply a native
@@ -438,7 +501,7 @@ and cannot satisfy live-room write preflight or peer readback.
 ```sh
 ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
-  -run '^Test(Native(DrawingMatrix|StructureAndUndoMatrix|FrameMembershipPreflight|RelativeEditSurvivesRestart|FileMatrix|ImportRequiresCompatibleStorage)|StoredScene)'
+  -run '^Test(Native(DrawingMatrix|StructureAndUndoMatrix|PublicDrawingExamples|FrameMembershipPreflight|RelativeEditSurvivesRestart|FileMatrix|ImportRequiresCompatibleStorage)|StoredScene)'
 ```
 
 | Row | Product evidence |
@@ -450,6 +513,26 @@ ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
 The product run uses the loopback HTTP file API fixture unless a disposable
 self-hosted storage URL is supplied. Browser canvas visibility, rendering
 parity and independent acceptance remain separate checks.
+
+### Reproduce cropped image and elbowed arrow limits
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -v -count=1 ./cmd/excalidraw-cli \
+  -run '^TestNative(CroppedImageExportLimit|ElbowRerouteLimit)$'
+```
+
+The cropped PNG fixture exports to `.excalidraw` with exit 0 and retains
+its crop metadata and original embedded bytes. PNG and SVG export exit 1
+with `UNSUPPORTED_PROFILE` and create no output file. The CLI renderer can
+apply a valid source crop while retaining the original embedded bytes.
+
+The peer observes the imported elbow's points and remapped start binding.
+Moving a bound node exits 1 with `UNSUPPORTED_BINDING` before
+staging a change. Both replicas retain their tokens and write-frame counts.
+Supporting that edit requires a validated orthogonal route with preserved
+bindings and user-fixed segments, updated label geometry, and a dependency
+recheck for every affected element before submission.
 
 ## Optional arrow-label selection
 
