@@ -1,0 +1,386 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/version"
+)
+
+const commandTimeout = 10 * time.Second
+
+const helpText = `excalidraw-cli keeps an independent native room session for each participant.
+
+  excalidraw-cli --version
+  excalidraw-cli serve --socket PATH --relay URL --invite FILE
+  excalidraw-cli serve --socket PATH --relay URL --create --invite-out FILE [--seed FILE]
+  excalidraw-cli COMMAND --socket PATH [--input FILE]
+
+Use --invite - for a secret on stdin. Session socket directories must be private.
+Commands: status, members, watch, inspect, preview, commit, readback, export,
+          reconnect, leave. JSON input defaults to stdin where required.
+Watch accepts --after REVISION. Use leave --allow-last-copy to leave a sole replica.
+`
+
+type request struct {
+	Command   string          `json:"command"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	After     uint64          `json:"after,omitempty"`
+	AllowLast bool            `json:"allow_last,omitempty"`
+}
+
+type service struct {
+	session *agentroom.Session
+	journal string
+	mu      sync.Mutex
+	plans   map[string]agentroom.Plan
+}
+
+func execute(ctx context.Context, args []string) int {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		fmt.Print(helpText)
+		return 0
+	}
+	if args[0] == "--version" || args[0] == "version" {
+		fmt.Printf("excalidraw-cli %s (%s)\n", version.Version, version.Commit)
+		return 0
+	}
+	if args[0] == "serve" {
+		return serve(ctx, args[1:])
+	}
+	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	socket := flags.String("socket", "", "Private session socket")
+	input := flags.String("input", "-", "JSON input file or stdin")
+	after := flags.Uint64("after", 0, "Watch for the next revision after this value")
+	allowLast := flags.Bool("allow-last-copy", false, "Leave after accepting the last-copy warning")
+	if err := flags.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if *socket == "" || flags.NArg() != 0 {
+		return writeLocalError(os.Stderr, "Provide --socket and the command flags.")
+	}
+	req := request{Command: args[0], After: *after, AllowLast: *allowLast}
+	switch req.Command {
+	case "preview", "commit", "readback":
+		reader := io.Reader(os.Stdin)
+		if *input != "-" {
+			file, err := os.Open(*input)
+			if err != nil {
+				return writeLocalError(os.Stderr, "Cannot open the command input.")
+			}
+			defer file.Close()
+			reader = file
+		}
+		if readJSON(reader, &req.Input) != nil {
+			return writeLocalError(os.Stderr, "Provide a valid JSON command input.")
+		}
+	case "status", "members", "watch", "inspect", "export", "reconnect", "leave":
+	default:
+		return writeLocalError(os.Stderr, "Unknown command. See --help.")
+	}
+	if !privateDirectory(filepath.Dir(*socket)) {
+		return writeLocalError(os.Stderr, "Use a private session socket directory.")
+	}
+	info, err := os.Lstat(*socket)
+	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0077 != 0 {
+		return writeLocalError(os.Stderr, "Session socket is unavailable.")
+	}
+	connection, err := (&net.Dialer{}).DialContext(ctx, "unix", *socket)
+	if err != nil {
+		return writeLocalError(os.Stderr, "Cannot connect to the local session.")
+	}
+	defer connection.Close()
+	defer context.AfterFunc(ctx, func() { _ = connection.Close() })()
+	_ = connection.SetDeadline(time.Now().Add(commandTimeout + time.Second))
+	if err := json.NewEncoder(connection).Encode(req); err != nil {
+		return 1
+	}
+	if err := connection.(*net.UnixConn).CloseWrite(); err != nil {
+		return 1
+	}
+	var result struct {
+		Code string `json:"code"`
+	}
+	var raw json.RawMessage
+	if readJSON(connection, &raw) != nil || json.Unmarshal(raw, &result) != nil || result.Code == "" {
+		return writeLocalError(os.Stderr, "No valid reply from the local session.")
+	}
+	fmt.Println(string(raw))
+	return exitCode(result.Code)
+}
+
+func serve(parent context.Context, args []string) int {
+	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
+	socket := flags.String("socket", "", "Private session socket")
+	relay := flags.String("relay", "", "Native room relay URL")
+	create := flags.Bool("create", false, "Create and initialize a random new room")
+	invitePath := flags.String("invite", "", "Private invitation file or stdin")
+	inviteOut := flags.String("invite-out", "", "New private file for the generated invitation")
+	seedPath := flags.String("seed", "", "Native drawing file for a newly created room")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if *socket == "" || *relay == "" || flags.NArg() != 0 || !privateDirectory(filepath.Dir(*socket)) ||
+		(*create && (*inviteOut == "" || *invitePath != "")) || (!*create && (*invitePath == "" || *inviteOut != "" || *seedPath != "")) {
+		return writeLocalError(os.Stderr, "Provide --relay, a socket in a private directory, and either --invite or --create with --invite-out.")
+	}
+	var input string
+	var err error
+	if *create {
+		input = agentroom.NewInvite()
+	} else {
+		input, err = readInvite(*invitePath)
+	}
+	if err != nil {
+		return writeLocalError(os.Stderr, "Read the invitation from stdin or an owner-only regular file.")
+	}
+	invite, err := agentroom.ParseInvite(input)
+	if err != nil {
+		return writeResponse(os.Stdout, responseError(err))
+	}
+	var seed []agentroom.Element
+	if *seedPath != "" {
+		file, err := os.Open(*seedPath)
+		if err != nil {
+			return writeLocalError(os.Stderr, "Cannot read the seed drawing.")
+		}
+		var source struct {
+			Elements []agentroom.Element `json:"elements"`
+		}
+		err = readJSON(file, &source)
+		_ = file.Close()
+		if err != nil || source.Elements == nil {
+			return writeLocalError(os.Stderr, "Provide a drawing with an elements array.")
+		}
+		seed = source.Elements
+	}
+	journal := *socket + ".operations"
+	if err := os.Mkdir(journal, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return writeLocalError(os.Stderr, "Cannot create the operation journal.")
+	}
+	if !privateDirectory(journal) {
+		return writeLocalError(os.Stderr, "Operation journal must be private.")
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: *socket, Net: "unix"})
+	if err != nil {
+		return writeLocalError(os.Stderr, "Cannot open the session socket. Use a separate path for each participant.")
+	}
+	defer listener.Close()
+	if err := os.Chmod(*socket, 0600); err != nil {
+		return writeLocalError(os.Stderr, "Cannot restrict the session socket.")
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer stop()
+	session, err := agentroom.StartSession(ctx, *relay, invite, *create, seed)
+	if err != nil {
+		return writeResponse(os.Stdout, responseError(err))
+	}
+	defer session.Close()
+	if *create {
+		if err := privateWrite(*inviteOut, []byte(input+"\n")); err != nil {
+			return writeLocalError(os.Stderr, "Cannot create the private invitation file.")
+		}
+	}
+	server := &service{session: session, journal: journal, plans: make(map[string]agentroom.Plan)}
+	writeResponse(os.Stdout, response{Code: "OK", Message: "Local session is listening. Use status to check online readiness."})
+	var clients sync.WaitGroup
+	defer clients.Wait()
+	for {
+		conn, err := listener.AcceptUnix()
+		if err != nil {
+			cancel()
+			return 0
+		}
+		clients.Go(func() {
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(commandTimeout))
+			var req request
+			if readJSON(conn, &req) != nil {
+				writeResponse(conn, response{Code: "INVALID_INPUT"})
+				return
+			}
+			commandCtx, stop := context.WithTimeout(ctx, commandTimeout-500*time.Millisecond)
+			defer stop()
+			result := server.handle(commandCtx, req)
+			writeResponse(conn, result)
+			if req.Command == "leave" && result.Code == "OK" {
+				cancel()
+			}
+		})
+	}
+}
+
+func (s *service) handle(ctx context.Context, req request) response {
+	switch req.Command {
+	case "preview", "commit":
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.write(ctx, req)
+	case "readback":
+		var sent agentroom.Outcome
+		if json.Unmarshal(req.Input, &sent) != nil {
+			return response{Code: "INVALID_INPUT"}
+		}
+		result, err := s.session.Readback(ctx, sent)
+		if err != nil {
+			return responseError(err)
+		}
+		return response{Code: result.Code, Data: result}
+	case "reconnect":
+		if err := s.session.Reconnect(ctx); err != nil {
+			return responseError(err)
+		}
+		return response{Code: "OK", Message: "Reconnecting. Wait for a fresh initial scene."}
+	}
+	status, err := s.session.Snapshot(ctx)
+	if err != nil {
+		return responseError(err)
+	}
+	switch req.Command {
+	case "watch":
+		for status.Revision <= req.After {
+			select {
+			case <-ctx.Done():
+				return response{Code: "WATCH_TIMEOUT", Data: status.Revision}
+			case <-time.After(30 * time.Millisecond):
+			}
+			status, err = s.session.Snapshot(ctx)
+			if err != nil {
+				return responseError(err)
+			}
+		}
+		return response{Code: "OK", Data: status}
+	case "members":
+		return response{Code: "OK", Data: map[string]any{"connection": status.Connection, "members": status.Members, "state": status.State}}
+	case "inspect":
+		return response{Code: "OK", Data: map[string]any{"snapshot": status, "dependencies": status.Tokens()}}
+	case "export":
+		return response{Code: "OK", Data: map[string]any{"type": "excalidraw", "version": 2, "elements": status.Elements, "appState": map[string]any{}, "files": map[string]any{}}}
+	case "status":
+		status.Elements = nil
+		return response{Code: "OK", Data: status}
+	case "leave":
+		if !req.AllowLast && len(status.Elements) > 0 && status.Warning != "" {
+			return response{Code: "LAST_COMPLETE_COPY", Message: "Export before leaving. Use --allow-last-copy to accept possible loss."}
+		}
+		return response{Code: "OK"}
+	default:
+		return response{Code: "UNKNOWN_COMMAND"}
+	}
+}
+
+var journalID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
+
+func (s *service) write(ctx context.Context, req request) response {
+	var draft agentroom.Draft
+	if json.Unmarshal(req.Input, &draft) != nil || !journalID.MatchString(draft.Operation) {
+		return response{Code: "INVALID_INPUT"}
+	}
+	record := filepath.Join(s.journal, draft.Operation+".json")
+	if file, err := os.Open(record); err == nil {
+		defer file.Close()
+		var result agentroom.Outcome
+		if readJSON(file, &result) != nil {
+			return response{Code: "UNCONFIRMED", Message: "Operation journal entry is incomplete."}
+		}
+		return response{Code: result.Code, Message: "Returning the previous operation record.", Data: result}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return response{Code: "JOURNAL_UNAVAILABLE"}
+	}
+	if req.Command == "preview" {
+		plan, err := s.session.Preview(ctx, draft)
+		if err != nil {
+			return response{Code: agentroom.Code(err), Data: plan}
+		}
+		if len(s.plans) >= 128 {
+			if _, exists := s.plans[draft.Operation]; !exists {
+				return response{Code: "PLAN_LIMIT"}
+			}
+		}
+		s.plans[draft.Operation] = plan
+		return response{Code: "OK", Data: plan}
+	}
+	if len(draft.Edits) != 0 || len(draft.Depends) != 0 {
+		return response{Code: "INVALID_INPUT", Message: "Commit accepts only a previewed operation ID."}
+	}
+	plan, ok := s.plans[draft.Operation]
+	if !ok {
+		return response{Code: "PREVIEW_REQUIRED"}
+	}
+	result, err := s.session.Commit(ctx, plan, func(outcome agentroom.Outcome) error {
+		data, err := json.Marshal(outcome)
+		if err != nil {
+			return err
+		}
+		return privateWrite(record, data)
+	})
+	delete(s.plans, draft.Operation)
+	if err != nil {
+		return response{Code: agentroom.Code(err), Data: result}
+	}
+	return response{Code: result.Code, Data: result}
+}
+
+func privateDirectory(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir() && info.Mode().Perm()&0077 == 0
+}
+
+func privateWrite(path string, payload []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	written := false
+	defer func() {
+		if !written {
+			_ = os.Remove(path)
+		}
+	}()
+	_, err = file.Write(payload)
+	err = errors.Join(err, file.Sync(), file.Close())
+	written = err == nil
+	return err
+}
+
+func readInvite(path string) (string, error) {
+	reader := io.Reader(os.Stdin)
+	if path != "-" {
+		file, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+			return "", errors.New("invitation permissions")
+		}
+		reader = file
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, 4097))
+	defer clear(data)
+	if err != nil || len(data) > 4096 {
+		return "", errors.New("invitation size")
+	}
+	return strings.TrimSpace(string(data)), nil
+}

@@ -1,0 +1,428 @@
+package agentroom
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"maps"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+var operationPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`)
+
+type Edit struct {
+	ID     string  `json:"id"`
+	Create Element `json:"create,omitempty"`
+	Set    Element `json:"set,omitempty"`
+}
+
+type Draft struct {
+	Operation string            `json:"operation_id"`
+	Depends   map[string]string `json:"dependencies"`
+	Edits     []Edit            `json:"edits"`
+}
+
+type Plan struct {
+	Operation  string            `json:"operation_id"`
+	Depends    map[string]string `json:"dependencies"`
+	Changes    []Edit            `json:"changes"`
+	Conflicts  []string          `json:"conflict_ids,omitempty"`
+	connection string
+}
+
+func canonical(raw []byte) []byte {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil {
+		return nil
+	}
+	data, _ := json.Marshal(value)
+	return data
+}
+
+func equalJSON(a, b []byte) bool { return bytes.Equal(canonical(a), canonical(b)) }
+
+func token(e Element) string {
+	if e == nil {
+		return ""
+	}
+	data, _ := json.Marshal(e)
+	sum := sha256.Sum256(canonical(data))
+	return hex.EncodeToString(sum[:])
+}
+
+func roomTag(room string) string {
+	sum := sha256.Sum256([]byte(room))
+	return hex.EncodeToString(sum[:])
+}
+
+func byID(elements []Element) map[string]Element {
+	result := make(map[string]Element, len(elements))
+	for _, e := range elements {
+		result[id(e)] = e
+	}
+	return result
+}
+
+func (v Snapshot) Tokens() map[string]string {
+	result := make(map[string]string, len(v.Elements))
+	for _, e := range v.Elements {
+		result[id(e)] = token(e)
+	}
+	return result
+}
+
+func (s *Session) Preview(ctx context.Context, draft Draft) (Plan, error) {
+	plan := Plan{Operation: draft.Operation, Depends: maps.Clone(draft.Depends), Changes: []Edit{}}
+	err := s.call(ctx, func(r *replica) error {
+		if !r.ready || len(r.snapshot.Members) == 0 {
+			return failure("UNSYNCED")
+		}
+		if !operationPattern.MatchString(draft.Operation) || len(draft.Edits) == 0 || len(draft.Edits) > 128 {
+			return failure("INVALID_PLAN")
+		}
+		plan.connection = r.snapshot.Connection
+		if plan.Depends == nil {
+			plan.Depends = make(map[string]string)
+		}
+		current := byID(r.elements)
+		plan.Conflicts = staleDependencies(current, plan.Depends)
+		if len(plan.Conflicts) > 0 {
+			return failure("CONFLICT")
+		}
+		if err := checkOrder(r.elements); err != nil {
+			return err
+		}
+		seen := make(map[string]bool)
+		after := maps.Clone(current)
+		for _, edit := range draft.Edits {
+			if edit.ID == "" || seen[edit.ID] {
+				return failure("INVALID_PLAN")
+			}
+			seen[edit.ID] = true
+			before := current[edit.ID]
+			if edit.Create != nil {
+				if before != nil {
+					plan.Conflicts = []string{edit.ID}
+					return failure("CONFLICT")
+				}
+				if len(edit.Set) != 0 || id(edit.Create) != edit.ID || field[bool](edit.Create, "isDeleted") ||
+					field[string](edit.Create, "type") == "image" || present(edit.Create, "fileId") ||
+					!knownDrawingType(field[string](edit.Create, "type")) {
+					return failure("INVALID_CREATION")
+				}
+				plan.Depends[edit.ID] = ""
+				after[edit.ID] = edit.Create
+				plan.Changes = append(plan.Changes, edit)
+				continue
+			}
+			if before == nil || plan.Depends[edit.ID] == "" || field[bool](before, "isDeleted") || field[bool](before, "locked") {
+				plan.Conflicts = []string{edit.ID}
+				return failure("CONFLICT")
+			}
+			if !knownDrawingType(field[string](before, "type")) {
+				return failure("UNSUPPORTED_ELEMENT")
+			}
+			next := maps.Clone(before)
+			changed := make(Element)
+			for key, value := range edit.Set {
+				if !validPatchField(key, value) {
+					return failure("INVALID_PATCH")
+				}
+				if !equalJSON(value, before[key]) {
+					next[key] = value
+					changed[key] = value
+				}
+			}
+			if len(changed) == 0 {
+				continue
+			}
+			after[edit.ID] = next
+			plan.Changes = append(plan.Changes, Edit{ID: edit.ID, Set: changed})
+		}
+		for _, change := range plan.Changes {
+			// Every linked element must be explicitly observed or created by this batch.
+			for _, candidate := range []Element{current[change.ID], after[change.ID]} {
+				targets, err := references(candidate)
+				if err != nil {
+					return err
+				}
+				for _, target := range targets {
+					found := after[target]
+					if found == nil || field[bool](found, "isDeleted") ||
+						(current[target] != nil && plan.Depends[target] == "") {
+						plan.Conflicts = append(plan.Conflicts, target)
+					}
+				}
+			}
+		}
+		if len(plan.Conflicts) > 0 {
+			return failure("CONFLICT")
+		}
+		if err := checkPlannedScene(after, plan.Changes); err != nil {
+			return err
+		}
+		return nil
+	})
+	return plan, err
+}
+
+func staleDependencies(current map[string]Element, depends map[string]string) []string {
+	var conflicts []string
+	for key, expected := range depends {
+		if token(current[key]) != expected {
+			conflicts = append(conflicts, key)
+		}
+	}
+	slices.Sort(conflicts)
+	return conflicts
+}
+
+func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) error) (Outcome, error) {
+	result := Outcome{Operation: plan.Operation, Code: "UNCONFIRMED", RoomTag: roomTag(s.invite.room)}
+	err := s.call(ctx, func(r *replica) error {
+		result.Sender = r.snapshot.Connection
+		if plan.connection == "" || !r.ready || len(r.snapshot.Members) == 0 || result.Sender != plan.connection {
+			result.Gap = "Reconnect and preview against a current online scene."
+			return nil
+		}
+		current := byID(r.elements)
+		result.Conflicts = staleDependencies(current, plan.Depends)
+		if len(result.Conflicts) > 0 {
+			result.Code = "CONFLICT"
+			return nil
+		}
+		if len(plan.Changes) == 0 {
+			result.Code = "NOOP"
+			return reserve(result)
+		}
+		if err := checkOrder(r.elements); err != nil {
+			return err
+		}
+		patch := make([]Element, 0, len(plan.Changes))
+		now := time.Now().UnixMilli()
+		for _, change := range plan.Changes {
+			next := maps.Clone(current[change.ID])
+			var expected Element
+			if change.Create != nil {
+				next = maps.Clone(change.Create)
+				expected = maps.Clone(next)
+			} else {
+				maps.Copy(next, change.Set)
+				expected = maps.Clone(change.Set)
+			}
+			next.set("version", field[int64](current[change.ID], "version")+1)
+			var random [4]byte
+			rand.Read(random[:])
+			next.set("versionNonce", binary.LittleEndian.Uint32(random[:])&0x7fffffff)
+			next.set("updated", now)
+			if next["isDeleted"] == nil {
+				next.set("isDeleted", false)
+			}
+			patch = append(patch, next)
+			for _, key := range []string{"version", "versionNonce", "isDeleted"} {
+				expected[key] = next[key]
+			}
+			result.Effects = append(result.Effects, Effect{change.ID, token(next), expected})
+		}
+		next := r.scene
+		if err := validateElements(patch); err != nil {
+			return err
+		}
+		if err := next.merge(patch, nil); err != nil {
+			return err
+		}
+		current = byID(next.elements)
+		if err := checkPlannedScene(current, plan.Changes); err != nil {
+			return err
+		}
+		broadcast := !r.localOnly || len(r.snapshot.Members) > 1
+		if broadcast {
+			result.Frames = 1
+			result.Gap = "Verify the native update on a separate connection."
+		} else {
+			result.Gap = "Local scene changed. Export before leaving or keep this replica online."
+		}
+		if err := reserve(result); err != nil {
+			result.Frames = 0
+			result.Gap = "Operation journal was unavailable."
+			return err
+		}
+		if broadcast {
+			if err := r.native.broadcast(s.invite.aead, s.invite.room, "SCENE_UPDATE", result.Sender, patch); err != nil {
+				result.Gap = "Send failed. Reconcile the operation before further edits."
+				s.stop(r, err)
+				return nil
+			}
+			r.snapshot.WriteFrames++
+		}
+		r.scene = next
+		r.snapshot.Revision++
+		return nil
+	})
+	return result, err
+}
+
+func present(e Element, key string) bool {
+	return len(e[key]) != 0 && !bytes.Equal(e[key], []byte("null"))
+}
+
+func references(e Element) ([]string, error) {
+	if e == nil {
+		return nil, nil
+	}
+	var result []string
+	for _, key := range []string{"frameId", "containerId", "startBinding", "endBinding", "boundElements", "groupIds"} {
+		if !present(e, key) {
+			continue
+		}
+		switch key {
+		case "frameId", "containerId":
+			ref := field[string](e, key)
+			if ref == "" {
+				return nil, failure("INVALID_REFERENCE")
+			}
+			result = append(result, ref)
+		case "startBinding", "endBinding":
+			ref := field[struct {
+				ElementID string `json:"elementId"`
+			}](e, key).ElementID
+			if ref == "" {
+				return nil, failure("INVALID_REFERENCE")
+			}
+			result = append(result, ref)
+		case "boundElements":
+			refs := field[[]reference](e, key)
+			if refs == nil {
+				return nil, failure("INVALID_REFERENCE")
+			}
+			for _, ref := range refs {
+				if ref.ID == "" || (ref.Type != "arrow" && ref.Type != "text") {
+					return nil, failure("INVALID_REFERENCE")
+				}
+				result = append(result, ref.ID)
+			}
+		case "groupIds":
+			group := field[[]string](e, key)
+			if group == nil || len(group) != 0 {
+				return nil, failure("GROUP_SCOPE_REQUIRED")
+			}
+		}
+	}
+	return result, nil
+}
+
+func checkPlannedScene(scene map[string]Element, changes []Edit) error {
+	elements := slices.Collect(maps.Values(scene))
+	sortScene(elements)
+	if err := checkOrder(elements); err != nil {
+		return err
+	}
+	touched := make(map[string]bool, len(changes))
+	for _, edit := range changes {
+		touched[edit.ID] = true
+	}
+	view := repairedBindings(elements)
+	for i, element := range elements {
+		if !touched[id(element)] || field[bool](element, "isDeleted") {
+			continue
+		}
+		if !slices.Equal(field[[]reference](element, "boundElements"), field[[]reference](view[i], "boundElements")) {
+			return failure("BINDING_REPAIR_REQUIRED")
+		}
+		for _, key := range []string{"containerId", "frameId", "startBinding", "endBinding"} {
+			target := field[string](element, key)
+			if key == "startBinding" || key == "endBinding" {
+				target = field[struct {
+					ElementID string `json:"elementId"`
+				}](element, key).ElementID
+			}
+			if target != "" && (scene[target] == nil || target == id(element) || field[bool](scene[target], "isDeleted")) {
+				return failure("INVALID_REFERENCE")
+			}
+		}
+	}
+	return nil
+}
+
+func checkSeed(seed []Element) error {
+	changes := make([]Edit, 0, len(seed))
+	for _, e := range seed {
+		if field[string](e, "type") == "image" && !field[bool](e, "isDeleted") {
+			return failure("IMAGE_STORAGE_UNVERIFIED")
+		}
+		changes = append(changes, Edit{ID: id(e)})
+	}
+	return checkPlannedScene(byID(seed), changes)
+}
+
+func checkOrder(elements []Element) error {
+	last := ""
+	for _, e := range elements {
+		index := field[string](e, "index")
+		if index <= last || !validLegacyIndex(index) {
+			return failure("INVALID_NATIVE_ORDER")
+		}
+		last = index
+	}
+	return nil
+}
+
+func validLegacyIndex(index string) bool {
+	if len(index) < 2 || len(index) > 128 {
+		return false
+	}
+	var integer int
+	switch head := index[0]; {
+	case head >= 'a' && head <= 'z':
+		integer = int(head-'a') + 2
+	case head >= 'A' && head <= 'Z':
+		integer = int('Z'-head) + 2
+	default:
+		return false
+	}
+	if len(index) < integer || (len(index) > integer && strings.HasSuffix(index, "0")) ||
+		index == "A00000000000000000000000000" {
+		return false
+	}
+	for _, digit := range index[1:] {
+		if !strings.ContainsRune("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", digit) {
+			return false
+		}
+	}
+	return true
+}
+
+func knownDrawingType(kind string) bool {
+	switch kind {
+	case "rectangle", "diamond", "ellipse", "text", "arrow":
+		return true
+	default:
+		return false
+	}
+}
+
+func validPatchField(key string, value json.RawMessage) bool {
+	test := Element{key: value}
+	switch key {
+	case "x", "y", "width", "height", "angle":
+		return field[*float64](test, key) != nil
+	case "text", "originalText":
+		return field[*string](test, key) != nil
+	case "points":
+		points := field[[][]float64](test, key)
+		return len(points) == 2 && len(points[0]) == 2 && len(points[1]) == 2
+	case "boundElements":
+		return field[[]reference](test, key) != nil
+	default:
+		return false
+	}
+}
