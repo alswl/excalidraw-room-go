@@ -84,7 +84,7 @@ func execute(ctx context.Context, args []string) int {
 			if err != nil {
 				return writeLocalError(os.Stderr, "Cannot open the command input.")
 			}
-			defer file.Close()
+			defer func() { _ = file.Close() }()
 			reader = file
 		}
 		if readJSON(reader, &req.Input) != nil {
@@ -105,7 +105,7 @@ func execute(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeLocalError(os.Stderr, "Cannot connect to the local session.")
 	}
-	defer connection.Close()
+	defer func() { _ = connection.Close() }()
 	defer context.AfterFunc(ctx, func() { _ = connection.Close() })()
 	_ = connection.SetDeadline(time.Now().Add(commandTimeout + time.Second))
 	if err := json.NewEncoder(connection).Encode(req); err != nil {
@@ -184,7 +184,7 @@ func serve(parent context.Context, args []string) int {
 	if err != nil {
 		return writeLocalError(os.Stderr, "Cannot open the session socket. Use a separate path for each participant.")
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 	if err := os.Chmod(*socket, 0600); err != nil {
 		return writeLocalError(os.Stderr, "Cannot restrict the session socket.")
 	}
@@ -213,7 +213,7 @@ func serve(parent context.Context, args []string) int {
 			return 0
 		}
 		clients.Go(func() {
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			_ = conn.SetDeadline(time.Now().Add(commandTimeout))
 			var req request
 			if readJSON(conn, &req) != nil {
@@ -256,7 +256,7 @@ func (s *service) handle(ctx context.Context, req request) response {
 		if journalID.MatchString(sent.Operation) {
 			record := filepath.Join(s.journal, sent.Operation+".json")
 			if file, err := os.Open(record); err == nil {
-				defer file.Close()
+				defer func() { _ = file.Close() }()
 				var previous agentroom.Outcome
 				if readJSON(file, &previous) == nil && previous.Sender == sent.Sender && previous.RoomTag == sent.RoomTag {
 					result := agentroom.Outcome{Code: "UNCONFIRMED", Operation: sent.Operation, Gap: "The submitting session cannot verify its own operation."}
@@ -327,7 +327,7 @@ func (s *service) write(ctx context.Context, req request) response {
 	}
 	record := filepath.Join(s.journal, draft.Operation+".json")
 	if file, err := os.Open(record); err == nil {
-		defer file.Close()
+		defer func() { _ = file.Close() }()
 		var result agentroom.Outcome
 		if readJSON(file, &result) != nil {
 			return response{Code: "UNCONFIRMED", Message: "Operation journal entry is incomplete."}
@@ -405,7 +405,7 @@ func readInvite(path string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		defer file.Close()
+		defer func() { _ = file.Close() }()
 		info, err := file.Stat()
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 			return "", errors.New("invitation permissions")

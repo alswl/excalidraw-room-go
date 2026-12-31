@@ -40,7 +40,7 @@ func writeResponse(out io.Writer, result response) int {
 }
 
 func writeLocalError(out io.Writer, message string) int {
-	fmt.Fprintln(out, message)
+	_, _ = fmt.Fprintln(out, message)
 	return 1
 }
 

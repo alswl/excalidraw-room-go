@@ -79,7 +79,7 @@ func StartSession(ctx context.Context, endpoint string, invite Invite, create bo
 	s := &Session{ctx: ctx, cancel: cancel, endpoint: endpoint, invite: invite, requests: make(chan request), done: make(chan struct{})}
 	r := &replica{native: conn, create: create, witnesses: make(map[string]witness)}
 	r.snapshot.State = "connecting"
-	if err := r.scene.merge(seed, nil); err != nil {
+	if err := r.merge(seed, nil); err != nil {
 		conn.close()
 		cancel()
 		return nil, err
