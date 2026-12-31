@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
 )
 
 func TestNativeUnreadableReceiptKeepsOperationID(t *testing.T) {
@@ -166,7 +167,7 @@ func TestNativePreviewChecksSelectionJournalIO(t *testing.T) {
 	a, _, _ := startP1Creator(t, "testdata/native-loop.excalidraw", "")
 	makeLoop := func(operation string) {
 		t.Helper()
-		journal := (&service{journal: a.socket + ".operations"}).selectionPath(operation)
+		journal := filepath.Join(a.socket+".operations", operation+".selection")
 		if err := os.Symlink(filepath.Base(journal), journal); err != nil {
 			t.Fatal(err)
 		}
@@ -213,7 +214,7 @@ func TestNativeJoinRejectsSeedArgument(t *testing.T) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), commandTimeout)
+	ctx, cancel := context.WithTimeout(t.Context(), common.CommandTimeout)
 	defer cancel()
 	binary := buildNativeTestCLI(t, ctx, dir)
 	socket := filepath.Join(dir, "join.sock")
@@ -241,7 +242,7 @@ func TestNativeJoinRejectsSeedArgument(t *testing.T) {
 
 func TestNativeServeRejectsWrongModeInvitationFlags(t *testing.T) {
 	dir := t.TempDir()
-	ctx, cancel := context.WithTimeout(t.Context(), commandTimeout)
+	ctx, cancel := context.WithTimeout(t.Context(), common.CommandTimeout)
 	defer cancel()
 	binary := buildNativeTestCLI(t, ctx, dir)
 	socket := filepath.Join(dir, "room.sock")

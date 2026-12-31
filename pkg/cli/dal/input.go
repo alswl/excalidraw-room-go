@@ -1,4 +1,4 @@
-package main
+package dal
 
 import (
 	"context"
@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
 )
 
 type inputResult[T any] struct {
@@ -65,15 +67,15 @@ func ownerFile(info os.FileInfo) bool {
 	return info.Mode().IsRegular() && info.Mode().Perm()&0077 == 0
 }
 
-func readCommandJSON[T any](ctx context.Context, stdin io.Reader, source string) (T, error) {
+func ReadCommandJSON[T any](ctx context.Context, stdin io.Reader, source string) (T, error) {
 	return readInput(ctx, stdin, source, false, func(reader io.Reader) (T, error) {
 		var value T
-		err := readJSON(reader, &value)
+		err := common.ReadJSON(reader, &value)
 		return value, err
 	})
 }
 
-func readInvite(ctx context.Context, stdin io.Reader, path string) (string, error) {
+func ReadInvite(ctx context.Context, stdin io.Reader, path string) (string, error) {
 	return readInput(ctx, stdin, path, true, func(reader io.Reader) (string, error) {
 		data, err := io.ReadAll(io.LimitReader(reader, 4097))
 		defer clear(data)

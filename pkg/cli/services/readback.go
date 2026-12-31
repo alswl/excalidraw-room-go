@@ -1,4 +1,4 @@
-package main
+package services
 
 import (
 	"context"
@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/dal"
 )
 
 type readbackInput struct {
@@ -20,26 +22,26 @@ type handoffRequest struct {
 	Received  agentroom.InitialReceipt `json:"received"`
 }
 
-func (s *service) readback(ctx context.Context, raw json.RawMessage) response {
+func (s *service) readback(ctx context.Context, raw json.RawMessage) common.Response {
 	var input readbackInput
 	if json.Unmarshal(raw, &input) != nil {
-		return response{Code: "INVALID_INPUT"}
+		return common.Response{Code: "INVALID_INPUT"}
 	}
 	if input.Data.Operation == "" {
 		if json.Unmarshal(raw, &input.Data) != nil || input.Data.Operation == "" {
-			return response{Code: "INVALID_INPUT"}
+			return common.Response{Code: "INVALID_INPUT"}
 		}
 	}
 	sent := input.Data
 	if journalID.MatchString(sent.Operation) {
 		own, exists, err := s.submittedOutcome(sent.Operation)
 		if err != nil {
-			return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{
+			return common.Response{Code: "UNCONFIRMED", Data: agentroom.Outcome{
 				Code: "UNCONFIRMED", Operation: sent.Operation, Gap: "Could not establish independence from the local operation journal.",
 			}}
 		}
 		if exists && own.Sender == sent.Sender {
-			return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{
+			return common.Response{Code: "UNCONFIRMED", Data: agentroom.Outcome{
 				Code: "UNCONFIRMED", Operation: sent.Operation, Gap: "The submitting session cannot verify its own operation.",
 			}}
 		}
@@ -56,7 +58,7 @@ func (s *service) readback(ctx context.Context, raw json.RawMessage) response {
 			}
 		}
 	}
-	return response{Code: result.Code, Data: result}
+	return common.Response{Code: result.Code, Data: result}
 }
 
 func (s *service) readInitialProof(ctx context.Context, input readbackInput) agentroom.InitialReceipt {
@@ -70,7 +72,7 @@ func (s *service) readInitialProof(ctx context.Context, input readbackInput) age
 	}
 	proofCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	wire, err := exchangeLocal(proofCtx, input.Source, request{Command: "initial-handoff-proof", Input: in})
+	wire, err := dal.ExchangeLocal(proofCtx, input.Source, common.Request{Command: "initial-handoff-proof", Input: in})
 	if err != nil {
 		return agentroom.InitialReceipt{}
 	}
@@ -84,21 +86,21 @@ func (s *service) readInitialProof(ctx context.Context, input readbackInput) age
 	return result.Data
 }
 
-func (s *service) initialHandoffProof(ctx context.Context, raw json.RawMessage) response {
+func (s *service) initialHandoffProof(ctx context.Context, raw json.RawMessage) common.Response {
 	var input handoffRequest
-	if exactJSON(raw, &input) != nil || !journalID.MatchString(input.Operation) || input.Room != s.session.RoomTag() {
-		return response{Code: "UNCONFIRMED"}
+	if common.ExactJSON(raw, &input) != nil || !journalID.MatchString(input.Operation) || input.Room != s.session.RoomTag() {
+		return common.Response{Code: "UNCONFIRMED"}
 	}
 	if own, exists, err := s.submittedOutcome(input.Operation); err != nil || exists && own.Sender == input.Sender {
-		return response{Code: "UNCONFIRMED"}
+		return common.Response{Code: "UNCONFIRMED"}
 	}
 	receipt, err := s.session.SentInitial(ctx, input.Received, input.Sender)
 	if err != nil || receipt.Frame == "" {
-		return response{Code: "UNCONFIRMED"}
+		return common.Response{Code: "UNCONFIRMED"}
 	}
-	return response{Code: "OK", Data: receipt}
+	return common.Response{Code: "OK", Data: receipt}
 }
 
-func recoveredOperation(result agentroom.Outcome) response {
-	return response{Code: result.Code, Message: "Returning the previous operation record. This command sent no frames.", Data: result.Recovered()}
+func recoveredOperation(result agentroom.Outcome) common.Response {
+	return common.Response{Code: result.Code, Message: "Returning the previous operation record. This command sent no frames.", Data: result.Recovered()}
 }

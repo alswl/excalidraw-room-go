@@ -1,4 +1,4 @@
-package main
+package services
 
 import (
 	"context"
@@ -9,15 +9,17 @@ import (
 	"reflect"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/dal"
 )
 
-func (s *service) nativePreview(ctx context.Context, req request) response {
+func (s *service) nativePreview(ctx context.Context, req common.Request) common.Response {
 	snapshot, err := s.session.Snapshot(ctx)
 	if err != nil {
 		return responseError(err)
 	}
 	if snapshot.State != "ready" {
-		return response{Code: "UNSYNCED"}
+		return common.Response{Code: "UNSYNCED"}
 	}
 	var draft agentroom.Draft
 	var conflicts []string
@@ -25,8 +27,8 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 	switch req.Command {
 	case "edit":
 		var edit agentroom.NativeEdit
-		if exactJSON(req.Input, &edit) != nil || !journalID.MatchString(edit.Operation) {
-			return response{Code: "INVALID_INPUT"}
+		if common.ExactJSON(req.Input, &edit) != nil || !journalID.MatchString(edit.Operation) {
+			return common.Response{Code: "INVALID_INPUT"}
 		}
 		saved, exists, readErr := s.loadNativeMove(edit.Operation)
 		if readErr != nil {
@@ -34,7 +36,7 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 		}
 		if exists {
 			if saved.Room != s.session.RoomTag() || !reflect.DeepEqual(saved.Request, edit) {
-				return response{Code: "CONFLICT", Message: "This operation ID already names a fixed relative move."}
+				return common.Response{Code: "CONFLICT", Message: "This operation ID already names a fixed relative move."}
 			}
 			draft = saved.Draft.RestoreNativeMove()
 		} else {
@@ -48,35 +50,35 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 			Operation string `json:"operation_id"`
 			Original  string `json:"original_operation_id"`
 		}
-		if exactJSON(req.Input, &input) != nil || !journalID.MatchString(input.Original) || input.Original == input.Operation {
-			return response{Code: "INVALID_INPUT"}
+		if common.ExactJSON(req.Input, &input) != nil || !journalID.MatchString(input.Original) || input.Original == input.Operation {
+			return common.Response{Code: "INVALID_INPUT"}
 		}
 		original, ok, readErr := s.submittedOutcome(input.Original)
 		if readErr != nil {
 			return journalUnavailable(input.Original)
 		}
 		if !ok || original.Undo == nil {
-			return response{Code: "UNDO_UNAVAILABLE", Message: "Choose an operation from this session's local journal."}
+			return common.Response{Code: "UNDO_UNAVAILABLE", Message: "Choose an operation from this session's local journal."}
 		}
 		draft, conflicts, err = original.Undo.Draft(input.Operation, snapshot)
 	case "import":
 		var input agentroom.NativeImport
-		if exactJSON(req.Input, &input) != nil {
-			return response{Code: "INVALID_INPUT"}
+		if common.ExactJSON(req.Input, &input) != nil {
+			return common.Response{Code: "INVALID_INPUT"}
 		}
 		draft, err = input.Draft(snapshot, s.session.RoomTag())
 	}
 	if err != nil {
-		return response{Code: agentroom.Code(err), Data: map[string]any{"operation_id": draft.Operation, "conflict_ids": conflicts}}
+		return common.Response{Code: agentroom.Code(err), Data: map[string]any{"operation_id": draft.Operation, "conflict_ids": conflicts}}
 	}
 	if !journalID.MatchString(draft.Operation) {
-		return response{Code: "INVALID_INPUT"}
+		return common.Response{Code: "INVALID_INPUT"}
 	}
 	if result, handled := s.intentWrite(ctx, "preview", draft); handled {
 		return result
 	}
 	if _, err := os.Stat(filepath.Join(s.journal, draft.Operation+".json")); err == nil {
-		return response{Code: "CONFLICT", Message: "This operation ID already has a submission record."}
+		return common.Response{Code: "CONFLICT", Message: "This operation ID already has a submission record."}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return journalUnavailable(draft.Operation)
 	}
@@ -89,7 +91,7 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 		if _, exists, err := s.loadNativeMove(draft.Operation); err != nil {
 			return journalUnavailable(draft.Operation)
 		} else if exists {
-			return response{Code: "CONFLICT", Message: "This operation ID belongs to a fixed relative move."}
+			return common.Response{Code: "CONFLICT", Message: "This operation ID belongs to a fixed relative move."}
 		}
 	}
 	if s.selections[draft.Operation] != nil {
@@ -104,7 +106,7 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 	result := s.stage(ctx, draft)
 	if result.Code == "OK" && move != nil {
 		data, err := json.Marshal(move)
-		if err != nil || privateWrite(s.nativeMovePath(draft.Operation), data) != nil {
+		if err != nil || dal.PrivateWrite(s.nativeMovePath(draft.Operation), data) != nil {
 			delete(s.plans, draft.Operation)
 			return journalUnavailable(draft.Operation)
 		}
@@ -117,7 +119,7 @@ func (s *service) submittedOutcome(operation string) (agentroom.Outcome, bool, e
 	file, err := os.Open(filepath.Join(s.journal, operation+".json"))
 	if err == nil {
 		defer func() { _ = file.Close() }()
-		if err := readJSON(file, &outcome); err != nil {
+		if err := common.ReadJSON(file, &outcome); err != nil {
 			return outcome, false, err
 		}
 		if outcome.Operation != operation {
@@ -156,6 +158,6 @@ func (s *service) loadNativeMove(operation string) (resolvedNativeMove, bool, er
 		return move, false, err
 	}
 	defer func() { _ = file.Close() }()
-	err = readJSON(file, &move)
+	err = common.ReadJSON(file, &move)
 	return move, true, err
 }

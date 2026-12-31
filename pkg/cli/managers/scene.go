@@ -1,4 +1,4 @@
-package main
+package managers
 
 import (
 	"encoding/json"
@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
 )
 
 type sceneQuery struct {
@@ -16,11 +17,11 @@ type sceneQuery struct {
 	Frame  string    `json:"frame_id,omitempty"`
 }
 
-func queryScene(status agentroom.Snapshot, input json.RawMessage) response {
+func QueryScene(status agentroom.Snapshot, input json.RawMessage) common.Response {
 	var query sceneQuery
 	if json.Unmarshal(input, &query) != nil || (len(query.Region) != 0 && len(query.Region) != 4) ||
 		(len(query.Region) == 4 && (query.Region[0] > query.Region[2] || query.Region[1] > query.Region[3])) {
-		return response{Code: "INVALID_QUERY", Message: "Use IDs or a region [left, top, right, bottom]."}
+		return common.Response{Code: "INVALID_QUERY", Message: "Use IDs or a region [left, top, right, bottom]."}
 	}
 	tokens := status.Tokens()
 	selectedTokens := make(map[string]string)
@@ -63,7 +64,7 @@ func queryScene(status agentroom.Snapshot, input json.RawMessage) response {
 		selectedTokens[native.ID] = tokens[native.ID]
 	}
 	status.Elements = filtered
-	return response{Code: "OK", Data: map[string]any{"snapshot": status, "dependencies": selectedTokens}}
+	return common.Response{Code: "OK", Data: map[string]any{"snapshot": status, "dependencies": selectedTokens}}
 }
 
 func intersectsRegion(x, y, width, height, angle float64, points [][]float64, region []float64) bool {

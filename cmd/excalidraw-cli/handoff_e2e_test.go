@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/dal"
 )
 
 type initialReadbackResult struct {
@@ -102,7 +104,7 @@ func TestNativeLostCommitReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := json.RawMessage(`{"operation_id":"lost-reply"}`)
-	if err := json.NewEncoder(conn).Encode(request{Command: "commit", Input: input}); err != nil {
+	if err := json.NewEncoder(conn).Encode(common.Request{Command: "commit", Input: input}); err != nil {
 		_ = conn.Close()
 		t.Fatal(err)
 	}
@@ -148,12 +150,12 @@ func TestNativeCommitReplyUnavailable(t *testing.T) {
 			return
 		}
 		defer func() { _ = conn.Close() }()
-		var req request
-		if err := readJSON(conn, &req); err != nil {
+		var req common.Request
+		if err := common.ReadJSON(conn, &req); err != nil {
 			forwarded <- err
 			return
 		}
-		_, err = exchangeLocal(p.a.ctx, p.a.socket, req)
+		_, err = dal.ExchangeLocal(p.a.ctx, p.a.socket, req)
 		forwarded <- err
 	}()
 	client := p.a
@@ -181,7 +183,7 @@ func TestNativeReusedOperationID(t *testing.T) {
 	p.a.command("draw", 5, agentroom.Drawing{Operation: "used-id", Kind: "nodes",
 		Nodes: []agentroom.Node{{ID: "different-shape", Label: "Different", X: 100, Y: 150, Width: 130, Height: 64}}})
 	p.a.command("commit", 1, map[string]any{"operation_id": "used-id", "changes": []string{"unexpected"}})
-	if err := privateWrite(operationJournalPath(p.a, "reserved-storage")+".storage", []byte("reserved-storage\n")); err != nil {
+	if err := dal.PrivateWrite(operationJournalPath(p.a, "reserved-storage")+".storage", []byte("reserved-storage\n")); err != nil {
 		t.Fatal(err)
 	}
 	p.a.command("edit", 5, map[string]any{"operation_id": "reserved-storage", "kind": "create",

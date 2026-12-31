@@ -1,4 +1,4 @@
-package main
+package services
 
 import (
 	"context"
@@ -6,12 +6,13 @@ import (
 	"slices"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
 )
 
-func (s *service) draw(ctx context.Context, req request) response {
+func (s *service) draw(ctx context.Context, req common.Request) common.Response {
 	var drawing agentroom.Drawing
 	if json.Unmarshal(req.Input, &drawing) != nil {
-		return response{Code: "INVALID_INPUT"}
+		return common.Response{Code: "INVALID_INPUT"}
 	}
 	snapshot, err := s.session.Snapshot(ctx)
 	if err != nil {
@@ -28,7 +29,7 @@ func (s *service) draw(ctx context.Context, req request) response {
 				}
 			}
 			slices.Sort(conflicts)
-			return response{Code: "CONFLICT", Data: map[string]any{"operation_id": drawing.Operation, "conflict_ids": conflicts}}
+			return common.Response{Code: "CONFLICT", Data: map[string]any{"operation_id": drawing.Operation, "conflict_ids": conflicts}}
 		}
 		return responseError(err)
 	}
@@ -36,5 +37,5 @@ func (s *service) draw(ctx context.Context, req request) response {
 	if err != nil {
 		return responseError(err)
 	}
-	return s.handle(ctx, request{Command: "preview", Input: data})
+	return s.handle(ctx, common.Request{Command: "preview", Input: data})
 }

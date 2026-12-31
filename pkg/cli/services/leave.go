@@ -1,4 +1,4 @@
-package main
+package services
 
 import (
 	"context"
@@ -9,11 +9,13 @@ import (
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/dal"
 )
 
-func (s *service) leave(ctx context.Context, allowLast bool) response {
+func (s *service) leave(ctx context.Context, allowLast bool) common.Response {
 	if !s.departing.CompareAndSwap(false, true) {
-		return response{Code: "LEAVE_IN_PROGRESS"}
+		return common.Response{Code: "LEAVE_IN_PROGRESS"}
 	}
 	allowed := false
 	defer func() {
@@ -22,7 +24,7 @@ func (s *service) leave(ctx context.Context, allowLast bool) response {
 		}
 	}()
 	if !s.mu.TryLock() {
-		return response{Code: "SESSION_BUSY", Message: "Wait for the pending drawing command before leaving."}
+		return common.Response{Code: "SESSION_BUSY", Message: "Wait for the pending drawing command before leaving."}
 	}
 	defer s.mu.Unlock()
 
@@ -35,10 +37,10 @@ func (s *service) leave(ctx context.Context, allowLast bool) response {
 	// departure, even if it previously sent a full native update.
 	allowed = allowLast || len(status.Elements) == 0 || s.hasLocalCompletePeer(ctx)
 	if !allowed {
-		return response{Code: "LAST_COMPLETE_COPY", Message: "Export before leaving. Use --allow-last-copy to accept possible loss."}
+		return common.Response{Code: "LAST_COMPLETE_COPY", Message: "Export before leaving. Use --allow-last-copy to accept possible loss."}
 	}
 	s.leaveApproved = true
-	return response{Code: "OK"}
+	return common.Response{Code: "OK"}
 }
 
 func (s *service) hasLocalCompletePeer(ctx context.Context) bool {
@@ -79,7 +81,7 @@ func (s *service) hasLocalCompletePeer(ctx context.Context) bool {
 func readCompletePeer(ctx context.Context, path string, input json.RawMessage) agentroom.CompleteScene {
 	short, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer cancel()
-	wire, err := exchangeLocal(short, path, request{Command: "complete-scene-proof", Input: input})
+	wire, err := dal.ExchangeLocal(short, path, common.Request{Command: "complete-scene-proof", Input: input})
 	if err != nil {
 		return agentroom.CompleteScene{}
 	}
@@ -93,15 +95,15 @@ func readCompletePeer(ctx context.Context, path string, input json.RawMessage) a
 	return reply.Data
 }
 
-func (s *service) completeSceneProof(ctx context.Context, raw json.RawMessage) response {
+func (s *service) completeSceneProof(ctx context.Context, raw json.RawMessage) common.Response {
 	var other agentroom.CompleteScene
-	if exactJSON(raw, &other) != nil || s.departing.Load() || other.Room != s.session.RoomTag() {
-		return response{Code: "UNCONFIRMED"}
+	if common.ExactJSON(raw, &other) != nil || s.departing.Load() || other.Room != s.session.RoomTag() {
+		return common.Response{Code: "UNCONFIRMED"}
 	}
 	scene, err := s.session.CompleteScene(ctx)
 	if err != nil || s.departing.Load() || scene.Connection == "" || scene.Connection == other.Connection ||
 		scene.Digest != other.Digest || !slices.Contains(scene.Members, other.Connection) {
-		return response{Code: "UNCONFIRMED"}
+		return common.Response{Code: "UNCONFIRMED"}
 	}
-	return response{Code: "OK", Data: scene}
+	return common.Response{Code: "OK", Data: scene}
 }

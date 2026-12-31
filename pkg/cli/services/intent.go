@@ -1,11 +1,9 @@
-package main
+package services
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -13,6 +11,8 @@ import (
 	"slices"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/dal"
 )
 
 type intentStore struct {
@@ -64,7 +64,7 @@ func (s *service) loadIntents() (intentStore, error) {
 		return store, err
 	}
 	defer func() { _ = file.Close() }()
-	if err := readJSON(file, &store); err != nil {
+	if err := common.ReadJSON(file, &store); err != nil {
 		return store, err
 	}
 	if store.Drawings == nil || store.Operations == nil || store.Resolved == nil {
@@ -81,33 +81,21 @@ func (s *service) saveIntents(store intentStore) error {
 	if len(data) > 8<<20 {
 		return errors.New("intent journal limit")
 	}
-	return replacePrivate(s.intentPath(), data)
+	return dal.ReplacePrivate(s.intentPath(), data)
 }
 
-func exactJSON(data []byte, result any) error {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(result); err != nil {
-		return err
-	}
-	if decoder.Decode(new(any)) != io.EOF {
-		return errors.New("extra JSON input")
-	}
-	return nil
+func conflictIntent(message string) common.Response {
+	return common.Response{Code: "CONFLICT", Message: message}
 }
 
-func conflictIntent(message string) response {
-	return response{Code: "CONFLICT", Message: message}
+func previewResponse(plan agentroom.Plan, p agentroom.IntentPreview, code string) common.Response {
+	return common.Response{Code: code, Data: intentPlanResponse{plan, p.Identities, p.Preserved, p.Conflicts}}
 }
 
-func previewResponse(plan agentroom.Plan, p agentroom.IntentPreview, code string) response {
-	return response{Code: code, Data: intentPlanResponse{plan, p.Identities, p.Preserved, p.Conflicts}}
-}
-
-func (s *service) previewIntent(ctx context.Context, input json.RawMessage) response {
+func (s *service) previewIntent(ctx context.Context, input json.RawMessage) common.Response {
 	var wanted agentroom.Intent
-	if exactJSON(input, &wanted) != nil || !journalID.MatchString(wanted.Operation) {
-		return response{Code: "INVALID_INPUT"}
+	if common.ExactJSON(input, &wanted) != nil || !journalID.MatchString(wanted.Operation) {
+		return common.Response{Code: "INVALID_INPUT"}
 	}
 	state, err := s.loadIntents()
 	if err != nil {
@@ -157,14 +145,14 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 		return journalUnavailable(wanted.Operation)
 	}
 	if len(s.intentPlans)+len(s.plans) >= 128 {
-		return response{Code: "PLAN_LIMIT"}
+		return common.Response{Code: "PLAN_LIMIT"}
 	}
 	snapshot, err := s.session.Snapshot(ctx)
 	if err != nil {
 		return responseError(err)
 	}
 	if snapshot.State != "ready" {
-		return response{Code: "UNSYNCED"}
+		return common.Response{Code: "UNSYNCED"}
 	}
 	room := s.session.RoomTag()
 	original := state.Drawings[room+"/"+wanted.Drawing]
@@ -205,7 +193,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 	}
 	again, err := absolute.Prepare(snapshot, room, records)
 	if err != nil || !reflect.DeepEqual(next, again) {
-		return response{Code: "NONDETERMINISTIC_PLAN", Data: map[string]any{"first": next.Draft.Edits, "second": again.Draft.Edits}}
+		return common.Response{Code: "NONDETERMINISTIC_PLAN", Data: map[string]any{"first": next.Draft.Edits, "second": again.Draft.Edits}}
 	}
 	plan, err := s.session.Preview(ctx, next.Draft)
 	if err != nil {
@@ -228,7 +216,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 	return previewResponse(plan, next, "OK")
 }
 
-func (s *service) intentWrite(ctx context.Context, command string, draft agentroom.Draft) (response, bool) {
+func (s *service) intentWrite(ctx context.Context, command string, draft agentroom.Draft) (common.Response, bool) {
 	state, err := s.loadIntents()
 	if err != nil {
 		return journalUnavailable(draft.Operation), true
@@ -242,9 +230,9 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 	staged, ok := s.intentPlans[draft.Operation]
 	if !ok {
 		if _, relative := state.Resolved[draft.Operation]; relative {
-			return response{Code: "PREVIEW_REQUIRED", Message: "Preview the same relative intent again to recover its fixed target."}, true
+			return common.Response{Code: "PREVIEW_REQUIRED", Message: "Preview the same relative intent again to recover its fixed target."}, true
 		}
-		return response{}, false
+		return common.Response{}, false
 	}
 	if command != "commit" || len(draft.Edits) != 0 || len(draft.Depends) != 0 {
 		return conflictIntent("Operation ID belongs to an intent preview."), true
@@ -269,10 +257,10 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 		state.Operations[draft.Operation] = intentOperation{Drawing: drawing, Input: staged.Input, Result: commit}
 		delete(state.Resolved, draft.Operation)
 		if err := s.saveIntents(state); err != nil {
-			return response{Code: "JOURNAL_UNAVAILABLE", Data: commit}, true
+			return common.Response{Code: "JOURNAL_UNAVAILABLE", Data: commit}, true
 		}
 		delete(s.intentPlans, draft.Operation)
-		return response{Code: commit.Code, Data: commit}, true
+		return common.Response{Code: commit.Code, Data: commit}, true
 	}
 	commit, err := s.session.Commit(ctx, staged.Plan, func(outcome agentroom.Outcome) error {
 		current := maps.Clone(state.Drawings[drawing])
@@ -307,7 +295,7 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 		if reserveFailed {
 			code = "JOURNAL_UNAVAILABLE"
 		}
-		return response{Code: code, Data: commit}, true
+		return common.Response{Code: code, Data: commit}, true
 	}
 	if !written || pending {
 		// A stale preflight or disconnect consumes the operation ID without
@@ -323,13 +311,13 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 		delete(state.Resolved, draft.Operation)
 		if err := s.saveIntents(state); err != nil {
 			if pending {
-				return response{Code: "UNCONFIRMED", Message: "The submission remains reserved. Reread before previewing another edit.", Data: commit}, true
+				return common.Response{Code: "UNCONFIRMED", Message: "The submission remains reserved. Reread before previewing another edit.", Data: commit}, true
 			}
-			return response{Code: "JOURNAL_UNAVAILABLE", Data: commit}, true
+			return common.Response{Code: "JOURNAL_UNAVAILABLE", Data: commit}, true
 		}
 	}
 	delete(s.intentPlans, draft.Operation)
-	return response{Code: commit.Code, Data: commit}, true
+	return common.Response{Code: commit.Code, Data: commit}, true
 }
 
 func staleIntentRecords(records map[string]agentroom.IntentRecord, staged stagedIntent) []string {
@@ -343,14 +331,14 @@ func staleIntentRecords(records map[string]agentroom.IntentRecord, staged staged
 	return ids
 }
 
-func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) response {
+func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) common.Response {
 	var req struct {
 		Operation string `json:"operation_id"`
 		Peer      string `json:"observer_socket"`
 		Source    string `json:"initial_source_socket,omitempty"`
 	}
-	if exactJSON(input, &req) != nil || !journalID.MatchString(req.Operation) || req.Peer == "" {
-		return response{Code: "INVALID_INPUT"}
+	if common.ExactJSON(input, &req) != nil || !journalID.MatchString(req.Operation) || req.Peer == "" {
+		return common.Response{Code: "INVALID_INPUT"}
 	}
 	state, err := s.loadIntents()
 	if err != nil {
@@ -358,33 +346,33 @@ func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) respo
 	}
 	op, ok := state.Operations[req.Operation]
 	if !ok || op.Result.RoomTag != s.session.RoomTag() {
-		return response{Code: "UNKNOWN_OPERATION"}
+		return common.Response{Code: "UNKNOWN_OPERATION"}
 	}
 	if op.Evidence != nil {
-		return response{Code: "OBSERVED", Message: "Returning recorded independent evidence.", Data: op.Evidence}
+		return common.Response{Code: "OBSERVED", Message: "Returning recorded independent evidence.", Data: op.Evidence}
 	}
 	if len(op.Result.Effects) == 0 || !op.Result.MayHaveQueuedUpdate() && !op.Result.IsLocalEdit() {
-		return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: req.Operation, Gap: "No attributable native edit batch."}}
+		return common.Response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: req.Operation, Gap: "No attributable native edit batch."}}
 	}
 	data, err := json.Marshal(readbackInput{Data: op.Result, Source: req.Source})
 	if err != nil {
 		return responseError(err)
 	}
-	wire, err := exchangeLocal(ctx, req.Peer, request{Command: "readback", Input: data})
+	wire, err := dal.ExchangeLocal(ctx, req.Peer, common.Request{Command: "readback", Input: data})
 	if err != nil {
-		return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: req.Operation, Gap: "The independent observer socket is unavailable."}}
+		return common.Response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: req.Operation, Gap: "The independent observer socket is unavailable."}}
 	}
 	var proof struct {
 		Data agentroom.Outcome `json:"data"`
 	}
 	if json.Unmarshal(wire, &proof) != nil || proof.Data.Operation != req.Operation {
-		return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: req.Operation, Gap: "The independent observer did not return operation evidence."}}
+		return common.Response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: req.Operation, Gap: "The independent observer did not return operation evidence."}}
 	}
 	evidence := proof.Data
 	if evidence.Code != "OBSERVED" || evidence.RoomTag != op.Result.RoomTag || evidence.Sender != op.Result.Sender ||
 		evidence.Observer == "" || evidence.Observer == op.Result.Sender || !fullEvidence(op.Result, evidence) {
 		evidence.Code = "UNCONFIRMED"
-		return response{Code: evidence.Code, Data: evidence}
+		return common.Response{Code: evidence.Code, Data: evidence}
 	}
 	for logical, id := range op.Result.IntentIDs {
 		record := state.Drawings[op.Drawing][logical]
@@ -404,7 +392,7 @@ func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) respo
 	if err := s.saveIntents(state); err != nil {
 		return journalUnavailable(req.Operation)
 	}
-	return response{Code: "OBSERVED", Data: evidence}
+	return common.Response{Code: "OBSERVED", Data: evidence}
 }
 
 func fullEvidence(expected, actual agentroom.Outcome) bool {

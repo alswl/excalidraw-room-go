@@ -1,17 +1,22 @@
-package main
+package services
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/dal"
 	"github.com/alswl/excalidraw-room-go/pkg/config"
 	"github.com/alswl/excalidraw-room-go/pkg/server"
 )
@@ -27,12 +32,17 @@ func TestNativeLeavePendingDisconnect(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
-	binary := buildNativeTestCLI(t, ctx, dir)
-	relay := server.New(config.Config{CORSOrigin: "*", StaticDir: "../../public"})
+	binary := filepath.Join(dir, "cli")
+	build := exec.CommandContext(ctx, "go", "build", "-o", binary, "./cmd/excalidraw-cli")
+	build.Dir = "../../.."
+	if log, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v %s", err, log)
+	}
+	relay := server.New(config.Config{CORSOrigin: "*", StaticDir: "../../../public"})
 	web := httptest.NewServer(relay.Handler)
 	t.Cleanup(func() { _ = relay.Close(); web.Close() })
 
-	raw, err := os.ReadFile("testdata/native-loop.excalidraw")
+	raw, err := os.ReadFile("../../../cmd/excalidraw-cli/testdata/native-loop.excalidraw")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,25 +69,46 @@ func TestNativeLeavePendingDisconnect(t *testing.T) {
 	fresh := waitLeaveRaceView(t, ctx, a.session, 2, nil)
 	waitLeaveRaceView(t, ctx, b.session, 2, fresh.Tokens())
 
-	cli := participant{t: t, ctx: ctx, binary: binary, socket: a.socket}
-	cli.command("preview", 0, agentroom.Draft{Operation: "queued-after-leave", Depends: fresh.Tokens(), Edits: []agentroom.Edit{
+	cli := func(name string, want int, input any) common.Response {
+		t.Helper()
+		body, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		command := exec.CommandContext(ctx, binary, name, "--socket", a.socket)
+		command.Stdin = bytes.NewReader(body)
+		out, err := command.Output()
+		var exit *exec.ExitError
+		if err != nil && !errors.As(err, &exit) {
+			t.Fatal(err)
+		}
+		code := 0
+		if exit != nil {
+			code = exit.ExitCode()
+		}
+		if code != want {
+			t.Fatalf("%s exit %d want %d: %s", name, code, want, out)
+		}
+		return decode[common.Response](t, out)
+	}
+	cli("preview", 0, agentroom.Draft{Operation: "queued-after-leave", Depends: fresh.Tokens(), Edits: []agentroom.Edit{
 		{ID: "original-text", Set: agentroom.Element{"text": json.RawMessage(`"Must not be sent"`)}},
 	}})
 
 	leave := func(path string) string {
 		t.Helper()
-		raw, err := exchangeLocal(ctx, path, request{Command: "leave"})
+		raw, err := dal.ExchangeLocal(ctx, path, common.Request{Command: "leave"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return decode[commandResult](t, raw).Code
+		return decode[common.Response](t, raw).Code
 	}
 	if code := leave(a.socket); code != "OK" {
-		t.Fatalf("first ordinary leave exit %d: %s", exitCode(code), code)
+		t.Fatalf("first ordinary leave exit %d: %s", common.ExitCode(code), code)
 	}
 	// Hold the departing service open after replying, before its native
 	// disconnect. The remaining peer still sees both live connections.
-	if result := cli.command("commit", 1, map[string]string{"operation_id": "queued-after-leave"}); result.Code != "LEAVE_IN_PROGRESS" {
+	if result := cli("commit", 1, map[string]string{"operation_id": "queued-after-leave"}); result.Code != "LEAVE_IN_PROGRESS" {
 		t.Fatalf("queued commit returned %s", result.Code)
 	}
 	after := waitLeaveRaceView(t, ctx, a.session, 2, fresh.Tokens())
@@ -86,7 +117,7 @@ func TestNativeLeavePendingDisconnect(t *testing.T) {
 	}
 	waitLeaveRaceView(t, ctx, b.session, 2, fresh.Tokens())
 	code := leave(b.socket)
-	t.Logf("first ordinary leave exit 0; concurrent leave while first remains connected exit %d: %s", exitCode(code), code)
+	t.Logf("first ordinary leave exit 0; concurrent leave while first remains connected exit %d: %s", common.ExitCode(code), code)
 	if code != "LAST_COMPLETE_COPY" {
 		t.Fatal("both complete copies were allowed to depart")
 	}
@@ -122,9 +153,9 @@ func startLeaveRaceService(t *testing.T, ctx context.Context, relay, dir, name s
 			go func() {
 				defer func() { _ = conn.Close() }()
 				_ = conn.SetDeadline(time.Now().Add(time.Second))
-				var req request
-				if readJSON(conn, &req) == nil {
-					writeResponse(conn, service.handle(ctx, req))
+				var req common.Request
+				if common.ReadJSON(conn, &req) == nil {
+					common.WriteResponse(conn, service.handle(ctx, req))
 				}
 			}()
 		}

@@ -1,11 +1,14 @@
 package main
 
-import "github.com/spf13/cobra"
+import (
+	"github.com/alswl/excalidraw-room-go/pkg/cli/services"
+	"github.com/spf13/cobra"
+)
 
 func init() {
 	registerCommand(func() *cobra.Command {
-		return roomCommand("layout", "Preview an arrow label position", true, func(cmd *cobra.Command, opts *clientOptions) {
-			p := &opts.selection
+		return roomCommand("layout", "Preview an arrow label position", true, func(cmd *cobra.Command, opts *services.ClientOptions) {
+			p := &opts.Selection
 			flags := cmd.Flags()
 			flags.StringVar(&p.Mode, "selector", "", "Label selector: fast (default), local, or agent")
 			flags.StringVar(&p.Decision, "decision", "", "Authorize one provider for this layout: openai or typesafe")
