@@ -6,14 +6,16 @@ import (
 )
 
 type Effect struct {
-	ID     string  `json:"id"`
-	Token  string  `json:"expected_token"`
-	Fields Element `json:"expected_fields"`
+	ID      string   `json:"id"`
+	Token   string   `json:"expected_token"`
+	Fields  Element  `json:"expected_fields"`
+	Removed []string `json:"removed_fields,omitempty"`
 }
 
 type ItemObservation struct {
 	ID            string     `json:"id"`
 	Expected      Element    `json:"expected_fields"`
+	Removed       []string   `json:"removed_fields,omitempty"`
 	Actual        Element    `json:"observed_fields,omitempty"`
 	ObservedToken string     `json:"observed_token,omitempty"`
 	Satisfied     bool       `json:"satisfied"`
@@ -124,16 +126,25 @@ func (s *Session) Readback(ctx context.Context, sent Outcome, initial *InitialRe
 		initialProof := initial != nil && initial.proves(r, sent)
 		for _, expected := range sent.Effects {
 			actual := current[expected.ID]
-			row := ItemObservation{ID: expected.ID, Expected: expected.Fields}
+			row := ItemObservation{ID: expected.ID, Expected: expected.Fields, Removed: expected.Removed}
 			if actual == nil {
 				row.Gap = "Element missing from current replica."
 			} else {
-				row.Actual = make(Element, len(expected.Fields))
+				row.Actual = make(Element, len(expected.Fields)+len(expected.Removed))
 				row.Satisfied = true
 				for key, value := range expected.Fields {
-					row.Actual[key] = actual[key]
+					found, present := actual[key]
+					if present {
+						row.Actual[key] = found
+					}
 					if key != "version" && key != "versionNonce" && key != "updated" {
-						row.Satisfied = row.Satisfied && equalJSON(actual[key], value)
+						row.Satisfied = row.Satisfied && present && equalJSON(found, value)
+					}
+				}
+				for _, key := range expected.Removed {
+					if value, present := actual[key]; present {
+						row.Actual[key] = value
+						row.Satisfied = false
 					}
 				}
 				row.ObservedToken = token(wire[expected.ID])

@@ -97,6 +97,8 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 	}
 	if _, err := os.Stat(s.selectionPath(draft.Operation)); err == nil {
 		return conflictIntent("Operation ID already names a selector attempt.")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return journalUnavailable(draft.Operation)
 	}
 
 	result := s.stage(ctx, draft)

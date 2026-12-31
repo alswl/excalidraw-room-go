@@ -41,6 +41,8 @@ type replica struct {
 	localOnly        bool
 	hasCompleteScene bool
 	witnesses        map[string]witness
+	pendingInitials  []sceneFrame
+	initialBytes     int
 	buffered         []sceneFrame
 	bufferSize       int
 	verifiedFiles    map[string]string
@@ -180,6 +182,9 @@ func (s *Session) stop(r *replica, err error) {
 	r.snapshot.State = "disconnected"
 	r.snapshot.Warning = Code(err)
 	r.snapshot.Members = nil
+	r.snapshot.Buffered = 0
+	r.clearPendingInitial()
+	r.initial = InitialReceipt{}
 	r.snapshot.Revision++
 }
 
@@ -262,44 +267,34 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 			return failure("ROOM_ALREADY_EXISTS")
 		}
 		if !r.ready {
-			// Use only packets observed on the new connection to test
-			// completeness. The retained scene is the comparison baseline.
-			next := scene{}
-			if err := next.merge(frame.Payload.Elements, nil); err != nil {
+			frame.observedAt = time.Now().UTC()
+			if err := r.reconcileInitial(frame); err != nil {
 				return err
 			}
-			witnesses := maps.Clone(r.witnesses)
-			for _, buffered := range r.buffered {
-				if err := mergeUpdate(&next, witnesses, buffered); err != nil {
-					return err
+			if !r.ready {
+				if len(r.pendingInitials) >= maxPendingSceneFrames || r.initialBytes+size > maxPendingSceneBytes {
+					return failure("LIMIT_EXCEEDED")
 				}
+				r.pendingInitials = append(r.pendingInitials, frame)
+				r.initialBytes += size
 			}
-			if olderInitial(r.wire, next.wire) {
-				r.snapshot.State = "awaiting_initial"
-				r.snapshot.Warning = "STALE_INITIAL_SCENE"
-				r.snapshot.Revision++
-				return nil
-			}
-			if frame.receipt != "" {
-				r.initial = InitialReceipt{Frame: frame.receipt, Scene: sceneRevision(frame.Payload.Elements),
-					Target: r.snapshot.Connection, ReadAt: time.Now().UTC()}
-			}
-			r.scene = next
-			r.witnesses = witnesses
-			r.snapshot.Buffered = len(r.buffered)
-			r.buffered, r.bufferSize = nil, 0
-			r.ready, r.localOnly, r.hasCompleteScene = true, false, true
-			r.snapshot.Source, r.snapshot.State = "scene_init", "ready"
-			r.snapshot.Warning = ""
 		}
 	case "SCENE_UPDATE":
 		frame.observedAt = time.Now().UTC()
 		if !r.ready {
-			if len(r.buffered) >= 32 || r.bufferSize+size > 8<<20 {
+			if len(r.buffered) >= maxPendingSceneFrames || r.bufferSize+size > maxPendingSceneBytes {
 				return failure("LIMIT_EXCEEDED")
 			}
 			r.buffered = append(r.buffered, frame)
 			r.bufferSize += size
+			for _, initial := range r.pendingInitials {
+				if err := r.reconcileInitial(initial); err != nil {
+					return err
+				}
+				if r.ready {
+					break
+				}
+			}
 		} else if err := mergeUpdate(&r.scene, r.witnesses, frame); err != nil {
 			return err
 		}
@@ -310,6 +305,48 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 	}
 	r.snapshot.Revision++
 	return nil
+}
+
+const (
+	maxPendingSceneFrames = 32
+	maxPendingSceneBytes  = 8 << 20
+)
+
+func (r *replica) reconcileInitial(frame sceneFrame) error {
+	// Use one actual initial frame and the updates observed on this
+	// connection. The retained scene is only the comparison baseline.
+	next := scene{}
+	if err := next.merge(frame.Payload.Elements, nil); err != nil {
+		return err
+	}
+	witnesses := maps.Clone(r.witnesses)
+	for _, buffered := range r.buffered {
+		if err := mergeUpdate(&next, witnesses, buffered); err != nil {
+			return err
+		}
+	}
+	if olderInitial(r.wire, next.wire) {
+		r.snapshot.State = "awaiting_initial"
+		r.snapshot.Warning = "STALE_INITIAL_SCENE"
+		return nil
+	}
+	if frame.receipt != "" {
+		r.initial = InitialReceipt{Frame: frame.receipt, Scene: sceneRevision(frame.Payload.Elements),
+			Target: r.snapshot.Connection, ReadAt: frame.observedAt}
+	}
+	r.scene = next
+	r.witnesses = witnesses
+	r.snapshot.Buffered = len(r.buffered)
+	r.clearPendingInitial()
+	r.ready, r.localOnly, r.hasCompleteScene = true, false, true
+	r.snapshot.Source, r.snapshot.State = "scene_init", "ready"
+	r.snapshot.Warning = ""
+	return nil
+}
+
+func (r *replica) clearPendingInitial() {
+	r.pendingInitials, r.initialBytes = nil, 0
+	r.buffered, r.bufferSize = nil, 0
 }
 
 func parseRoster(args []any, self string) ([]string, error) {
@@ -360,7 +397,7 @@ func (s *Session) Reconnect(ctx context.Context) error {
 		r.native.close()
 		r.native = conn
 		r.ready, r.localOnly, r.create = false, false, false
-		r.buffered, r.bufferSize = nil, 0
+		r.clearPendingInitial()
 		r.initial = InitialReceipt{}
 		// Keep witnesses for revisions that were still current. A stale
 		// initial scene must not revive a superseded witness.

@@ -113,6 +113,10 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 	if err != nil {
 		return journalUnavailable(wanted.Operation)
 	}
+	_, selectionErr := os.Stat(s.selectionPath(wanted.Operation))
+	if selectionErr != nil && !errors.Is(selectionErr, os.ErrNotExist) {
+		return journalUnavailable(wanted.Operation)
+	}
 	if op, ok := state.Operations[wanted.Operation]; ok {
 		if op.Result.RoomTag != s.session.RoomTag() || !reflect.DeepEqual(op.Input, wanted) {
 			return conflictIntent("Operation ID already names a different intent.")
@@ -133,7 +137,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 	if s.selections[wanted.Operation] != nil {
 		return conflictIntent("Operation ID already names a layout preview.")
 	}
-	if _, err := os.Stat(s.selectionPath(wanted.Operation)); err == nil {
+	if selectionErr == nil {
 		return conflictIntent("Operation ID already names a selector attempt.")
 	}
 

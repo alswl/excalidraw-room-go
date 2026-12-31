@@ -199,7 +199,7 @@ func (s *Session) PrepareNativeAssets(ctx context.Context, plan *Plan, reserve f
 			return nil
 		}
 		current := byID(r.elements)
-		if conflicts := nativePlanConflicts(current, *plan); len(conflicts) > 0 {
+		if conflicts := nativePlanConflicts(current, r.wire, *plan); len(conflicts) > 0 {
 			result.Code = "CONFLICT"
 			result.Conflicts = conflicts
 			return nil

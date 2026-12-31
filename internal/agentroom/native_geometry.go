@@ -28,6 +28,9 @@ func (e *nativeEditor) transform(n NativeEdit, selected map[string]bool) error {
 				}
 				// Like the native single-selection rotation path, keep an
 				// elbow orthogonal instead of applying an element angle.
+				if math.Remainder(*n.Angle-field[float64](item, "angle"), 2*math.Pi) != 0 {
+					return failure("INVALID_TARGET")
+				}
 				return nil
 			}
 		}

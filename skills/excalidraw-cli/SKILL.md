@@ -48,7 +48,9 @@ changes when agreeing on the edit.
    pending. A room join needs a complete scene for export. When resource
    bytes are unavailable, an export returns `UNCONFIRMED` with scene metadata.
    Keep the original drawing and PNG locally and report the gap.
-   Use ordinary `leave` when a verified complete peer remains online.
+   Use ordinary `leave` when a verified complete element replica remains
+   online. That proof covers image references. Verify resource bytes with
+   `asset` and confirm the output file separately with `export`.
 
 `NOOP` means the submitted plan requires zero edits. `OBSERVED` means a
 separate online participant saw the expected version, nonce and fields at the

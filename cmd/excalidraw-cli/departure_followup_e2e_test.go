@@ -84,12 +84,17 @@ func TestNativeElbowTranslateAndRotation(t *testing.T) {
 		q := p
 		q.a.t = t
 		before := q.a.inspect()
-		q.preview("edit", "rotate-free-elbow", map[string]any{"kind": "rotate", "id": ids["free"], "angle": 1.57,
+		angled := q.a.command("edit", 1, map[string]any{"operation_id": "rotate-free-elbow", "kind": "rotate", "id": ids["free"], "angle": 1.57,
 			"dependencies": map[string]string{ids["free"]: before.Depends[ids["free"]]}})
-		result := decode[agentroom.Outcome](t, q.a.command("commit", 0, map[string]string{"operation_id": "rotate-free-elbow"}).Data)
+		if angled.Code != "INVALID_TARGET" {
+			t.Fatalf("unfulfilled elbow rotation returned %s", angled.Code)
+		}
+		q.preview("edit", "keep-free-elbow-angle", map[string]any{"kind": "rotate", "id": ids["free"], "angle": 0,
+			"dependencies": map[string]string{ids["free"]: before.Depends[ids["free"]]}})
+		result := decode[agentroom.Outcome](t, q.a.command("commit", 0, map[string]string{"operation_id": "keep-free-elbow-angle"}).Data)
 		after := q.a.inspect()
 		if result.Code != "NOOP" || result.Frames != 0 || after.Depends[ids["free"]] != before.Depends[ids["free"]] {
-			t.Fatal("single elbow rotation changed the path")
+			t.Fatal("satisfied elbow angle changed the path")
 		}
 		const box = "original-shape"
 		plan := q.preview("edit", "rotate-with-free-elbow", map[string]any{"kind": "rotate", "ids": []string{box, ids["free"]}, "angle": math.Pi / 2,
@@ -152,6 +157,52 @@ func TestNativeSeedFIFOAndSubcommandHelp(t *testing.T) {
 			if err != nil || !strings.Contains(string(out), test.want) || strings.Contains(string(out), test.omit) {
 				t.Errorf("help for %s: %v\n%s", test.command, err, out)
 			}
+		}
+	})
+}
+
+func TestNativePreviewChecksSelectionJournalIO(t *testing.T) {
+	a, _, _ := startP1Creator(t, "testdata/native-loop.excalidraw", "")
+	makeLoop := func(operation string) {
+		t.Helper()
+		journal := (&service{journal: a.socket + ".operations"}).selectionPath(operation)
+		if err := os.Symlink(filepath.Base(journal), journal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("edit", func(t *testing.T) {
+		p := a
+		p.t = t
+		const operation = "edit-selection-io"
+		makeLoop(operation)
+		reply := p.command("edit", 1, map[string]any{"operation_id": operation, "kind": "move", "id": "original-shape", "dx": 20,
+			"dependencies": map[string]string{"original-shape": p.inspect().Depends["original-shape"]}})
+		if reply.Code != "JOURNAL_UNAVAILABLE" || decode[agentroom.Outcome](t, reply.Data).Operation != operation {
+			t.Fatal("edit accepted an unreadable selection journal")
+		}
+	})
+	t.Run("intent", func(t *testing.T) {
+		p := a
+		p.t = t
+		const operation = "intent-selection-io"
+		makeLoop(operation)
+		reply := p.command("intent", 1, map[string]any{"operation_id": operation, "drawing_id": "selection-test",
+			"nodes": []map[string]any{{"id": "node", "label": "Node", "x": 300, "y": 300, "width": 120, "height": 60}}})
+		if reply.Code != "JOURNAL_UNAVAILABLE" || decode[agentroom.Outcome](t, reply.Data).Operation != operation {
+			t.Fatal("intent accepted an unreadable selection journal")
+		}
+	})
+	t.Run("staged intent", func(t *testing.T) {
+		p := a
+		p.t = t
+		const operation = "staged-intent-selection-io"
+		input := map[string]any{"operation_id": operation, "drawing_id": "selection-test",
+			"nodes": []map[string]any{{"id": "node", "label": "Node", "x": 300, "y": 300, "width": 120, "height": 60}}}
+		p.command("intent", 0, input)
+		makeLoop(operation)
+		reply := p.command("intent", 1, input)
+		if reply.Code != "JOURNAL_UNAVAILABLE" || decode[agentroom.Outcome](t, reply.Data).Operation != operation {
+			t.Fatal("cached intent preview ignored an unreadable selection journal")
 		}
 	})
 }

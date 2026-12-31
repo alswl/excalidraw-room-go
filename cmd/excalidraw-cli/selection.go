@@ -67,6 +67,10 @@ func (s *service) layout(ctx context.Context, req request) response {
 	if err != nil {
 		return response{Code: "INVALID_SELECTION_OPTIONS"}
 	}
+	_, selectionErr := os.Stat(s.selectionPath(input.Operation))
+	if selectionErr != nil && !errors.Is(selectionErr, os.ErrNotExist) {
+		return journalUnavailable(input.Operation)
+	}
 	if current := s.selections[input.Operation]; current != nil {
 		if current.Flags != req.Selection || !reflect.DeepEqual(current.Input, input) {
 			return conflictIntent("Operation ID already names a different layout preview.")
@@ -100,10 +104,8 @@ func (s *service) layout(ctx context.Context, req request) response {
 			return journalUnavailable(input.Operation)
 		}
 	}
-	if _, err := os.Stat(s.selectionPath(input.Operation)); err == nil {
+	if selectionErr == nil {
 		return response{Code: "PREVIEW_REQUIRED", Message: "A selector was already offered this operation. Use a new operation ID for a fresh preview."}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return journalUnavailable(input.Operation)
 	}
 	view, err := s.session.Snapshot(ctx)
 	if err != nil {

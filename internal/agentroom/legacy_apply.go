@@ -30,6 +30,7 @@ type Draft struct {
 	Edits                    []Edit            `json:"edits"`
 	intent                   bool
 	native, checkOrder, undo bool
+	undoWire                 map[string]string
 	files                    map[string]Element
 	remapped                 *NativeRemap
 	observedScope            map[string]string
@@ -44,6 +45,7 @@ type Plan struct {
 	Conflicts                []string          `json:"conflict_ids,omitempty"`
 	connection               string
 	native, checkOrder, undo bool
+	undoWire                 map[string]string
 	scope                    map[string]string
 	orderToken               string
 	files                    map[string]Element
@@ -124,7 +126,7 @@ func (s *Session) Preview(ctx context.Context, draft Draft) (Plan, error) {
 			plan.Depends = make(map[string]string)
 		}
 		current := byID(r.elements)
-		plan.Conflicts = staleDependencies(current, plan.Depends)
+		plan.Conflicts = staleUndoDependencies(current, r.wire, plan.Depends, draft.undoWire)
 		if len(plan.Conflicts) > 0 {
 			return failure("CONFLICT")
 		}
@@ -243,7 +245,7 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 		current := byID(r.elements)
 		result.Conflicts = staleDependencies(current, plan.Depends)
 		if plan.native {
-			result.Conflicts = nativePlanConflicts(current, plan)
+			result.Conflicts = nativePlanConflicts(current, r.wire, plan)
 		}
 		if len(result.Conflicts) > 0 {
 			if result.Selection != nil {
@@ -325,7 +327,9 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			for _, key := range []string{"version", "versionNonce", "isDeleted", "updated"} {
 				expected[key] = next[key]
 			}
-			result.Effects = append(result.Effects, Effect{change.ID, token(next), expected})
+			result.Effects = append(result.Effects, Effect{
+				ID: change.ID, Token: token(next), Fields: expected, Removed: slices.Clone(change.Remove),
+			})
 		}
 		next := r.scene
 		if err := validateElements(patch); err != nil {

@@ -32,6 +32,7 @@ func makeNativePlan(before map[string]Element, draft Draft, plan *Plan) error {
 	plan.Remapped = draft.remapped
 	plan.checkOrder = draft.checkOrder
 	plan.undo = draft.undo
+	plan.undoWire = maps.Clone(draft.undoWire)
 	for _, edit := range draft.Edits {
 		if edit.ID == "" || seen[edit.ID] {
 			return failure("INVALID_PLAN")
@@ -149,8 +150,8 @@ func nativeOrderToken(scene map[string]Element) string {
 	return token(record)
 }
 
-func nativePlanConflicts(current map[string]Element, plan Plan) []string {
-	conflicts := staleDependencies(current, plan.Depends)
+func nativePlanConflicts(current map[string]Element, wire []Element, plan Plan) []string {
+	conflicts := staleUndoDependencies(current, wire, plan.Depends, plan.undoWire)
 	conflicts = append(conflicts, plan.layout.newObstacles(current)...)
 	if len(conflicts) > 0 {
 		return conflicts

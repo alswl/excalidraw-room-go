@@ -16,24 +16,30 @@ type UndoRecord struct {
 func (record UndoRecord) Draft(operation string, snapshot Snapshot) (Draft, []string, error) {
 	draft := Draft{Operation: operation, Depends: maps.Clone(record.Depends), Edits: record.Edits, native: true, checkOrder: record.CheckOrder, undo: true}
 	current := byID(snapshot.Elements)
-	for key, expected := range record.Depends {
-		element := current[key]
-		if record.CheckOrder || element == nil {
-			continue
-		}
-		if recorded := record.WireDepends[key]; recorded != "" {
-			expected = recorded
-		}
-		wire := element
-		if index, projected := snapshot.wireIndices[key]; projected {
-			wire = maps.Clone(element)
-			wire["index"] = index
-		}
-		if token(wire) == expected {
-			draft.Depends[key] = token(element)
+	var wireConflicts []string
+	if !record.CheckOrder {
+		draft.undoWire = make(map[string]string, len(record.Depends))
+		for key, expected := range record.Depends {
+			element := current[key]
+			wire := element
+			if index, projected := snapshot.wireIndices[key]; projected {
+				wire = maps.Clone(element)
+				wire["index"] = index
+			}
+			wireToken := token(wire)
+			recorded, hasRecord := record.WireDepends[key]
+			if hasRecord && wireToken != recorded {
+				wireConflicts = append(wireConflicts, key)
+				continue
+			}
+			projectedToken := token(element)
+			if hasRecord || wireToken == expected || projectedToken == expected {
+				draft.Depends[key] = projectedToken
+				draft.undoWire[key] = wireToken
+			}
 		}
 	}
-	conflicts := staleDependencies(current, draft.Depends)
+	conflicts := append(staleDependencies(current, draft.Depends), wireConflicts...)
 	for key := range dependencyScope(current, plannedElements(current, record.Edits), record.Edits) {
 		if !scopeContains(record.Depends, key) {
 			conflicts = append(conflicts, key)
@@ -50,4 +56,25 @@ func (record UndoRecord) Draft(operation string, snapshot Snapshot) (Draft, []st
 	}
 	draft.captureNativeScope(current)
 	return draft, nil, nil
+}
+
+// Undo preflight can tolerate a projected index change when the exact
+// native element revision used to construct the undo still matches.
+func staleUndoDependencies(current map[string]Element, wire []Element, depends, undoWire map[string]string) []string {
+	if len(undoWire) == 0 {
+		return staleDependencies(current, depends)
+	}
+	native := byID(wire)
+	var conflicts []string
+	for key, expected := range depends {
+		element := current[key]
+		if recorded, ok := undoWire[key]; ok {
+			element, expected = native[key], recorded
+		}
+		if token(element) != expected {
+			conflicts = append(conflicts, key)
+		}
+	}
+	slices.Sort(conflicts)
+	return conflicts
 }

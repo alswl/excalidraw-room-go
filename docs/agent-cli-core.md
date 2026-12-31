@@ -116,6 +116,11 @@ drawing in `.data`. Save that field to an `.excalidraw` file before leaving the
 last known complete replica. Membership alone does not establish a second
 complete copy. Ordinary `leave` can check a ready CLI in the same private
 socket directory for a matching full scene and current room connection.
+That proof covers native element records, tombstones and image references.
+Resource bytes belong to the configured storage or the original local
+drawing. An exported file belongs to the session or caller that saved it.
+The leave check uses the element replica. Use asset and export commands to
+check resource and file availability.
 It checks again on each departure and excludes a peer whose departure is
 already in progress. Once leave is approved, commands waiting to submit
 edits receive `LEAVE_IN_PROGRESS` while the service shuts down. When there is
@@ -133,13 +138,14 @@ I/O error returns the original operation ID for reconciliation.
 Use a new operation ID for a different preview. A peer retains a direct update witness across
 reconnect when that revision was still current. Readback then checks the
 matching native version, nonce and fields in the freshly synchronized scene.
-On reconnect, the CLI checks the received initial scene together with the
-updates already buffered on that connection. The combined scene must cover
-the retained revisions and tombstones to enable writes. An incomplete result
-stays in `awaiting_initial` with `STALE_INITIAL_SCENE`. The last complete scene
-remains available for export. A receipt for an independent initial frame
-describes that frame's exact scene, even when buffered updates help the
-receiver reach readiness.
+On reconnect, the CLI checks each received initial scene independently with
+the updates observed on that connection. A subsequent update can complete
+a previously insufficient initial scene. The result must cover retained
+revisions and tombstones to enable writes. An incomplete result stays in
+`awaiting_initial` with `STALE_INITIAL_SCENE`. Disconnect clears pending frames.
+The last complete scene remains available for export. A receipt describes
+its original initial scene and arrival time. Update witnesses keep their
+own observation times.
 An unattributed initial snapshot can show semantic satisfaction and leaves
 independent observation uncertain.
 
@@ -450,8 +456,12 @@ batch or changing native versions. Edit dependencies use the ordered view.
 To reverse an operation submitted by the same local session, use `undo`
 with a new `operation_id` and the recorded `original_operation_id`. This
 previews the inverse from the local journal. Commit checks the post-edit
-element versions, nonces and relevant scope again. When the inverse is
-stale, reread the reported IDs. Records written before inverse recording
+element versions, nonces and relevant scope again. An unrelated append can
+change a projected index without invalidating an undo of the same native
+revision. An undo with an explicit layer-order dependency still checks
+that order. When the inverse is stale, reread the reported IDs.
+Effects list removed fields in `removed_fields`. Readback requires those
+keys to be absent. A key with an explicit JSON `null` remains present. Records written before inverse recording
 became available have no undo data.
 
 ### Reproduce layer order, duplication and replacement refusal
@@ -676,8 +686,9 @@ ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
 
 The tests close a connection before queuing its update, recover an
 unreadable journal record's ID, and move an elbow with equally translated
-endpoints while preserving its fixed runs. Single-selection elbow rotation
-leaves the path unchanged. SIGINT interrupts a seed FIFO before room
+endpoints while preserving its fixed runs. A single selected elbow accepts
+its current angle as `NOOP`. A request for a different angle returns
+`INVALID_TARGET` during preview. SIGINT interrupts a seed FIFO before room
 creation. Subcommand help shows usage and the flags that apply to that
 command.
 
