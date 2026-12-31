@@ -1,0 +1,334 @@
+package services
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"time"
+
+	"github.com/alswl/excalidraw-room-go/internal/agentroom"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
+	"github.com/alswl/excalidraw-room-go/pkg/cli/dal"
+)
+
+func selectionOptions(f common.SelectionFlags, fastProvider string) (agentroom.SelectionOptions, string, error) {
+	if f.Mode == "local" && f.Decision != "" {
+		return agentroom.SelectionOptions{}, "", errors.New("use --selector local without --decision")
+	}
+	if f.Mode != "" && f.Mode != "fast" && f.Mode != "local" && f.Mode != "agent" ||
+		f.Decision != "" && (!common.ValidDecisionProvider(f.Decision) || f.Mode == "agent") ||
+		f.Decision == "" && (f.Preview || f.FallbackAgent) ||
+		f.Decision == "typesafe" && (f.Preview || f.FallbackAgent) ||
+		f.Mode == "fast" && f.FallbackAgent ||
+		f.BudgetMS < 0 || f.BudgetMS > 120_000 || f.AgentMS < 0 || f.AgentMS > 120_000 ||
+		f.DecisionMS < 0 || f.DecisionMS > 8_000 {
+		return agentroom.SelectionOptions{}, "", errors.New("invalid selector flags")
+	}
+	mode := f.Mode
+	provider := f.Decision
+	if provider == "" && (mode == "" || mode == "fast") && !f.Host {
+		provider = fastProvider
+	}
+	if provider != "" {
+		mode = "decision"
+	}
+	return agentroom.SelectionOptions{
+		Mode: mode, Host: f.Host, AllowSummary: provider != "", AllowPreview: f.Preview, FallbackAgent: f.FallbackAgent,
+		Budget: time.Duration(f.BudgetMS) * time.Millisecond, DecisionBudget: time.Duration(f.DecisionMS) * time.Millisecond,
+		AgentBudget: time.Duration(f.AgentMS) * time.Millisecond,
+	}, provider, nil
+}
+
+type selectionJob struct {
+	Input     agentroom.LayoutRequest
+	Flags     common.SelectionFlags
+	Set       agentroom.LayoutSet
+	State     agentroom.SelectionState
+	Challenge string
+	Plan      *agentroom.Plan
+}
+
+func (s *service) selectionPath(operation string) string {
+	return filepath.Join(s.journal, operation+".selection")
+}
+
+func (s *service) layout(ctx context.Context, req common.Request) common.Response {
+	var input agentroom.LayoutRequest
+	if common.ExactJSON(req.Input, &input) != nil || !journalID.MatchString(input.Operation) {
+		return common.Response{Code: "INVALID_INPUT"}
+	}
+	options, provider, err := selectionOptions(req.Selection, s.fastProvider)
+	if err != nil {
+		return common.Response{Code: "INVALID_SELECTION_OPTIONS", Message: err.Error()}
+	}
+	_, selectionErr := os.Stat(s.selectionPath(input.Operation))
+	if selectionErr != nil && !errors.Is(selectionErr, os.ErrNotExist) {
+		return journalUnavailable(input.Operation)
+	}
+	if current := s.selections[input.Operation]; current != nil {
+		if current.Flags != req.Selection || !reflect.DeepEqual(current.Input, input) {
+			return conflictIntent("Operation ID already names a different layout preview.")
+		}
+		if current.Plan != nil {
+			return selectionPreview(*current.Plan, current.State.Result)
+		}
+		if current.State.Challenge != nil && time.Now().Before(current.State.Challenge.Deadline) {
+			return common.Response{Code: "CHOICE_ALREADY_REQUESTED", Message: "Answer the original host challenge once, or abstain."}
+		}
+		current.State = current.State.Answer("", time.Now())
+		return s.finishSelection(ctx, current)
+	}
+	if _, exists := s.plans[input.Operation]; exists {
+		return conflictIntent("Operation ID belongs to another preview.")
+	}
+	if len(s.selections) >= 128 {
+		return common.Response{Code: "PLAN_LIMIT"}
+	}
+	if previous, handled := s.intentWrite(ctx, "preview", agentroom.Draft{Operation: input.Operation}); handled {
+		return previous
+	}
+	for _, file := range []string{
+		filepath.Join(s.journal, input.Operation+".json"),
+		filepath.Join(s.journal, input.Operation+".json.storage"),
+		s.nativeMovePath(input.Operation),
+	} {
+		if _, err := os.Stat(file); err == nil {
+			return conflictIntent("Operation ID belongs to another submission.")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return journalUnavailable(input.Operation)
+		}
+	}
+	if selectionErr == nil {
+		return common.Response{Code: "PREVIEW_REQUIRED", Message: "A selector was already offered this operation. Use a new operation ID for a fresh preview."}
+	}
+	view, err := s.session.Snapshot(ctx)
+	if err != nil {
+		return responseError(err)
+	}
+	set, conflicts, err := input.Build(view, s.session.RoomTag())
+	if err != nil {
+		return common.Response{Code: agentroom.Code(err), Message: layoutErrorMessage(agentroom.Code(err)), Data: map[string]any{"operation_id": input.Operation, "conflict_ids": conflicts}}
+	}
+	if set.Noop == nil && len(set.Candidates) == 0 {
+		return common.Response{Code: "NO_LEGAL_CANDIDATES", Data: map[string]any{"operation_id": input.Operation, "reasons": set.Reasons}}
+	}
+	job := &selectionJob{Input: input, Flags: req.Selection, Set: set}
+	if s.selections == nil {
+		s.selections = make(map[string]*selectionJob)
+	}
+	s.selections[input.Operation] = job
+	if set.Noop != nil {
+		job.State.Result = agentroom.SelectionResult{Selector: "local"}
+		return s.finishSelection(ctx, job)
+	}
+	hostSelection := options.Mode == "agent" && options.Host
+	var skippedProvider string
+	if choice := s.cachedChoice(input); choice != "" {
+		if _, legal := set.Choice(choice); legal {
+			job.State.Result = agentroom.SelectionResult{Selector: "reused", Choice: choice}
+			return s.finishSelection(ctx, job)
+		}
+		if !hostSelection {
+			skippedProvider = "saved_position_unavailable"
+		}
+	}
+	multipleChoices := len(set.Candidates) > 1
+	if multipleChoices && options.Mode == "decision" && skippedProvider == "" {
+		// Use the same stable key as the saved position. Changing the
+		// operation, dependency tokens or provider cannot reserve it again.
+		err := dal.PrivateWrite(s.choicePath(input)+".attempt", []byte("provider-attempt\n"))
+		switch {
+		case errors.Is(err, os.ErrExist):
+			skippedProvider = "intent_attempted"
+		case err != nil:
+			delete(s.selections, input.Operation)
+			return journalUnavailable(input.Operation)
+		}
+	}
+	if skippedProvider != "" {
+		if !multipleChoices || !options.FallbackAgent || !options.Host {
+			return s.selectLocally(ctx, job, skippedProvider)
+		}
+		// The provider is suppressed for this intent. Run only the
+		// explicitly authorized host fallback within the existing budget.
+		options.Mode = "agent"
+		hostSelection = true
+	}
+	if multipleChoices && (options.Mode == "decision" || hostSelection) {
+		// Reserve before any model or host receives a candidate. Reloading
+		// the daemon cannot retry disclosure for this operation ID.
+		if err := dal.PrivateWrite(s.selectionPath(input.Operation), []byte("selector-attempt\n")); err != nil {
+			delete(s.selections, input.Operation)
+			return journalUnavailable(input.Operation)
+		}
+	}
+	var attempt agentroom.DecisionAttempt
+	if options.Mode == "decision" {
+		attempt = s.decision
+		if provider == "typesafe" {
+			attempt = s.jev
+		}
+	}
+	job.State = agentroom.StartSelection(ctx, set.Summaries(), options, time.Now(), attempt)
+	if skippedProvider != "" {
+		job.State.Result.Fallback = append([]string{skippedProvider}, job.State.Result.Fallback...)
+	}
+	if job.State.Challenge != nil {
+		fresh, err := s.session.Snapshot(ctx)
+		if err != nil {
+			delete(s.selections, input.Operation)
+			return responseError(err)
+		}
+		if conflicts := set.Conflicts(fresh); len(conflicts) > 0 {
+			return s.selectionConflict(job, conflicts)
+		}
+		var nonce [16]byte
+		rand.Read(nonce[:])
+		job.Challenge = hex.EncodeToString(nonce[:])
+		return common.Response{Code: "OK", Data: struct {
+			State       string `json:"state"`
+			ChallengeID string `json:"challenge_id"`
+			*agentroom.HostChallenge
+			Previous agentroom.SelectionResult `json:"selection"`
+		}{"awaiting_host", job.Challenge, job.State.Challenge, job.State.Result}}
+	}
+	return s.finishSelection(ctx, job)
+}
+
+func (s *service) selectLocally(ctx context.Context, job *selectionJob, reason string) common.Response {
+	job.State.Result = agentroom.SelectionResult{
+		Selector: "local", Choice: job.Set.Candidates[0].Summary.ID,
+		Fallback: []string{reason},
+	}
+	return s.finishSelection(ctx, job)
+}
+
+func layoutErrorMessage(code string) string {
+	if code == "LAYOUT_ADJUSTMENT_REQUIRED" {
+		return "An existing label requires an explicit adjust_label_id and a current token before an edit."
+	}
+	return ""
+}
+
+func (s *service) choose(ctx context.Context, raw json.RawMessage) common.Response {
+	var input struct {
+		Challenge string `json:"challenge_id"`
+		Choice    string `json:"candidate_id"`
+	}
+	if common.ExactJSON(raw, &input) != nil || len(input.Challenge) != 32 {
+		return common.Response{Code: "INVALID_INPUT"}
+	}
+	for _, job := range s.selections {
+		if job.Challenge != input.Challenge || job.State.Challenge == nil {
+			continue
+		}
+		job.State = job.State.Answer(input.Choice, time.Now())
+		job.Challenge = ""
+		return s.finishSelection(ctx, job)
+	}
+	return common.Response{Code: "STALE_HOST_ANSWER", Message: "The host challenge has expired, already been answered, or belongs to another session."}
+}
+
+func (s *service) finishSelection(ctx context.Context, job *selectionJob) common.Response {
+	fresh, err := s.session.Snapshot(ctx)
+	if err != nil {
+		delete(s.selections, job.Input.Operation)
+		return responseError(err)
+	}
+	if conflicts := job.Set.Conflicts(fresh); len(conflicts) > 0 {
+		return s.selectionConflict(job, conflicts)
+	}
+	draft := job.Set.Noop
+	if draft == nil {
+		selected, ok := job.Set.Choice(job.State.Result.Choice)
+		if !ok {
+			delete(s.selections, job.Input.Operation)
+			return common.Response{Code: "NO_LEGAL_CANDIDATES", Data: job.State.Result}
+		}
+		draft = &selected
+	}
+	preview, err := s.session.Preview(ctx, *draft)
+	if err != nil {
+		delete(s.selections, job.Input.Operation)
+		return common.Response{Code: agentroom.Code(err), Data: map[string]any{"plan": preview, "selection": job.State.Result}}
+	}
+	if len(s.plans) >= 128 {
+		delete(s.selections, job.Input.Operation)
+		return common.Response{Code: "PLAN_LIMIT"}
+	}
+	if job.State.Result.Choice != "" {
+		if err := s.saveChoice(job.Input, job.State.Result.Choice); err != nil {
+			delete(s.selections, job.Input.Operation)
+			return journalUnavailable(job.Input.Operation)
+		}
+	}
+	preview = preview.WithSelection(job.State.Result)
+	job.Plan = &preview
+	s.plans[job.Input.Operation] = preview
+	return selectionPreview(preview, job.State.Result)
+}
+
+func (s *service) selectionConflict(job *selectionJob, ids []string) common.Response {
+	delete(s.selections, job.Input.Operation)
+	trace := job.State.Result
+	trace.Choice = ""
+	trace.Fallback = append(trace.Fallback, "dependencies_changed")
+	return common.Response{Code: "CONFLICT", Data: map[string]any{
+		"operation_id": job.Input.Operation, "conflict_ids": ids, "selection": trace, "write_frames": 0,
+	}}
+}
+
+func selectionPreview(plan agentroom.Plan, trace agentroom.SelectionResult) common.Response {
+	return common.Response{Code: "OK", Data: struct {
+		agentroom.Plan
+		Selection agentroom.SelectionResult `json:"selection"`
+	}{plan, trace}}
+}
+
+func (s *service) choicePath(input agentroom.LayoutRequest) string {
+	input.Operation = ""
+	input.Depends = nil
+	normalized, _ := json.Marshal(input)
+	key := sha256.Sum256(append([]byte(s.session.RoomTag()+"/"), normalized...))
+	return filepath.Join(s.journal, ".choice-"+hex.EncodeToString(key[:])+".json")
+}
+
+type savedChoice struct {
+	ID string `json:"candidate_id"`
+}
+
+func (s *service) cachedChoice(input agentroom.LayoutRequest) string {
+	file, err := os.Open(s.choicePath(input))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = file.Close() }()
+	var choice savedChoice
+	if common.ReadJSON(file, &choice) != nil {
+		return ""
+	}
+	return choice.ID
+}
+
+func (s *service) saveChoice(input agentroom.LayoutRequest, choice string) error {
+	data, err := json.Marshal(savedChoice{choice})
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(s.journal, ".choice-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(file.Name()) }()
+	_, err = file.Write(data)
+	if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), s.choicePath(input))
+}
