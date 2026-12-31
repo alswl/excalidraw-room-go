@@ -140,18 +140,30 @@ func (s *service) layout(ctx context.Context, req request) response {
 		job.State.Result = agentroom.SelectionResult{Selector: "local"}
 		return s.finishSelection(ctx, job)
 	}
+	hostSelection := options.Mode == "agent" && options.Host
 	if choice := s.cachedChoice(input); choice != "" {
 		if _, legal := set.Choice(choice); legal {
 			job.State.Result = agentroom.SelectionResult{Selector: "reused", Choice: choice}
 			return s.finishSelection(ctx, job)
 		}
-		job.State.Result = agentroom.SelectionResult{
-			Selector: "local", Choice: set.Candidates[0].Summary.ID,
-			Fallback: []string{"saved_position_unavailable"},
+		if !hostSelection {
+			return s.selectLocally(ctx, job, "saved_position_unavailable")
 		}
-		return s.finishSelection(ctx, job)
 	}
-	if len(set.Candidates) > 1 && (options.Mode == "decision" || options.Mode == "agent" && options.Host) {
+	providerSelection := len(set.Candidates) > 1 && options.Mode == "decision"
+	if providerSelection {
+		// Use the same stable key as the saved position. Changing the
+		// operation, dependency tokens or provider cannot reserve it again.
+		err := privateWrite(s.choicePath(input)+".attempt", []byte("provider-attempt\n"))
+		if errors.Is(err, os.ErrExist) {
+			return s.selectLocally(ctx, job, "intent_attempted")
+		}
+		if err != nil {
+			delete(s.selections, input.Operation)
+			return journalUnavailable(input.Operation)
+		}
+	}
+	if providerSelection || len(set.Candidates) > 1 && hostSelection {
 		// Reserve before any model or host receives a candidate. Reloading
 		// the daemon cannot retry disclosure for this operation ID.
 		if err := privateWrite(s.selectionPath(input.Operation), []byte("selector-attempt\n")); err != nil {
@@ -182,6 +194,14 @@ func (s *service) layout(ctx context.Context, req request) response {
 			*agentroom.HostChallenge
 			Previous agentroom.SelectionResult `json:"selection"`
 		}{"awaiting_host", job.Challenge, job.State.Challenge, job.State.Result}}
+	}
+	return s.finishSelection(ctx, job)
+}
+
+func (s *service) selectLocally(ctx context.Context, job *selectionJob, reason string) response {
+	job.State.Result = agentroom.SelectionResult{
+		Selector: "local", Choice: job.Set.Candidates[0].Summary.ID,
+		Fallback: []string{reason},
 	}
 	return s.finishSelection(ctx, job)
 }

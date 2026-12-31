@@ -766,9 +766,10 @@ when the session has no authorized provider. A sole legal candidate is
 selected locally. An empty set returns `NO_LEGAL_CANDIDATES` with reasons.
 A previously selected position can be reused for the same intent while it
 remains legal in a fresh local preview. If the saved position becomes
-unavailable, the CLI reselects locally from current legal candidates. This
-also applies when the new preview carries a different operation ID or
-explicitly asks for a provider. Pure style changes can reuse a position
+unavailable, fast and provider selection reselect locally from current
+legal candidates. This also applies when the new preview carries a different
+operation ID. An explicit `--selector agent --host` can ask the host to
+choose again from the remaining positions. Pure style changes can reuse a position
 without starting a selector. Commit still uses the fresh preview's dependency
 tokens. A stable satisfied intent returns `NOOP` when committed. A reused
 position, sole candidate or satisfied intent needs zero provider requests.
@@ -778,7 +779,10 @@ position, sole candidate or satisfied intent needs zero provider requests.
 At session startup, `serve --fast-provider openai` or
 `serve --fast-provider typesafe` authorizes one provider for geometry
 summaries in fast layout. When multiple legal positions remain, layout
-makes one bounded attempt and uses local placement if it fails. The
+makes one bounded attempt per intent in the session journal and uses local
+placement if it fails. A refreshed dependency token, different operation
+ID or different provider does not renew that attempt. A changed intent,
+such as a different label, can request another authorized choice. The
 default budget is 800 ms. Fast mode never escalates to a host or a
 higher-reasoning model. Use `layout --selector local` for an individual
 local-only layout, or omit `--fast-provider` when starting a local-only
@@ -873,14 +877,15 @@ still require separate readback.
 ```sh
 ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
-  -run '^Test(NativeLayoutCLI|NativeDecisionFallbackFixture|DecisionFixture|JevFixture|Selector|SoleAndEmpty)'
+  -run '^Test(NativeLayoutCLI|NativeDecisionFallbackFixture|NativeReviewLayoutReuse|DecisionFixture|JevFixture|Selector|SoleAndEmpty)'
 ```
 
 The selection trace records the chosen ID, attempt mode, fallback reason,
 elapsed time, model-call count, and any usage fields returned by the
 provider. A fresh explicit local selection reports `local_requested`.
 An authorized provider without a key reports `missing_credentials`.
-A blocked saved position reports `saved_position_unavailable`.
+Local reselection of a blocked saved position reports `saved_position_unavailable`.
+A provider retry for an already attempted intent reports `intent_attempted`.
 Each of these paths completes with zero model calls. The fixture tests cover local, authorized summary, authorized
 preview, throttling, late and invalid answers, absent credentials,
 abstention, empty and sole candidates, and stale dependencies. Real

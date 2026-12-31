@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -74,12 +73,16 @@ func TestNativeReviewLayoutReuse(t *testing.T) {
 	if stale.Frames != 0 {
 		t.Fatal("a new obstacle did not invalidate the reused plan")
 	}
-	reselected := decode[result](t, layout("review-new-choice", "--selector", "agent", "--host").Data)
-	if reselected.State == "awaiting_host" || reselected.Selection.Selector != "local" ||
-		reselected.Selection.Choice != "c2" || reselected.Selection.ModelCalls != 0 ||
-		!slices.Equal(reselected.Selection.Fallback, []string{"saved_position_unavailable"}) {
-		t.Fatalf("blocked cached choice did not reselect locally: %+v", reselected)
+	offer := decode[hostOffer](t, layout("review-new-choice", "--selector", "agent", "--host").Data)
+	if offer.State != "awaiting_host" || len(offer.Candidates) < 2 {
+		t.Fatalf("expected a new selection after the cached choice became illegal: %+v", offer)
 	}
+	for _, candidate := range offer.Candidates {
+		if candidate.ID == "c1" {
+			t.Fatal("the overlapping placement was offered again")
+		}
+	}
+	p.a.command("choose", 0, map[string]string{"challenge_id": offer.Challenge, "candidate_id": offer.Candidates[0].ID})
 	p.apply("review-new-choice")
 	assertField(t, p.b.inspect(), "review-arrow", "strokeColor", "#a03030")
 }

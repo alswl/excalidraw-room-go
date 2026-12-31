@@ -316,13 +316,14 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 	s.fastProvider = ""
 
 	started, release := make(chan struct{}), make(chan struct{})
+	s.fastProvider = "openai"
 	s.decision = func(context.Context, []agentroom.CandidateSummary, bool) (agentroom.DecisionReply, error) {
 		close(started)
 		<-release
 		return agentroom.DecisionReply{Choice: "c2"}, nil
 	}
 	resultCh := make(chan response, 1)
-	wire := makeRequest("racing-choice", "racing-arrow", selectionFlags{Decision: "openai", BudgetMS: 1500, DecisionMS: 1500})
+	wire := makeRequest("racing-choice", "racing-arrow", selectionFlags{Mode: "fast", BudgetMS: 1500, DecisionMS: 1500})
 	go func() { resultCh <- s.handle(ctx, wire) }()
 	select {
 	case <-started:
@@ -363,7 +364,9 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 	}
 	close(release)
 	released = true
-	if outcome := <-resultCh; outcome.Code != "CONFLICT" {
+	outcome := <-resultCh
+	conflict, ok := outcome.Data.(map[string]any)
+	if outcome.Code != "CONFLICT" || !ok || conflict["write_frames"] != 0 {
 		t.Fatalf("stale Decision answer: %+v", outcome)
 	}
 	view, err := a.Snapshot(ctx)
@@ -371,6 +374,55 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 		t.Fatalf("selection wrote room state: %+v %v", view, err)
 	}
 	t.Log("loopback: Decision choice, timeout, and Decision → host → local; stale provider reply returned CONFLICT with zero writes")
+
+	t.Run("same intent after conflict", func(t *testing.T) {
+		var retryCalls int
+		restarted := &service{session: a, journal: s.journal, plans: make(map[string]agentroom.Plan), fastProvider: "typesafe",
+			jev: func(context.Context, []agentroom.CandidateSummary, bool) (agentroom.DecisionReply, error) {
+				retryCalls++
+				return agentroom.DecisionReply{Choice: "c2"}, nil
+			},
+		}
+		host := restarted.handle(ctx, makeRequest("racing-explicit-host", "racing-arrow", selectionFlags{Mode: "agent", Host: true}))
+		body, err := json.Marshal(host.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		offer := decode[hostOffer](t, body)
+		if host.Code != "OK" || offer.State != "awaiting_host" || offer.Challenge == "" || len(offer.Candidates) < 2 || retryCalls != 0 {
+			t.Fatalf("intent marker suppressed explicit host selection: %+v", host)
+		}
+		retry := makeRequest("racing-retry", "racing-arrow", selectionFlags{})
+		result := asTrace(restarted.handle(ctx, retry))
+		t.Logf("same intent with refreshed dependencies and a different operation and provider: model_calls=%d provider_calls=%d selector=%s fallback=%v",
+			result.ModelCalls, retryCalls, result.Selector, result.Fallback)
+		if result.ModelCalls != 0 || retryCalls != 0 || result.Selector != "local" || !slices.Contains(result.Fallback, "intent_attempted") {
+			t.Fatal("same intent repeated provider selection after conflict")
+		}
+		answer, err := json.Marshal(map[string]string{"challenge_id": offer.Challenge, "candidate_id": offer.Candidates[1].ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result = asTrace(restarted.handle(ctx, request{Command: "choose", Input: answer}))
+		if result.Selector != "agent" || result.Choice != offer.Candidates[1].ID || retryCalls != 0 {
+			t.Fatalf("explicit host selection changed: %+v", result)
+		}
+		changed := makeRequest("racing-changed-intent", "racing-arrow", selectionFlags{})
+		var input agentroom.LayoutRequest
+		if err := json.Unmarshal(changed.Input, &input); err != nil {
+			t.Fatal(err)
+		}
+		input.Label = "Changed"
+		changed.Input, err = json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result = asTrace(restarted.handle(ctx, changed))
+		if result.ModelCalls != 1 || retryCalls != 1 || result.Selector != "decision" || result.Choice != "c2" {
+			t.Fatalf("changed intent did not use its authorized provider: %+v", result)
+		}
+		t.Logf("changed label: model_calls=%d provider_calls=%d selector=%s", result.ModelCalls, retryCalls, result.Selector)
+	})
 
 	t.Run("blocked saved choice", func(t *testing.T) {
 		obstacleData := []byte(`{"id":"cache-obstacle","index":"b00","type":"rectangle","x":202,"y":816,"width":16,"height":16}`)
