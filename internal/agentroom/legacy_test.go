@@ -1,8 +1,12 @@
 package agentroom
 
 import (
+	"crypto/rand"
+	"encoding/json"
 	"slices"
 	"testing"
+
+	"github.com/zishang520/engine.io/v2/types"
 )
 
 func vectorElement(id, index string, version, nonce int64, deleted bool) Element {
@@ -80,5 +84,49 @@ func TestLegacyOrderEditingAndBindings(t *testing.T) {
 	}
 	if got := field[[]reference](a, "boundElements"); got[0].ID != "missing" {
 		t.Fatal("repair modified the wire element")
+	}
+}
+
+func TestLegacyInitialBuffersAndAuthenticates(t *testing.T) {
+	invite, err := ParseInvite(NewInvite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := sceneFrame{Type: "SCENE_UPDATE"}
+	update.Payload.Elements = []Element{vectorElement("a", "a0", 4, 10, true)}
+	update.Payload.SocketID = "peer"
+	initial := sceneFrame{Type: "SCENE_INIT"}
+	initial.Payload.Elements = []Element{vectorElement("a", "a0", 3, 1, false)}
+	iv := make([]byte, invite.aead.NonceSize())
+	rand.Read(iv)
+	data, err := json.Marshal(update)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []any{types.NewBytesBuffer(invite.aead.Seal(nil, iv, data, nil)), types.NewBytesBuffer(iv)}
+	wrong, err := ParseInvite(NewInvite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := openFrame(wrong.aead, args); Code(err) != "KEY_REJECTED" {
+		t.Fatalf("wrong invitation: %v", err)
+	}
+	authenticated, size, err := openFrame(invite.aead, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replica := replica{witnesses: make(map[string]witness)}
+	if err := replica.acceptScene(authenticated, size); err != nil {
+		t.Fatal(err)
+	}
+	if replica.ready || len(replica.elements) != 0 {
+		t.Fatal("a delta established readiness before initial state")
+	}
+	if err := replica.acceptScene(initial, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !replica.ready || replica.snapshot.Buffered != 1 || len(replica.elements) != 1 ||
+		!field[bool](replica.elements[0], "isDeleted") {
+		t.Fatalf("initial scene did not merge the buffered tombstone: %+v", replica.snapshot)
 	}
 }

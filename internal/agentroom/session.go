@@ -87,6 +87,8 @@ func StartSession(ctx context.Context, endpoint string, invite Invite, create bo
 	return s, nil
 }
 
+func (s *Session) RoomTag() string { return roomTag(s.invite.room) }
+
 func (s *Session) Close() { s.cancel(); <-s.done }
 
 func (s *Session) run(r *replica) {
@@ -199,47 +201,55 @@ func (s *Session) accept(r *replica, event legacyEvent) error {
 			return err
 		}
 		r.localOnly = false
+	case "client-broadcast-v2":
+		return failure("UNSUPPORTED_SCENE_FORMAT")
 	case "client-broadcast":
 		frame, size, err := openFrame(s.invite.aead, event.args)
 		if err != nil {
 			return err
 		}
-		switch frame.Type {
-		case "SCENE_INIT":
-			if r.create {
-				return failure("ROOM_ALREADY_EXISTS")
-			}
-			if !r.ready {
-				next := scene{}
-				if err := next.merge(frame.Payload.Elements, nil); err != nil {
-					return err
-				}
-				for _, buffered := range r.buffered {
-					if err := mergeUpdate(&next, r.witnesses, buffered); err != nil {
-						return err
-					}
-				}
-				r.scene = next
-				r.snapshot.Buffered = len(r.buffered)
-				r.buffered, r.bufferSize = nil, 0
-				r.ready, r.localOnly = true, false
-				r.snapshot.Source, r.snapshot.State = "scene_init", "ready"
-			}
-		case "SCENE_UPDATE":
-			if !r.ready {
-				if len(r.buffered) >= 32 || r.bufferSize+size > 8<<20 {
-					return failure("LIMIT_EXCEEDED")
-				}
-				r.buffered = append(r.buffered, frame)
-				r.bufferSize += size
-			} else if err := mergeUpdate(&r.scene, r.witnesses, frame); err != nil {
+		return r.acceptScene(frame, size)
+	}
+	r.snapshot.Revision++
+	return nil
+}
+
+func (r *replica) acceptScene(frame sceneFrame, size int) error {
+	switch frame.Type {
+	case "SCENE_INIT":
+		if r.create {
+			return failure("ROOM_ALREADY_EXISTS")
+		}
+		if !r.ready {
+			next := scene{}
+			if err := next.merge(frame.Payload.Elements, nil); err != nil {
 				return err
 			}
-		case "JOIN_ANSWERED", "MOUSE_LOCATION", "IDLE_STATUS", "USER_VISIBLE_SCENE_BOUNDS":
-			return nil
-		default:
-			return failure("UNSUPPORTED_SCENE_FORMAT")
+			for _, buffered := range r.buffered {
+				if err := mergeUpdate(&next, r.witnesses, buffered); err != nil {
+					return err
+				}
+			}
+			r.scene = next
+			r.snapshot.Buffered = len(r.buffered)
+			r.buffered, r.bufferSize = nil, 0
+			r.ready, r.localOnly = true, false
+			r.snapshot.Source, r.snapshot.State = "scene_init", "ready"
 		}
+	case "SCENE_UPDATE":
+		if !r.ready {
+			if len(r.buffered) >= 32 || r.bufferSize+size > 8<<20 {
+				return failure("LIMIT_EXCEEDED")
+			}
+			r.buffered = append(r.buffered, frame)
+			r.bufferSize += size
+		} else if err := mergeUpdate(&r.scene, r.witnesses, frame); err != nil {
+			return err
+		}
+	case "JOIN_ANSWERED", "MOUSE_LOCATION", "IDLE_STATUS", "USER_VISIBLE_SCENE_BOUNDS":
+		return nil
+	default:
+		return failure("UNSUPPORTED_SCENE_FORMAT")
 	}
 	r.snapshot.Revision++
 	return nil
@@ -273,8 +283,12 @@ func mergeUpdate(s *scene, witnesses map[string]witness, frame sceneFrame) error
 	}
 	if frame.Payload.SocketID != "" {
 		now := time.Now().UTC()
+		live := byID(s.elements)
 		for _, e := range frame.Payload.Elements {
-			witnesses[id(e)] = witness{token(e), frame.Payload.SocketID, now}
+			received := token(e)
+			if received == token(live[id(e)]) {
+				witnesses[id(e)] = witness{received, frame.Payload.SocketID, now}
+			}
 		}
 	}
 	return nil

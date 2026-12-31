@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -29,7 +30,7 @@ const helpText = `excalidraw-cli keeps an independent native room session for ea
   excalidraw-cli COMMAND --socket PATH [--input FILE]
 
 Use --invite - for a secret on stdin. Session socket directories must be private.
-Commands: status, members, watch, inspect, preview, commit, readback, export,
+Commands: status, members, watch, inspect, query, draw, preview, commit, readback, export,
           reconnect, leave. JSON input defaults to stdin where required.
 Watch accepts --after REVISION. Use leave --allow-last-copy to leave a sole replica.
 `
@@ -76,7 +77,7 @@ func execute(ctx context.Context, args []string) int {
 	}
 	req := request{Command: args[0], After: *after, AllowLast: *allowLast}
 	switch req.Command {
-	case "preview", "commit", "readback":
+	case "preview", "draw", "query", "commit", "readback":
 		reader := io.Reader(os.Stdin)
 		if *input != "-" {
 			file, err := os.Open(*input)
@@ -232,6 +233,8 @@ func serve(parent context.Context, args []string) int {
 
 func (s *service) handle(ctx context.Context, req request) response {
 	switch req.Command {
+	case "draw":
+		return s.draw(ctx, req)
 	case "preview", "commit":
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -240,6 +243,26 @@ func (s *service) handle(ctx context.Context, req request) response {
 		var sent agentroom.Outcome
 		if json.Unmarshal(req.Input, &sent) != nil {
 			return response{Code: "INVALID_INPUT"}
+		}
+		if sent.Operation == "" {
+			var envelope struct {
+				Data agentroom.Outcome `json:"data"`
+			}
+			if json.Unmarshal(req.Input, &envelope) != nil || envelope.Data.Operation == "" {
+				return response{Code: "INVALID_INPUT"}
+			}
+			sent = envelope.Data
+		}
+		if journalID.MatchString(sent.Operation) {
+			record := filepath.Join(s.journal, sent.Operation+".json")
+			if file, err := os.Open(record); err == nil {
+				defer file.Close()
+				var previous agentroom.Outcome
+				if readJSON(file, &previous) == nil && previous.Sender == sent.Sender && previous.RoomTag == sent.RoomTag {
+					result := agentroom.Outcome{Code: "UNCONFIRMED", Operation: sent.Operation, Gap: "The submitting session cannot verify its own operation."}
+					return response{Code: result.Code, Data: result}
+				}
+			}
 		}
 		result, err := s.session.Readback(ctx, sent)
 		if err != nil {
@@ -273,7 +296,9 @@ func (s *service) handle(ctx context.Context, req request) response {
 	case "members":
 		return response{Code: "OK", Data: map[string]any{"connection": status.Connection, "members": status.Members, "state": status.State}}
 	case "inspect":
-		return response{Code: "OK", Data: map[string]any{"snapshot": status, "dependencies": status.Tokens()}}
+		return queryScene(status, json.RawMessage("{}"))
+	case "query":
+		return queryScene(status, req.Input)
 	case "export":
 		return response{Code: "OK", Data: map[string]any{"type": "excalidraw", "version": 2, "elements": status.Elements, "appState": map[string]any{}, "files": map[string]any{}}}
 	case "status":
@@ -303,7 +328,10 @@ func (s *service) write(ctx context.Context, req request) response {
 		if readJSON(file, &result) != nil {
 			return response{Code: "UNCONFIRMED", Message: "Operation journal entry is incomplete."}
 		}
-		return response{Code: result.Code, Message: "Returning the previous operation record.", Data: result}
+		if result.RoomTag != s.session.RoomTag() {
+			return response{Code: "CONFLICT", Message: "This operation ID belongs to a different room in this journal."}
+		}
+		return response{Code: result.Code, Message: "Returning the previous operation record. This command sent no frames.", Data: result}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return response{Code: "JOURNAL_UNAVAILABLE"}
 	}
@@ -316,6 +344,9 @@ func (s *service) write(ctx context.Context, req request) response {
 			if _, exists := s.plans[draft.Operation]; !exists {
 				return response{Code: "PLAN_LIMIT"}
 			}
+		}
+		if previous, exists := s.plans[draft.Operation]; exists && !reflect.DeepEqual(previous, plan) {
+			return response{Code: "CONFLICT", Message: "The operation ID already names a different preview. Use a new operation ID."}
 		}
 		s.plans[draft.Operation] = plan
 		return response{Code: "OK", Data: plan}

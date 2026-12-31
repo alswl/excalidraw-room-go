@@ -193,7 +193,7 @@ func (p legacyOrderedParser) NewDecoder() socketparser.Decoder {
 		packet := args[0].(*socketparser.Packet)
 		if data, ok := packet.Data.([]any); packet.Nsp == "/" && ok && len(data) != 0 &&
 			(packet.Type == socketparser.EVENT || packet.Type == socketparser.BINARY_EVENT) {
-			if name, ok := data[0].(string); ok && (name == "client-broadcast" || name == "first-in-room" || name == "room-user-change" || name == "new-user") {
+			if name, ok := data[0].(string); ok && (name == "client-broadcast" || name == "client-broadcast-v2" || name == "first-in-room" || name == "room-user-change" || name == "new-user") {
 				p.event(name, data[1:])
 				return
 			}
