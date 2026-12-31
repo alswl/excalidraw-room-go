@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -100,6 +101,7 @@ type sceneFrame struct {
 		SocketID string          `json:"socketId,omitempty"`
 		Patches  json.RawMessage `json:"patches,omitempty"`
 	} `json:"payload"`
+	receipt string
 }
 
 func openFrame(aead cipher.AEAD, args []any) (sceneFrame, int, error) {
@@ -125,6 +127,9 @@ func openFrame(aead cipher.AEAD, args []any) (sceneFrame, int, error) {
 		}
 		if err := validateElements(frame.Payload.Elements); err != nil {
 			return frame, 0, err
+		}
+		if frame.Type == "SCENE_INIT" {
+			frame.receipt = frameReceipt(iv.Bytes(), data.Bytes())
 		}
 	}
 	return frame, len(decoded), nil
@@ -345,23 +350,35 @@ func startConnection(parent context.Context, endpoint, room string) (*legacyConn
 
 func (c *legacyConnection) close() { c.cancel(); c.socket.Disconnect() }
 
-func (c *legacyConnection) broadcast(aead cipher.AEAD, recipient, kind, sender string, elements []Element) error {
+func (c *legacyConnection) broadcast(aead cipher.AEAD, recipient, kind, sender string, elements []Element) (string, error) {
 	frame := sceneFrame{Type: kind}
 	frame.Payload.Elements = elements
 	frame.Payload.SocketID = sender
 	data, err := json.Marshal(frame)
 	if err != nil || len(data)+aead.Overhead() > legacyFrameLimit {
-		return failure("LIMIT_EXCEEDED")
+		return "", failure("LIMIT_EXCEEDED")
 	}
 	iv := make([]byte, aead.NonceSize())
 	rand.Read(iv)
 	if !c.socket.Connected() {
-		return failure("DISCONNECTED")
+		return "", failure("DISCONNECTED")
 	}
-	if err := c.socket.Emit("server-broadcast", recipient, types.NewBytesBuffer(aead.Seal(nil, iv, data, nil)), types.NewBytesBuffer(iv)); err != nil {
-		return failure("DISCONNECTED")
+	sealed := aead.Seal(nil, iv, data, nil)
+	var receipt string
+	if kind == "SCENE_INIT" {
+		receipt = frameReceipt(iv, sealed)
 	}
-	return nil
+	if err := c.socket.Emit("server-broadcast", recipient, types.NewBytesBuffer(sealed), types.NewBytesBuffer(iv)); err != nil {
+		return "", failure("DISCONNECTED")
+	}
+	return receipt, nil
+}
+
+func frameReceipt(iv, sealed []byte) string {
+	hash := sha256.New()
+	_, _ = hash.Write(iv)
+	_, _ = hash.Write(sealed)
+	return hex.EncodeToString(hash.Sum(nil))
 }
 
 type failure string

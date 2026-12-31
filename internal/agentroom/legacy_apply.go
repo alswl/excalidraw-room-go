@@ -286,7 +286,8 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 		patch := make([]Element, 0, len(plan.Changes))
 		inverse := make([]Edit, 0, len(plan.Changes))
 		wire := byID(r.wire)
-		now := time.Now().UnixMilli()
+		submittedAt := time.Now().UTC()
+		now := submittedAt.UnixMilli()
 		for _, change := range plan.Changes {
 			next := maps.Clone(current[change.ID])
 			var expected Element
@@ -369,6 +370,7 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 		}
 
 		broadcast := !r.localOnly || len(r.snapshot.Members) > 1
+		result.SubmittedAt = &submittedAt
 		if broadcast {
 			result.Frames = 1
 			result.Gap = "Verify the native update on a separate connection."
@@ -388,7 +390,7 @@ func (s *Session) Commit(ctx context.Context, plan Plan, reserve func(Outcome) e
 			return err
 		}
 		if broadcast {
-			if err := r.native.broadcast(s.invite.aead, s.invite.room, "SCENE_UPDATE", result.Sender, patch); err != nil {
+			if _, err := r.native.broadcast(s.invite.aead, s.invite.room, "SCENE_UPDATE", result.Sender, patch); err != nil {
 				result.Gap = "Send failed. Reconcile the operation before further edits."
 				s.stop(r, err)
 				return nil

@@ -35,6 +35,8 @@ changes when agreeing on the edit.
    the outcome requires separate readback. Share the result JSON with another
    participant so they can pass it to `readback --input FILE` through their
    own live connection.
+   If the commit reply was lost, recover the original ID with `commit`.
+   Keep the original frame count separate from the recovery's zero new frames.
    Record the affected IDs, per-item evidence and time of observation.
 5. After exit 5 (`CONFLICT`) or an uncertain or partial result, reread the
    affected objects and compare each intended field. Reconnect when the live
@@ -60,6 +62,12 @@ the peer's private live socket as `observer_socket`. Use the operation as a
 verified baseline after the peer observes it. If an old position
 declaration returns `NOOP` with preserved fields, report the retained human
 position. Keep the same operation ID when checking an uncertain result.
+An observed write can still leave `semantic_satisfied: false` when the room
+preserves a field that differs from the intent.
+
+When the observer received its initial scene from a known separate local CLI,
+explicitly name that source with `initial_source_socket` to request read-only
+handoff evidence. Follow the [local handoff example](../../docs/agent-cli-core.md#verify-an-initial-scene-through-a-named-local-source).
 
 When seeding a new room with embedded images, configure both participants
 with the existing self-hosted HTTP storage API via `--storage-url`. Keep

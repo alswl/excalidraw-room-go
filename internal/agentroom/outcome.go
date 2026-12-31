@@ -28,12 +28,16 @@ type Outcome struct {
 	Sender            string             `json:"sender,omitempty"`
 	RoomTag           string             `json:"room_tag,omitempty"`
 	Observer          string             `json:"observer,omitempty"`
+	InitialEvidence   *InitialReceipt    `json:"initial_evidence,omitempty"`
 	Effects           []Effect           `json:"effects,omitempty"`
 	Items             []ItemObservation  `json:"items,omitempty"`
 	Conflicts         []string           `json:"conflict_ids,omitempty"`
 	Frames            int                `json:"write_frames"`
+	OriginalFrames    *int               `json:"original_write_frames,omitempty"`
+	SubmittedAt       *time.Time         `json:"submitted_at,omitempty"`
 	Gap               string             `json:"gap,omitempty"`
 	IntentIDs         map[string]string  `json:"intent_ids,omitempty"`
+	IntentTargets     map[string]Element `json:"intent_targets,omitempty"`
 	VerifiedBaseline  map[string]Element `json:"verified_baseline,omitempty"`
 	Preserved         []IntentDifference `json:"preserved,omitempty"`
 	ModelCalls        int                `json:"model_calls"`
@@ -47,7 +51,21 @@ type Outcome struct {
 const localCommitGap = "Local scene changed. Export before leaving or keep this replica online."
 
 func (o Outcome) IsLocalEdit() bool {
-	return o.Frames == 0 && len(o.Effects) > 0 && (o.LocalApplied || o.Gap == localCommitGap)
+	return o.submittedFrames() == 0 && len(o.Effects) > 0 && (o.LocalApplied || o.Gap == localCommitGap)
+}
+
+func (o Outcome) submittedFrames() int {
+	if o.OriginalFrames != nil {
+		return *o.OriginalFrames
+	}
+	return o.Frames
+}
+
+func (o Outcome) Recovered() Outcome {
+	original := o.submittedFrames()
+	o.OriginalFrames = &original
+	o.Frames = 0
+	return o
 }
 
 func (o Outcome) LocalIntentFields(key string) Element { return intentFields(o.localScene, key) }
@@ -84,22 +102,23 @@ func (o Outcome) RecoverLocalIntentFields(snapshot Snapshot, key string, baselin
 	return fields
 }
 
-func (s *Session) Readback(ctx context.Context, sent Outcome) (Outcome, error) {
+func (s *Session) Readback(ctx context.Context, sent Outcome, initial *InitialReceipt) (Outcome, error) {
 	result := Outcome{Code: "UNCONFIRMED", Operation: sent.Operation, Sender: sent.Sender, RoomTag: sent.RoomTag}
 	err := s.call(ctx, func(r *replica) error {
 		result.Observer = r.snapshot.Connection
 		if sent.RoomTag != roomTag(s.invite.room) || !operationPattern.MatchString(sent.Operation) ||
-			len(sent.Effects) == 0 || sent.Sender == "" || sent.Frames != 1 && !sent.IsLocalEdit() {
+			len(sent.Effects) == 0 || sent.Sender == "" || sent.submittedFrames() != 1 && !sent.IsLocalEdit() {
 			result.Gap = "No attributable native update."
 			return nil
 		}
-		if !r.ready || result.Observer == "" || result.Observer == sent.Sender {
+		if !r.ready || result.Observer == "" || r.connections[sent.Sender] || result.Observer == sent.Sender {
 			result.Gap = "A separate online replica is required."
 			return nil
 		}
 		all, satisfied := true, true
 		current := byID(r.elements)
 		wire := byID(r.wire)
+		initialProof := initial != nil && initial.proves(r, sent)
 		for _, expected := range sent.Effects {
 			actual := current[expected.ID]
 			row := ItemObservation{ID: expected.ID, Expected: expected.Fields}
@@ -116,19 +135,27 @@ func (s *Session) Readback(ctx context.Context, sent Outcome) (Outcome, error) {
 				}
 				row.ObservedToken = token(wire[expected.ID])
 				w := r.witnesses[expected.ID]
-				row.Independent = sent.Frames == 1 && row.Satisfied && row.ObservedToken == expected.Token &&
-					w.sender == sent.Sender && w.token == expected.Token
+				direct := sent.submittedFrames() == 1 && w.sender == sent.Sender && w.token == expected.Token
+				row.Independent = row.Satisfied && row.ObservedToken == expected.Token && (direct || initialProof)
 				if row.Independent {
-					row.At = &w.at
+					if direct {
+						row.At = &w.at
+					} else {
+						row.At = &initial.ReadAt
+						evidence := *initial
+						evidence.Frame = ""
+						result.InitialEvidence = &evidence
+					}
 				} else {
-					row.Gap = "No matching update from the submitting connection."
+					row.Gap = "No matching independent update or initial-scene proof."
 				}
 			}
 			all = all && row.Independent
 			satisfied = satisfied && row.Satisfied
 			result.Items = append(result.Items, row)
 		}
-		result.SemanticSatisfied = &satisfied
+		semantic := satisfiesIntent(current, sent, satisfied)
+		result.SemanticSatisfied = &semantic
 		if all {
 			result.Code = "OBSERVED"
 			if len(sent.IntentIDs) > 0 {
@@ -148,4 +175,24 @@ func (s *Session) Readback(ctx context.Context, sent Outcome) (Outcome, error) {
 		return nil
 	})
 	return result, err
+}
+
+func satisfiesIntent(current map[string]Element, sent Outcome, effectsSatisfied bool) bool {
+	if len(sent.IntentTargets) == 0 {
+		for _, preserved := range sent.Preserved {
+			if !matchesField(preserved.Field, intentFields(current, preserved.ID)[preserved.Field], preserved.Desired) {
+				return false
+			}
+		}
+		return effectsSatisfied
+	}
+	for key, desired := range sent.IntentTargets {
+		actual := intentFields(current, key)
+		for name, value := range desired {
+			if !matchesField(name, actual[name], value) {
+				return false
+			}
+		}
+	}
+	return true
 }

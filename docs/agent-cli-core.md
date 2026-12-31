@@ -117,12 +117,38 @@ last known complete replica. Membership alone does not establish a second
 complete copy. `leave` requires `--allow-last-copy` when the CLI cannot verify
 that another connected participant holds the current complete scene.
 A journal entry is scoped to its local session
-directory. Repeating a submitted operation ID returns the historical record
-without sending a new frame. A peer retains a direct update witness across
+directory. After a lost commit reply, run `commit` with the original operation
+ID to recover its journaled result. The recovered result reports
+`write_frames: 0` and preserves the original count in
+`original_write_frames`. Pass it to `readback` for independent evidence.
+Use a new operation ID for a different preview. A peer retains a direct update witness across
 reconnect when that revision was still current. Readback then checks the
 matching native version, nonce and fields in the freshly synchronized scene.
 An unattributed initial snapshot can show semantic satisfaction and leaves
 independent observation uncertain.
+
+### Verify an initial scene through a named local source
+
+An observer with no direct update witness can ask the separate CLI that
+served its current initial scene for a read-only handoff proof. Explicitly
+choose the source's private local socket. For a commit result saved in
+`result.json`, pass the envelope below to the observer.
+
+```sh
+jq --arg source "$work/c.sock" '{data:.data,initial_source_socket:$source}' result.json |
+  "$work/cli" readback --socket "$work/b.sock"
+```
+
+For a managed intent, pass `initial_source_socket` alongside the existing
+`operation_id` and `observer_socket` in the `verify` request on the
+submitting CLI. The named source checks the exact initial frame, target
+connection, full-scene digest and send time against the observer's accepted
+frame and read time. The observer also checks the affected native revisions
+and fields. Receipts expire after two minutes or when the accepted scene
+no longer matches the current complete scene. A sender-served,
+unattributed, expired or mismatched scene leaves readback `UNCONFIRMED`.
+This proof uses only private local sockets and leaves the native room
+messages unchanged.
 
 ## Two-CLI self-test and browser rerun
 
@@ -577,6 +603,22 @@ seed verification. The receiver accepts the initial scene during the
 outage, and export reports unavailable bytes. A separate delayed join
 keeps the sender's last-copy guard active until there is evidence that
 the other participant holds the complete scene.
+
+### Reproduce local handoff and operation recovery
+
+```sh
+ASDF_GOLANG_VERSION=1.26.11 GOTOOLCHAIN=local GOPROXY=off \
+  go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
+  -run '^TestNative(LocalInitialProof|LocalInitialIntent|InitialReceiptChecks|LostCommitReply|CommitReplyUnavailable|ReusedOperationID|IntentSemanticReadback)$'
+```
+
+The handoff tests verify a write through a separate local source, including
+an intent originally applied with zero write frames. They reject sender
+echo, outdated receipts and changes to the full scene after handoff.
+The commit tests discard the local reply and recover the original result
+without adding a write frame. A different preview using a consumed ID is
+rejected. An observed label change can report `semantic_satisfied: false`
+when the same intent requested a position that the CLI preserved.
 
 ## Optional arrow-label selection
 

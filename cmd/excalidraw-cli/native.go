@@ -77,6 +77,11 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return response{Code: "JOURNAL_UNAVAILABLE"}
 	}
+	if _, err := os.Stat(filepath.Join(s.journal, draft.Operation+".json.storage")); err == nil {
+		return conflictIntent("Operation ID already belongs to a storage attempt.")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return response{Code: "JOURNAL_UNAVAILABLE"}
+	}
 	if req.Command != "edit" {
 		if _, exists, err := s.loadNativeMove(draft.Operation); err != nil {
 			return response{Code: "JOURNAL_UNAVAILABLE"}
@@ -103,19 +108,32 @@ func (s *service) nativePreview(ctx context.Context, req request) response {
 }
 
 func (s *service) ownedOutcome(operation string) (agentroom.Outcome, bool) {
+	outcome, exists, err := s.submittedOutcome(operation)
+	return outcome, exists && err == nil
+}
+
+func (s *service) submittedOutcome(operation string) (agentroom.Outcome, bool, error) {
 	var outcome agentroom.Outcome
 	file, err := os.Open(filepath.Join(s.journal, operation+".json"))
 	if err == nil {
 		defer func() { _ = file.Close() }()
-		ok := readJSON(file, &outcome) == nil && outcome.Operation == operation && outcome.RoomTag == s.session.RoomTag()
-		return outcome, ok
+		if err := readJSON(file, &outcome); err != nil {
+			return outcome, false, err
+		}
+		if outcome.Operation != operation {
+			return outcome, false, errors.New("operation journal ID mismatch")
+		}
+		return outcome, outcome.RoomTag == s.session.RoomTag(), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return outcome, false, err
 	}
 	state, err := s.loadIntents()
 	if err != nil {
-		return outcome, false
+		return outcome, false, err
 	}
 	op, ok := state.Operations[operation]
-	return op.Result, ok && op.Result.RoomTag == s.session.RoomTag()
+	return op.Result, ok && op.Result.RoomTag == s.session.RoomTag(), nil
 }
 
 type resolvedNativeMove struct {

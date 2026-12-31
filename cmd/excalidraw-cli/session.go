@@ -22,6 +22,8 @@ import (
 
 const commandTimeout = 10 * time.Second
 
+var errLocalReply = errors.New("no valid reply from the local session")
+
 const helpText = `excalidraw-cli keeps an independent native room session for each participant.
 
   excalidraw-cli --version
@@ -122,6 +124,9 @@ func execute(ctx context.Context, args []string) int {
 	}
 	raw, err := exchangeLocal(ctx, *socket, req)
 	if err != nil {
+		if req.Command == "commit" && errors.Is(err, errLocalReply) {
+			return unconfirmedCommitReply(req.Input)
+		}
 		return writeLocalError(os.Stderr, err.Error())
 	}
 	var result struct {
@@ -129,7 +134,10 @@ func execute(ctx context.Context, args []string) int {
 		Data json.RawMessage `json:"data"`
 	}
 	if json.Unmarshal(raw, &result) != nil || result.Code == "" {
-		return writeLocalError(os.Stderr, "No valid reply from the local session.")
+		if req.Command == "commit" {
+			return unconfirmedCommitReply(req.Input)
+		}
+		return writeLocalError(os.Stderr, errLocalReply.Error())
 	}
 	if req.Command == "export" && *out != "" {
 		if result.Code == "OK" {
@@ -163,16 +171,28 @@ func exchangeLocal(ctx context.Context, path string, req request) (json.RawMessa
 	}
 	_ = connection.SetDeadline(deadline)
 	if err := json.NewEncoder(connection).Encode(req); err != nil {
-		return nil, errors.New("could not send the local command")
+		return nil, errLocalReply
 	}
 	if err := connection.(*net.UnixConn).CloseWrite(); err != nil {
-		return nil, errors.New("could not send the local command")
+		return nil, errLocalReply
 	}
 	var raw json.RawMessage
 	if readJSON(connection, &raw) != nil {
-		return nil, errors.New("no valid reply from the local session")
+		return nil, errLocalReply
 	}
 	return raw, nil
+}
+
+func unconfirmedCommitReply(raw json.RawMessage) int {
+	var input struct {
+		Operation string `json:"operation_id"`
+	}
+	if exactJSON(raw, &input) != nil || !journalID.MatchString(input.Operation) {
+		return writeLocalError(os.Stderr, errLocalReply.Error())
+	}
+	const message = "The local commit reply was lost. Recover the original operation ID or independently reread before making a new edit."
+	return writeResponse(os.Stdout, response{Code: "UNCONFIRMED", Message: message,
+		Data: map[string]string{"operation_id": input.Operation}})
 }
 
 func serve(parent context.Context, args []string) int {
@@ -318,44 +338,9 @@ func (s *service) handle(ctx context.Context, req request) response {
 			return s.write(ctx, req)
 		}
 	case "readback":
-		var sent agentroom.Outcome
-		if json.Unmarshal(req.Input, &sent) != nil {
-			return response{Code: "INVALID_INPUT"}
-		}
-		if sent.Operation == "" {
-			var envelope struct {
-				Data agentroom.Outcome `json:"data"`
-			}
-			if json.Unmarshal(req.Input, &envelope) != nil || envelope.Data.Operation == "" {
-				return response{Code: "INVALID_INPUT"}
-			}
-			sent = envelope.Data
-		}
-		if journalID.MatchString(sent.Operation) {
-			record := filepath.Join(s.journal, sent.Operation+".json")
-			if file, err := os.Open(record); err == nil {
-				defer func() { _ = file.Close() }()
-				var previous agentroom.Outcome
-				if readJSON(file, &previous) == nil && previous.Sender == sent.Sender && previous.RoomTag == sent.RoomTag {
-					result := agentroom.Outcome{Code: "UNCONFIRMED", Operation: sent.Operation, Gap: "The submitting session cannot verify its own operation."}
-					return response{Code: result.Code, Data: result}
-				}
-			}
-		}
-		if len(sent.IntentIDs) > 0 {
-			store, err := s.loadIntents()
-			if err != nil {
-				return response{Code: "JOURNAL_UNAVAILABLE"}
-			}
-			if own, ok := store.Operations[sent.Operation]; ok && own.Result.Sender == sent.Sender && own.Result.RoomTag == sent.RoomTag {
-				return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: sent.Operation, Gap: "The submitting session cannot verify its own operation."}}
-			}
-		}
-		result, err := s.session.Readback(ctx, sent)
-		if err != nil {
-			return responseError(err)
-		}
-		return response{Code: result.Code, Data: result}
+		return s.readback(ctx, req.Input)
+	case "initial-handoff-proof":
+		return s.initialHandoffProof(ctx, req.Input)
 	case "asset":
 		var assetRequest struct {
 			ID string `json:"file_id"`
@@ -428,7 +413,18 @@ var journalID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 
 func (s *service) write(ctx context.Context, req request) response {
 	var draft agentroom.Draft
-	if json.Unmarshal(req.Input, &draft) != nil || !journalID.MatchString(draft.Operation) {
+	if req.Command == "commit" {
+		var input struct {
+			Operation string `json:"operation_id"`
+		}
+		if exactJSON(req.Input, &input) != nil {
+			return response{Code: "INVALID_INPUT", Message: "Commit accepts only a previewed operation ID."}
+		}
+		draft.Operation = input.Operation
+	} else if json.Unmarshal(req.Input, &draft) != nil {
+		return response{Code: "INVALID_INPUT"}
+	}
+	if !journalID.MatchString(draft.Operation) {
 		return response{Code: "INVALID_INPUT"}
 	}
 	intentResult, handled := s.intentWrite(ctx, req.Command, draft)
@@ -438,6 +434,9 @@ func (s *service) write(ctx context.Context, req request) response {
 	record := filepath.Join(s.journal, draft.Operation+".json")
 	if file, err := os.Open(record); err == nil {
 		defer func() { _ = file.Close() }()
+		if req.Command != "commit" {
+			return conflictIntent("This operation ID already has a submission record.")
+		}
 		var result agentroom.Outcome
 		if readJSON(file, &result) != nil {
 			return response{Code: "UNCONFIRMED", Message: "Operation journal entry is incomplete."}
@@ -445,12 +444,15 @@ func (s *service) write(ctx context.Context, req request) response {
 		if result.RoomTag != s.session.RoomTag() {
 			return response{Code: "CONFLICT", Message: "This operation ID belongs to a different room in this journal."}
 		}
-		return response{Code: result.Code, Message: "Returning the previous operation record. This command sent no frames.", Data: result}
+		return recoveredOperation(result)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return response{Code: "JOURNAL_UNAVAILABLE"}
 	}
 	attempt := record + ".storage"
 	if _, err := os.Stat(attempt); err == nil {
+		if req.Command != "commit" {
+			return conflictIntent("This operation ID already belongs to a storage attempt.")
+		}
 		return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: draft.Operation, Gap: "Storage was already attempted for this operation. Reconcile its result before submitting further edits."}}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return response{Code: "JOURNAL_UNAVAILABLE"}
@@ -480,9 +482,6 @@ func (s *service) write(ctx context.Context, req request) response {
 	if req.Command == "preview" {
 		return s.stage(ctx, draft)
 	}
-	if len(draft.Edits) != 0 || len(draft.Depends) != 0 {
-		return response{Code: "INVALID_INPUT", Message: "Commit accepts only a previewed operation ID."}
-	}
 	plan, ok := s.plans[draft.Operation]
 	if !ok {
 		return response{Code: "PREVIEW_REQUIRED"}
@@ -501,21 +500,37 @@ func (s *service) write(ctx context.Context, req request) response {
 	}
 	if ready.Code != "OK" {
 		delete(s.plans, draft.Operation)
+		delete(s.selections, draft.Operation)
+		if err := saveOutcome(record, ready); err != nil {
+			return response{Code: "JOURNAL_UNAVAILABLE", Data: ready}
+		}
 		return response{Code: ready.Code, Data: ready}
 	}
+	recorded := false
 	result, err := s.session.Commit(ctx, plan, func(outcome agentroom.Outcome) error {
-		data, err := json.Marshal(outcome)
-		if err != nil {
-			return err
-		}
-		return privateWrite(record, data)
+		err := saveOutcome(record, outcome)
+		recorded = err == nil
+		return err
 	})
 	delete(s.plans, draft.Operation)
 	delete(s.selections, draft.Operation)
 	if err != nil {
 		return response{Code: agentroom.Code(err), Data: result}
 	}
+	if !recorded {
+		if err := saveOutcome(record, result); err != nil {
+			return response{Code: "JOURNAL_UNAVAILABLE", Data: result}
+		}
+	}
 	return response{Code: result.Code, Data: result}
+}
+
+func saveOutcome(path string, outcome agentroom.Outcome) error {
+	payload, err := json.Marshal(outcome)
+	if err != nil {
+		return err
+	}
+	return privateWrite(path, payload)
 }
 
 func privateDirectory(path string) bool {

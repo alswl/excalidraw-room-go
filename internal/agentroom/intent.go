@@ -26,11 +26,12 @@ type IntentNode struct {
 }
 
 type IntentRecord struct {
-	Native   string  `json:"native_id"`
-	Baseline Element `json:"verified_baseline,omitempty"`
-	Local    Element `json:"local_baseline,omitempty"`
-	Last     Element `json:"last_declaration,omitempty"`
-	Pending  string  `json:"pending_operation,omitempty"`
+	Native         string  `json:"native_id"`
+	Baseline       Element `json:"verified_baseline,omitempty"`
+	Local          Element `json:"local_baseline,omitempty"`
+	LocalOperation string  `json:"local_operation,omitempty"`
+	Last           Element `json:"last_declaration,omitempty"`
+	Pending        string  `json:"pending_operation,omitempty"`
 }
 
 func (r IntentRecord) comparisonBaseline() Element {
@@ -54,6 +55,7 @@ type IntentDifference struct {
 type IntentPreview struct {
 	Draft      Draft                   `json:"draft"`
 	Identities map[string]string       `json:"identities"`
+	Targets    map[string]Element      `json:"-"`
 	Next       map[string]IntentRecord `json:"next"`
 	Conflicts  []IntentDifference      `json:"field_conflicts,omitempty"`
 	Preserved  []IntentDifference      `json:"preserved,omitempty"`
@@ -128,7 +130,7 @@ func (intent Intent) Resolve(snapshot Snapshot, records map[string]IntentRecord)
 func (intent Intent) Prepare(snapshot Snapshot, room string, records map[string]IntentRecord) (IntentPreview, error) {
 	preview := IntentPreview{
 		Draft:      Draft{Operation: intent.Operation, Depends: make(map[string]string), intent: true},
-		Identities: make(map[string]string), Next: make(map[string]IntentRecord),
+		Identities: make(map[string]string), Next: make(map[string]IntentRecord), Targets: make(map[string]Element),
 	}
 	if snapshot.State != "ready" {
 		return preview, failure("UNSYNCED")
@@ -149,6 +151,7 @@ func (intent Intent) Prepare(snapshot Snapshot, room string, records map[string]
 		key := intentNativeID(room, intent.Drawing, item.ID)
 		preview.Identities[item.ID] = key
 		desired := item.fields()
+		preview.Targets[key] = desired
 		if len(desired) == 0 || (item.Label != nil && !validLabel(*item.Label)) {
 			return preview, failure("INVALID_INTENT")
 		}

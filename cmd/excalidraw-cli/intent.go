@@ -126,7 +126,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 		if op.Result.RoomTag != s.session.RoomTag() || !reflect.DeepEqual(op.Input, wanted) {
 			return conflictIntent("Operation ID already names a different intent.")
 		}
-		return response{Code: op.Result.Code, Data: op.Result, Message: "Returning the previous operation record. This command sent no frames."}
+		return recoveredOperation(op.Result)
 	}
 	if staged, ok := s.intentPlans[wanted.Operation]; ok {
 		if !reflect.DeepEqual(staged.Input, wanted) {
@@ -155,6 +155,12 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 		}
 		return conflictIntent("Operation ID belongs to a drawing command.")
 	}
+	if _, err := os.Stat(filepath.Join(s.journal, wanted.Operation+".json.storage")); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return conflictIntent("Operation ID already belongs to a storage attempt.")
+		}
+		return response{Code: "JOURNAL_UNAVAILABLE"}
+	}
 	if len(s.intentPlans)+len(s.plans) >= 128 {
 		return response{Code: "PLAN_LIMIT"}
 	}
@@ -174,7 +180,7 @@ func (s *service) previewIntent(ctx context.Context, input json.RawMessage) resp
 		op, exists := state.Operations[record.Pending]
 		if exists && op.Result.RoomTag == room && op.Result.IntentIDs[logical] == record.Native {
 			if fields := op.Result.RecoverLocalIntentFields(snapshot, record.Native, record.Baseline); fields != nil {
-				record.Local, record.Pending = fields, ""
+				record.Local, record.LocalOperation, record.Pending = fields, record.Pending, ""
 				records[logical] = record
 			}
 		}
@@ -236,7 +242,7 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 		if command != "commit" || len(draft.Edits) != 0 || len(draft.Depends) != 0 || op.Result.RoomTag != s.session.RoomTag() {
 			return conflictIntent("Operation ID already belongs to an intent."), true
 		}
-		return response{Code: op.Result.Code, Data: op.Result, Message: "Returning the previous operation record. This command sent no frames."}, true
+		return recoveredOperation(op.Result), true
 	}
 	staged, ok := s.intentPlans[draft.Operation]
 	if !ok {
@@ -253,6 +259,7 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 	reserveFailed := false
 	addMetadata := func(outcome agentroom.Outcome) agentroom.Outcome {
 		outcome.IntentIDs = staged.Preview.Identities
+		outcome.IntentTargets = staged.Preview.Targets
 		outcome.Preserved = staged.Preview.Preserved
 		if outcome.Code == "NOOP" || outcome.LocalApplied {
 			satisfied := len(outcome.Preserved) == 0
@@ -282,6 +289,7 @@ func (s *service) intentWrite(ctx context.Context, command string, draft agentro
 					return errors.New("missing local intent fields")
 				}
 				value.Pending = ""
+				value.LocalOperation = outcome.Operation
 			} else if len(outcome.Effects) != 0 {
 				value.Pending = outcome.Operation
 			}
@@ -331,6 +339,7 @@ func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) respo
 	var req struct {
 		Operation string `json:"operation_id"`
 		Peer      string `json:"observer_socket"`
+		Source    string `json:"initial_source_socket,omitempty"`
 	}
 	if exactJSON(input, &req) != nil || !journalID.MatchString(req.Operation) || req.Peer == "" {
 		return response{Code: "INVALID_INPUT"}
@@ -349,7 +358,7 @@ func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) respo
 	if len(op.Result.Effects) == 0 || op.Result.Frames != 1 && !op.Result.IsLocalEdit() {
 		return response{Code: "UNCONFIRMED", Data: agentroom.Outcome{Code: "UNCONFIRMED", Operation: req.Operation, Gap: "No attributable native edit batch."}}
 	}
-	data, err := json.Marshal(op.Result)
+	data, err := json.Marshal(readbackInput{Data: op.Result, Source: req.Source})
 	if err != nil {
 		return responseError(err)
 	}
@@ -372,11 +381,13 @@ func (s *service) verifyIntent(ctx context.Context, input json.RawMessage) respo
 	for logical, id := range op.Result.IntentIDs {
 		record := state.Drawings[op.Drawing][logical]
 		fields := evidence.VerifiedBaseline[logical]
-		if fields == nil || record.Native != id || record.Pending != req.Operation {
+		local := op.Result.IsLocalEdit() && record.Pending == "" && record.Local != nil &&
+			(record.LocalOperation == req.Operation || record.LocalOperation == "" && reflect.DeepEqual(record.Local, fields))
+		if fields == nil || record.Native != id || record.Pending != req.Operation && !local {
 			return conflictIntent("Intent ownership or observed dependencies changed before verification.")
 		}
 		record.Baseline = fields
-		record.Local = nil
+		record.Local, record.LocalOperation = nil, ""
 		record.Pending = ""
 		state.Drawings[op.Drawing][logical] = record
 	}

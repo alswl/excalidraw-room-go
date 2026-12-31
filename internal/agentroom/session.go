@@ -42,6 +42,9 @@ type replica struct {
 	verifiedFiles map[string]string
 	completePeer  string
 	completeScene string
+	initial       InitialReceipt
+	handoffs      map[string]InitialReceipt
+	connections   map[string]bool
 }
 
 type request struct {
@@ -95,7 +98,8 @@ func StartSessionWithStorage(ctx context.Context, endpoint string, invite Invite
 	if verified == nil {
 		verified = make(map[string]string)
 	}
-	r := &replica{create: create, witnesses: make(map[string]witness), verifiedFiles: verified}
+	r := &replica{create: create, witnesses: make(map[string]witness), verifiedFiles: verified,
+		handoffs: make(map[string]InitialReceipt), connections: make(map[string]bool)}
 	if err := r.merge(seed, nil); err != nil {
 		return nil, err
 	}
@@ -187,6 +191,9 @@ func (s *Session) handle(r *replica, event legacyEvent) {
 func (s *Session) accept(r *replica, event legacyEvent) error {
 	self := string(r.native.socket.Id())
 	r.snapshot.Connection = self
+	if self != "" {
+		r.connections[self] = true
+	}
 	switch event.name {
 	case "first-in-room":
 		if r.create {
@@ -227,9 +234,12 @@ func (s *Session) accept(r *replica, event legacyEvent) error {
 		}
 		// Handoff forwards the complete known scene and its file references.
 		// Storage availability is checked separately by asset and export.
-		if err := r.native.broadcast(s.invite.aead, recipient, "SCENE_INIT", "", r.wire); err != nil {
+		at := time.Now().UTC()
+		frame, err := r.native.broadcast(s.invite.aead, recipient, "SCENE_INIT", "", r.wire)
+		if err != nil {
 			return err
 		}
+		r.recordHandoff(InitialReceipt{Frame: frame, Scene: sceneRevision(r.wire), Source: self, Target: recipient, SentAt: at})
 		r.localOnly = false
 	case "client-broadcast-v2":
 		return failure("UNSUPPORTED_SCENE_FORMAT")
@@ -254,6 +264,10 @@ func (r *replica) acceptScene(frame sceneFrame, size int) error {
 			next := scene{}
 			if err := next.merge(frame.Payload.Elements, nil); err != nil {
 				return err
+			}
+			if frame.receipt != "" && !olderInitial(r.wire, frame.Payload.Elements) {
+				r.initial = InitialReceipt{Frame: frame.receipt, Scene: sceneRevision(frame.Payload.Elements),
+					Target: r.snapshot.Connection, ReadAt: time.Now().UTC()}
 			}
 			for _, buffered := range r.buffered {
 				if err := mergeUpdate(&next, r.witnesses, buffered); err != nil {
@@ -341,6 +355,7 @@ func (s *Session) Reconnect(ctx context.Context) error {
 		r.ready, r.localOnly, r.create = false, false, false
 		r.buffered, r.bufferSize = nil, 0
 		r.completePeer, r.completeScene = "", ""
+		r.initial = InitialReceipt{}
 		// Keep witnesses for revisions that were still current. A stale
 		// initial scene must not revive a superseded witness.
 		r.retainCurrentWitnesses()
