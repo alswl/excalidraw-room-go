@@ -6,9 +6,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/zishang520/engine.io/v2/transports"
-	"github.com/zishang520/engine.io/v2/types"
-	socketio "github.com/zishang520/socket.io/v2/socket"
+	"github.com/zishang520/socket.io/servers/engine/v3/transports"
+	socketio "github.com/zishang520/socket.io/servers/socket/v3"
+	"github.com/zishang520/socket.io/v3/pkg/types"
 )
 
 const followRoomPrefix = "follow@"
@@ -32,7 +32,7 @@ func setupSocketIO(corsOrigin string, maxHTTPBufferSize int) *socketio.Server {
 	opts := socketio.DefaultServerOptions()
 	opts.SetPath("/socket.io")
 	opts.SetServeClient(false)
-	opts.SetTransports(types.NewSet(transports.WEBSOCKET, transports.POLLING))
+	opts.SetTransports(types.NewSet[transports.TransportCtor](&transports.WebSocketBuilder{}, &transports.PollingBuilder{}))
 	opts.SetAllowUpgrades(true)
 	opts.SetAllowEIO3(true)
 	// socket.io defaults maxHttpBufferSize to 1MB; a full-scene broadcast on a

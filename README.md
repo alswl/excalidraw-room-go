@@ -33,6 +33,14 @@ The server listens on `:8080` by default.
 
 Use `.env.example` as a configuration reference.
 
+Set a specific `CORS_ORIGIN` to the browser application's origin, including its
+scheme, host, and port if non-default. For an app at
+`https://draw.example.com:8443` using a relay at `https://relay.example.com`, set
+`CORS_ORIGIN=https://draw.example.com:8443`. After the Socket.IO Go v3 upgrade,
+this setting applies to both HTTP polling and WebSocket handshakes. Check that
+the value in your existing deployment matches the origin users open in their
+browsers.
+
 ## Endpoints
 
 | Method | Path | Description |
