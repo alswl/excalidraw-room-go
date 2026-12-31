@@ -3,8 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
 )
 
 func TestRootCommand(t *testing.T) {
@@ -34,9 +39,97 @@ func TestRootCommand(t *testing.T) {
 	}
 }
 
+func TestStatusFromConfigPreservesWireEnvelope(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "n396-cli-config-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	socket := filepath.Join(dir, "status.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	if err := os.Chmod(socket, 0600); err != nil {
+		t.Fatal(err)
+	}
+	const wire = `{"code":"OK","data":{"state":"ready"}}`
+	requests := make(chan common.Request, 1)
+	go func() {
+		conn, err := listener.AcceptUnix()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		var req common.Request
+		if common.ReadJSON(conn, &req) == nil {
+			requests <- req
+			_, _ = conn.Write([]byte(wire))
+		}
+	}()
+	config := filepath.Join(dir, "defaults.yaml")
+	if err := os.WriteFile(config, []byte("socket: "+socket+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXCALIDRAW_CLI_SOCKET", "")
+	if err := os.Unsetenv("EXCALIDRAW_CLI_SOCKET"); err != nil {
+		t.Fatal(err)
+	}
+	root := newRoot()
+	root.SetArgs([]string{"status", "--config", config, "--json"})
+	var out, stderr bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&stderr)
+	if code := executeCommand(context.Background(), root); code != 0 || out.String() != wire+"\n" || stderr.Len() != 0 {
+		t.Fatalf("exit %d stdout %q stderr %q", code, out.String(), stderr.String())
+	}
+	if req := <-requests; req.Command != "status" || req.Selection != (common.SelectionFlags{}) {
+		t.Fatalf("unexpected local request: %+v", req)
+	}
+}
+
 func matchesOutput(output, want string) bool {
 	if want == "" {
 		return output == ""
 	}
 	return strings.Contains(output, want)
+}
+
+func TestExportOutputModes(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("EXCALIDRAW_CLI_CONFIG", "")
+	drawing := `{"type":"excalidraw","elements":[]}`
+	for _, tc := range []struct {
+		name, want string
+		args       []string
+	}{
+		{"pipeline JSON", `"preview":true`, []string{"--dry-run"}},
+		{"explicit JSON", `"preview":true`, []string{"--json", "--preview"}},
+		{"plain", "OK\n", []string{"--plain", "--preview"}},
+		{"streamed drawing", drawing, []string{"--stdout"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newRoot()
+			outFile := filepath.Join(t.TempDir(), "output.excalidraw")
+			args := append([]string{"export", "--input", "-"}, tc.args...)
+			if tc.name != "streamed drawing" {
+				args = append(args, "--output", outFile)
+			}
+			root.SetArgs(args)
+			root.SetIn(strings.NewReader(drawing))
+			var out, err bytes.Buffer
+			root.SetOut(&out)
+			root.SetErr(&err)
+			if code := executeCommand(context.Background(), root); code != 0 || !strings.Contains(out.String(), tc.want) || err.Len() != 0 {
+				t.Fatalf("exit %d stdout %q stderr %q", code, out.String(), err.String())
+			}
+			if tc.name == "streamed drawing" && out.String() != drawing {
+				t.Fatalf("unexpected bytes on stdout: %q", out.String())
+			}
+			if _, err := os.Stat(outFile); !os.IsNotExist(err) {
+				t.Fatalf("dry run created %s: %v", outFile, err)
+			}
+		})
+	}
 }

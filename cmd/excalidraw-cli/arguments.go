@@ -3,14 +3,28 @@ package main
 import (
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/alswl/excalidraw-room-go/pkg/cli/common"
 	"github.com/alswl/excalidraw-room-go/pkg/cli/services"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 func commandStreams(cmd *cobra.Command) common.Streams {
-	return common.Streams{In: cmd.InOrStdin(), Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
+	io := common.Streams{In: cmd.InOrStdin(), Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr(), Mode: common.JSON}
+	jsonOutput, _ := cmd.Flags().GetBool("json")
+	plainOutput, _ := cmd.Flags().GetBool("plain")
+	io.Quiet, _ = cmd.Flags().GetBool("quiet")
+	io.Verbose, _ = cmd.Flags().GetBool("verbose")
+	if plainOutput {
+		io.Mode = common.Plain
+	} else if !jsonOutput {
+		if file, ok := io.Out.(*os.File); ok && term.IsTerminal(int(file.Fd())) {
+			io.Mode = common.Human
+		}
+	}
+	return io
 }
 
 func roomCommand(name, short string, payload bool, configure func(*cobra.Command, *services.ClientOptions)) *cobra.Command {
@@ -19,7 +33,7 @@ func roomCommand(name, short string, payload bool, configure func(*cobra.Command
 	cmd.Flags().StringVar(&opts.Socket, "socket", "", "Private session socket")
 	example := "excalidraw-cli " + name + " --socket /tmp/drawing/a.sock"
 	if payload {
-		cmd.Flags().StringVar(&opts.Input, "input", "-", "JSON input file or stdin")
+		inputFlags(cmd, &opts, "JSON input file or stdin")
 		example += " --input request.json"
 	}
 	cmd.Example = "  " + example
@@ -27,13 +41,24 @@ func roomCommand(name, short string, payload bool, configure func(*cobra.Command
 		configure(cmd, &opts)
 	}
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
-		if name == "export" && ((opts.Socket != "" && cmd.Flags().Changed("input")) ||
-			(opts.Socket == "" && cmd.Flags().Changed("socket"))) {
-			return fmt.Errorf("choose either --socket for a live export or --input for a local export")
+		if name == "export" {
+			explicitSocket := cmd.Flags().Changed("socket")
+			explicitInput := cmd.Flags().Changed("input") || cmd.Flags().Changed("file")
+			if explicitSocket && (explicitInput || opts.Socket == "") {
+				return fmt.Errorf("choose either --socket for a live export or --input for a local export")
+			}
+			if explicitInput {
+				opts.Socket = ""
+			}
 		}
 		return exitResult(services.RunClient(cmd.Context(), commandStreams(cmd), name, opts))
 	}
 	return cmd
+}
+
+func inputFlags(cmd *cobra.Command, opts *services.ClientOptions, usage string) {
+	cmd.Flags().StringVar(&opts.Input, "input", "-", usage)
+	cmd.Flags().StringVarP(&opts.Input, "file", "f", "-", "Alias for --input")
 }
 
 func argumentError(out io.Writer, message string) int {

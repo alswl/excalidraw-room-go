@@ -9,11 +9,16 @@ import (
 )
 
 var pseudoRevision = regexp.MustCompile(`[.-][0-9]{14}-([0-9a-f]{12})(?:\+incompatible)?$`)
+var buildTime = "unknown"
 
 func cliVersion() string {
-	info, _ := debug.ReadBuildInfo()
-	release, commit := installedVersion(version.Version, version.Commit, info)
+	release, commit := versionFields()
 	return fmt.Sprintf("excalidraw-cli %s (%s)", release, commit)
+}
+
+func versionFields() (string, string) {
+	info, _ := debug.ReadBuildInfo()
+	return installedVersion(version.Version, version.Commit, info)
 }
 
 func installedVersion(release, commit string, info *debug.BuildInfo) (string, string) {

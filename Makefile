@@ -80,6 +80,13 @@ include hack/makefile-go/version.mk
 include hack/makefile-go/general.mk
 
 ##@ Self defined
+CLI_OUTPUT ?= $(OUTPUT_DIR)/excalidraw-cli
+
+.PHONY: build-cli
+build-cli: ## Build the native CLI with version, commit, and UTC build time.
+	@mkdir -p "$$(dirname "$(CLI_OUTPUT)")"
+	go build -trimpath -ldflags "-X $(ROOT)/pkg/version.Version=$(VERSION_IN_FILE) -X $(ROOT)/pkg/version.Commit=$(COMMIT) -X main.buildTime=$$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o "$(CLI_OUTPUT)" ./cmd/excalidraw-cli
+
 # Go module proxy for the Docker build (China mirror; CI passes the default).
 GOPROXY ?= https://goproxy.cn,https://mirrors.aliyun.com/goproxy,direct
 

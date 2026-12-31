@@ -9,10 +9,14 @@ func init() {
 	registerCommand(func() *cobra.Command {
 		return roomCommand("export", "Export a local drawing or a live scene", false, func(cmd *cobra.Command, opts *services.ClientOptions) {
 			flags := cmd.Flags()
-			flags.StringVar(&opts.Input, "input", "-", "Drawing file or stdin for a local export")
+			inputFlags(cmd, opts, "Drawing file or stdin for a local export")
 			flags.StringVar(&opts.Format, "format", "excalidraw", "Export format: excalidraw, png, or svg")
 			flags.StringVarP(&opts.Output, "output", "o", "", "New export file")
 			flags.BoolVar(&opts.Preview, "preview", false, "Validate a proposed export without creating the file")
+			flags.BoolFunc("dry-run", "Validate a proposed export without creating the file", func(value string) error {
+				return flags.Lookup("preview").Value.Set(value)
+			})
+			flags.BoolVar(&opts.Stdout, "stdout", false, "Stream the drawing bytes to stdout")
 			cmd.Example += "\n  excalidraw-cli export --input drawing.excalidraw --output drawing.png --format png"
 		})
 	})

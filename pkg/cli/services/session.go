@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -36,8 +35,16 @@ type service struct {
 }
 
 func RunClient(ctx context.Context, io common.Streams, command string, opts ClientOptions) int {
+	if opts.Stdout && opts.Output != "" {
+		common.WriteLocalError(io.Err, "Choose either --stdout or --output.")
+		return 2
+	}
+	if opts.Stdout && !opts.Preview {
+		// The drawing owns stdout. Keep diagnostic responses on stderr.
+		io.Mode = common.Plain
+	}
 	if command == "export" && opts.Socket == "" {
-		return exportLocal(ctx, io, opts.Input, opts.Format, opts.Output, opts.Preview)
+		return exportLocal(ctx, io, opts)
 	}
 	if opts.Socket == "" {
 		common.WriteLocalError(io.Err, "Provide --socket and the command flags.")
@@ -53,6 +60,16 @@ func RunClient(ctx context.Context, io common.Streams, command string, opts Clie
 		if err != nil {
 			return common.WriteLocalError(io.Err, "Provide a valid JSON command input.")
 		}
+	}
+	switch command {
+	case "watch":
+		io.Progress("Waiting for a room revision.")
+	case "layout":
+		io.Progress("Checking legal label positions.")
+	case "export":
+		io.Progress("Reading the room drawing for export.")
+	case "asset":
+		io.Progress("Checking image storage.")
 	}
 	raw, err := dal.ExchangeLocal(ctx, opts.Socket, req)
 	if err != nil {
@@ -71,16 +88,15 @@ func RunClient(ctx context.Context, io common.Streams, command string, opts Clie
 		}
 		return common.WriteLocalError(io.Err, dal.ErrLocalReply.Error())
 	}
-	if req.Command == "export" && opts.Output != "" {
+	if req.Command == "export" && (opts.Output != "" || opts.Stdout) {
 		if result.Code == "OK" {
-			return saveDrawing(io, result.Data, opts.Format, opts.Output, opts.Preview)
+			return saveDrawing(io, result.Data, opts)
 		}
 	}
-	if req.Command == "export" && (opts.Format != "excalidraw" || opts.Preview) && opts.Output == "" {
+	if req.Command == "export" && (opts.Format != "excalidraw" || opts.Preview) && opts.Output == "" && !opts.Stdout {
 		return common.WriteLocalError(io.Err, "Provide --output for a rendered export.")
 	}
-	_, _ = fmt.Fprintln(io.Out, string(raw))
-	return common.ExitCode(result.Code)
+	return io.RenderWire(raw)
 }
 
 func unconfirmedCommitReply(io common.Streams, raw json.RawMessage) int {
@@ -91,7 +107,7 @@ func unconfirmedCommitReply(io common.Streams, raw json.RawMessage) int {
 		return common.WriteLocalError(io.Err, dal.ErrLocalReply.Error())
 	}
 	const message = "The local commit reply was lost. Recover the original operation ID or independently reread before making a new edit."
-	return common.WriteResponse(io.Out, common.Response{Code: "UNCONFIRMED", Message: message,
+	return io.Render(common.Response{Code: "UNCONFIRMED", Message: message,
 		Data: map[string]string{"operation_id": input.Operation}})
 }
 
@@ -115,13 +131,13 @@ func Serve(parent context.Context, io common.Streams, opts ServeOptions) int {
 	}
 	invite, err := agentroom.ParseInvite(input)
 	if err != nil {
-		return common.WriteResponse(io.Out, responseError(err))
+		return io.Render(responseError(err))
 	}
 	var storage *agentroom.HTTPStorage
 	if opts.StorageURL != "" {
 		storage, err = agentroom.NewHTTPStorage(opts.StorageURL)
 		if err != nil {
-			return common.WriteResponse(io.Out, responseError(err))
+			return io.Render(responseError(err))
 		}
 	}
 	if opts.Create {
@@ -163,13 +179,14 @@ func Serve(parent context.Context, io common.Streams, opts ServeOptions) int {
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
+	io.Progress("Starting the native room session.")
 	session, err := agentroom.StartSessionWithStorage(ctx, opts.Relay, invite, opts.Create, seed, storage)
 	if err != nil {
 		result := responseError(err)
 		if result.Code == "IMAGE_STORAGE_UNVERIFIED" {
 			result.Message = "Configure --storage-url with the compatible self-hosted HTTP API base to seed image references."
 		}
-		return common.WriteResponse(io.Out, result)
+		return io.Render(result)
 	}
 	defer session.Close()
 	if opts.Create {
@@ -181,7 +198,7 @@ func Serve(parent context.Context, io common.Streams, opts ServeOptions) int {
 		fastProvider: opts.FastProvider,
 		decision:     agentroom.NewOpenAIDecision(func() string { return os.Getenv("OPENAI_API_KEY") }),
 		jev:          agentroom.NewTypeSafeJev(func() string { return os.Getenv("TYPESAFE_API_KEY") })}
-	common.WriteResponse(io.Out, common.Response{Code: "OK", Message: "Local session is listening. Use status to check online readiness."})
+	io.Render(common.Response{Code: "OK", Message: "Local session is listening. Use status to check online readiness."})
 	var clients sync.WaitGroup
 	defer clients.Wait()
 	for {

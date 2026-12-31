@@ -18,9 +18,82 @@ excalidraw-cli --version
 The binary goes to `GOBIN` or to the default Go bin directory. A versioned
 install reports the resolved module version and, for a pseudo-version, its
 commit prefix. Build-time version stamps still take precedence.
+Use `make build-cli` for a build stamped with the project version, Git
+commit and UTC build time. The target writes `bin/excalidraw-cli` by
+default. Run `excalidraw-cli version --json` or `version --verbose` to
+inspect the build time.
 
 The collaboration Skill and its dedicated evaluation are tracked in the
 collaboration repository. [Skill and evaluation handoff](https://github.com/alswl/excalidraw-collaboration/pull/89)
+
+## CLI configuration and output
+
+Defaults resolve in this order, from highest to lowest precedence.
+
+1. Explicit command-line flags.
+2. `EXCALIDRAW_CLI_*` environment variables for the settings in the table.
+3. The selected configuration file.
+4. Built-in defaults.
+
+Use `--config PATH` or `EXCALIDRAW_CLI_CONFIG` to choose the file. The default
+is `excalidraw-cli/config.yaml` under the user configuration directory,
+including `XDG_CONFIG_HOME` when set. An explicit `--config=` skips file
+loading. The CLI accepts only these settings.
+
+| File key | Environment variable |
+| --- | --- |
+| `socket` | `EXCALIDRAW_CLI_SOCKET` |
+| `relay` | `EXCALIDRAW_CLI_RELAY` |
+| `storage-url` | `EXCALIDRAW_CLI_STORAGE_URL` |
+| `format` | `EXCALIDRAW_CLI_FORMAT` |
+| `budget-ms` | `EXCALIDRAW_CLI_BUDGET_MS` |
+| `decision-ms` | `EXCALIDRAW_CLI_DECISION_MS` |
+| `agent-ms` | `EXCALIDRAW_CLI_AGENT_MS` |
+
+The config file cannot authorize a provider or host, grant image disclosure,
+create a room, or waive the last-copy check. Use the existing explicit
+authorization flags. Provider credentials are read from environment
+variables only. Room invites enter through a private file or stdin. The
+operation journal stays beside the session socket at `SOCKET.operations`.
+
+On a terminal the CLI prints a readable status and indented data. Use
+`--plain` for an unstyled status line and compact data or `--json` for the
+machine response. Pipes and redirected stdout still use the JSON envelope
+by default, including structured command failures. Argument and local I/O
+errors go to stderr. Progress is written to stderr on a terminal or with
+`--verbose` (`-v`). Use `--quiet` (`-q`) to suppress progress. Output is
+unstyled and respects `NO_COLOR`.
+
+```sh
+excalidraw-cli status --socket "$work/a.sock"
+excalidraw-cli query --socket "$work/a.sock" --json --input - < query.json
+excalidraw-cli export --input drawing.excalidraw --output draft.png --format png --dry-run
+excalidraw-cli export --input - --stdout < drawing.excalidraw > copy.excalidraw
+```
+
+JSON commands read stdin by default. `--input -` makes that explicit, and
+`--file` (`-f`) is an alias for `--input`. Use `--stdout` to stream raw export
+bytes. `--output -` continues to name a regular file, like any other output
+path. `--dry-run` is an alias for export's `--preview` and creates no file.
+Export requires a new output file when writing to disk. Room edits require
+a preview followed by a separate `commit` with the operation ID. Leave uses
+`--allow-last-copy` or its `--force` alias to explicitly accept the last-copy
+warning. Ctrl-C and SIGTERM cancel waiting and input.
+
+Exit codes remain `0` for success, `1` for a command failure, `2` for argument
+errors, `5` for a conflict and `6` for an unconfirmed result.
+
+## Go CLI guide conformance
+
+| Area | Implementation |
+| --- | --- |
+| Commands | Cobra factories self-register from individual command files. The entry point calls `os.Exit(Execute())`. |
+| Layers | `pkg/cli/services` coordinates command use cases. `managers` evaluates scene queries. `dal` handles private files, input and the local socket. `common` defines the local envelope and formatting. `config` loads Viper defaults. |
+| Private code | The native room protocol and rendering internals remain in `internal/agentroom`. They depend on upstream wire semantics and are an implementation detail of the CLI. |
+| Interfaces | Cobra `SetArgs` tests capture stdin, stdout, stderr and exit codes. Local-process tests cover session behavior and simulated provider calls. |
+| Build | The CLI is a single binary. Its own Makefile target stamps version, commit and build time. Run `go mod tidy` and `go mod verify` when changing CLI modules. |
+
+[Go CLI development guide](https://github.com/alswl/guides/blob/6a8f761/go-cli-guides.md)
 
 ## Validation inputs
 
@@ -212,7 +285,7 @@ is `public/test64.png`, SHA-256
 
 ```sh
 ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
-  go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom -run '^TestNative'
+  go test -v -count=1 ./cmd/excalidraw-cli ./pkg/cli/services ./internal/agentroom -run '^TestNative'
 ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
   go test -count=1 ./...
 ```
@@ -692,7 +765,7 @@ when the same intent requested a position that the CLI preserved.
 
 ```sh
 ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
-  go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
+  go test -v -count=1 ./cmd/excalidraw-cli ./pkg/cli/services ./internal/agentroom \
   -run '^TestNative(LeavePendingDisconnect|ReconnectRetainsTombstoneAfterDelayedDeparture|ReconnectRejectsIncompleteInitial|PendingInitialKeepsCandidateUnderOversizedPressure|PendingInitialRecoversAfterOversizedProjection|P1UnprovenPeerLeave)$'
 ```
 
@@ -879,7 +952,7 @@ still require separate readback.
 
 ```sh
 ASDF_GOLANG_VERSION=1.26.5 GOTOOLCHAIN=local GOPROXY=off \
-  go test -v -count=1 ./cmd/excalidraw-cli ./internal/agentroom \
+  go test -v -count=1 ./cmd/excalidraw-cli ./pkg/cli/services ./internal/agentroom \
   -run '^Test(NativeLayoutCLI|NativeDecisionFallbackFixture|NativeReviewLayoutReuse|DecisionFixture|JevFixture|Selector|SoleAndEmpty)'
 ```
 

@@ -28,7 +28,7 @@ func ExitCode(code string) int {
 	}
 }
 
-func WriteResponse(out io.Writer, result Response) int {
+func withConflictHint(result Response) Response {
 	if result.Code == "CONFLICT" {
 		const reread = "Reread the affected elements with inspect or query, then preview again with a new operation ID."
 		if result.Message != "" {
@@ -36,7 +36,11 @@ func WriteResponse(out io.Writer, result Response) int {
 		}
 		result.Message += reread
 	}
-	if err := json.NewEncoder(out).Encode(result); err != nil {
+	return result
+}
+
+func WriteResponse(out io.Writer, result Response) int {
+	if err := json.NewEncoder(out).Encode(withConflictHint(result)); err != nil {
 		return 1
 	}
 	return ExitCode(result.Code)
@@ -81,8 +85,10 @@ func ValidDecisionProvider(provider string) bool {
 }
 
 type Streams struct {
-	In       io.Reader
-	Out, Err io.Writer
+	In             io.Reader
+	Out, Err       io.Writer
+	Mode           Display
+	Quiet, Verbose bool
 }
 
 func ExactJSON(data []byte, result any) error {

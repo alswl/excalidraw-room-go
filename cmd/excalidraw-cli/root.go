@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/alswl/excalidraw-room-go/pkg/cli/config"
 	"github.com/spf13/cobra"
 )
 
@@ -19,13 +20,30 @@ func registerCommand(factory func() *cobra.Command) {
 }
 
 func newRoot() *cobra.Command {
+	var settingsFile string
 	root := &cobra.Command{
 		Use: "excalidraw-cli", Short: "Collaborate in a native Excalidraw room from the command line.",
 		Example:       "  excalidraw-cli status --socket /tmp/drawing/a.sock",
 		SilenceErrors: true, SilenceUsage: true, Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	root.CompletionOptions.DisableDefaultCmd = true
+	flags := root.PersistentFlags()
+	flags.StringVar(&settingsFile, "config", "", "CLI defaults file")
+	flags.Bool("json", false, "Write the machine-readable JSON response")
+	flags.Bool("plain", false, "Write unstyled status and compact data")
+	flags.BoolP("verbose", "v", false, "Show command progress and build information")
+	flags.BoolP("quiet", "q", false, "Suppress progress messages")
+	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		jsonOutput, _ := cmd.Flags().GetBool("json")
+		plainOutput, _ := cmd.Flags().GetBool("plain")
+		if jsonOutput && plainOutput {
+			return errors.New("choose either --json or --plain")
+		}
+		if cmd == root || cmd.Name() == "version" || cmd.Name() == "help" || cmd.Name() == "completion" {
+			return nil
+		}
+		return config.Apply(cmd.Flags(), settingsFile, flags.Changed("config"))
+	}
 	for _, factory := range commandFactories {
 		root.AddCommand(factory())
 	}
