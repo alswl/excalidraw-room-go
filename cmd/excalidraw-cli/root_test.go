@@ -21,8 +21,10 @@ func TestRootCommand(t *testing.T) {
 	}{
 		{"root help", nil, "Collaborate in a native Excalidraw room", "", 0},
 		{"command example", []string{"export", "--help"}, "excalidraw-cli export --input", "", 0},
+		{"stdout example", []string{"export", "--help"}, "--output - <", "", 0},
 		{"version", []string{"version"}, "excalidraw-cli ", "", 0},
 		{"unknown flag", []string{"status", "--after", "0"}, "", "unknown flag", 2},
+		{"output is export only", []string{"storage-snapshot", "--output", "-"}, "", "unknown flag", 2},
 		{"unknown command", []string{"not-a-command"}, "", "unknown command", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

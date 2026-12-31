@@ -35,8 +35,11 @@ type service struct {
 }
 
 func RunClient(ctx context.Context, io common.Streams, command string, opts ClientOptions) int {
+	if command == "export" && opts.Output == "-" {
+		opts.Stdout, opts.Output = true, ""
+	}
 	if opts.Stdout && opts.Output != "" {
-		common.WriteLocalError(io.Err, "Choose either --stdout or --output.")
+		common.WriteLocalError(io.Err, "Choose either stdout or a named output file.")
 		return 2
 	}
 	if opts.Stdout && !opts.Preview {
@@ -94,7 +97,7 @@ func RunClient(ctx context.Context, io common.Streams, command string, opts Clie
 		}
 	}
 	if req.Command == "export" && (opts.Format != "excalidraw" || opts.Preview) && opts.Output == "" && !opts.Stdout {
-		return common.WriteLocalError(io.Err, "Provide --output for a rendered export.")
+		return common.WriteLocalError(io.Err, "Provide --output or --stdout for a rendered export.")
 	}
 	return io.RenderWire(raw)
 }

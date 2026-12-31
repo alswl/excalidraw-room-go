@@ -68,14 +68,18 @@ unstyled and respects `NO_COLOR`.
 excalidraw-cli status --socket "$work/a.sock"
 excalidraw-cli query --socket "$work/a.sock" --json --input - < query.json
 excalidraw-cli export --input drawing.excalidraw --output draft.png --format png --dry-run
-excalidraw-cli export --input - --stdout < drawing.excalidraw > copy.excalidraw
+excalidraw-cli export --input - --output - < drawing.excalidraw > copy.excalidraw
+excalidraw-cli export --input drawing.excalidraw -o - --format png > drawing.png
 ```
 
 JSON commands read stdin by default. `--input -` makes that explicit, and
-`--file` (`-f`) is an alias for `--input`. Use `--stdout` to stream raw export
-bytes. `--output -` continues to name a regular file, like any other output
-path. `--dry-run` is an alias for export's `--preview` and creates no file.
-Export requires a new output file when writing to disk. Room edits require
+`--file` (`-f`) is an alias for `--input`. Use `--output -`, `-o -`, or
+`--stdout` to stream raw drawing bytes. Use `--output ./-` to write a file
+named `-` in the current directory. Diagnostics for raw exports go to stderr.
+`--dry-run` is an alias for export's `--preview` and returns validation
+metadata without writing drawing bytes or creating a file.
+Export requires a new output file when writing to disk. `serve --invite-out`
+writes the invitation to a private file. Room edits require
 a preview followed by a separate `commit` with the operation ID. Leave uses
 `--allow-last-copy` or its `--force` alias to explicitly accept the last-copy
 warning. Ctrl-C and SIGTERM cancel waiting and input.
