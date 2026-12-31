@@ -141,29 +141,39 @@ func (s *service) layout(ctx context.Context, req request) response {
 		return s.finishSelection(ctx, job)
 	}
 	hostSelection := options.Mode == "agent" && options.Host
+	var skippedProvider string
 	if choice := s.cachedChoice(input); choice != "" {
 		if _, legal := set.Choice(choice); legal {
 			job.State.Result = agentroom.SelectionResult{Selector: "reused", Choice: choice}
 			return s.finishSelection(ctx, job)
 		}
 		if !hostSelection {
-			return s.selectLocally(ctx, job, "saved_position_unavailable")
+			skippedProvider = "saved_position_unavailable"
 		}
 	}
-	providerSelection := len(set.Candidates) > 1 && options.Mode == "decision"
-	if providerSelection {
+	multipleChoices := len(set.Candidates) > 1
+	if multipleChoices && options.Mode == "decision" && skippedProvider == "" {
 		// Use the same stable key as the saved position. Changing the
 		// operation, dependency tokens or provider cannot reserve it again.
 		err := privateWrite(s.choicePath(input)+".attempt", []byte("provider-attempt\n"))
-		if errors.Is(err, os.ErrExist) {
-			return s.selectLocally(ctx, job, "intent_attempted")
-		}
-		if err != nil {
+		switch {
+		case errors.Is(err, os.ErrExist):
+			skippedProvider = "intent_attempted"
+		case err != nil:
 			delete(s.selections, input.Operation)
 			return journalUnavailable(input.Operation)
 		}
 	}
-	if providerSelection || len(set.Candidates) > 1 && hostSelection {
+	if skippedProvider != "" {
+		if !multipleChoices || !options.FallbackAgent || !options.Host {
+			return s.selectLocally(ctx, job, skippedProvider)
+		}
+		// The provider is suppressed for this intent. Run only the
+		// explicitly authorized host fallback within the existing budget.
+		options.Mode = "agent"
+		hostSelection = true
+	}
+	if multipleChoices && (options.Mode == "decision" || hostSelection) {
 		// Reserve before any model or host receives a candidate. Reloading
 		// the daemon cannot retry disclosure for this operation ID.
 		if err := privateWrite(s.selectionPath(input.Operation), []byte("selector-attempt\n")); err != nil {
@@ -171,11 +181,17 @@ func (s *service) layout(ctx context.Context, req request) response {
 			return journalUnavailable(input.Operation)
 		}
 	}
-	attempt := s.decision
-	if provider == "typesafe" {
-		attempt = s.jev
+	var attempt agentroom.DecisionAttempt
+	if options.Mode == "decision" {
+		attempt = s.decision
+		if provider == "typesafe" {
+			attempt = s.jev
+		}
 	}
 	job.State = agentroom.StartSelection(ctx, set.Summaries(), options, time.Now(), attempt)
+	if skippedProvider != "" {
+		job.State.Result.Fallback = append([]string{skippedProvider}, job.State.Result.Fallback...)
+	}
 	if job.State.Challenge != nil {
 		fresh, err := s.session.Snapshot(ctx)
 		if err != nil {

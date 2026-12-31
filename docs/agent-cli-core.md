@@ -766,11 +766,10 @@ when the session has no authorized provider. A sole legal candidate is
 selected locally. An empty set returns `NO_LEGAL_CANDIDATES` with reasons.
 A previously selected position can be reused for the same intent while it
 remains legal in a fresh local preview. If the saved position becomes
-unavailable, fast and provider selection reselect locally from current
-legal candidates. This also applies when the new preview carries a different
-operation ID. An explicit `--selector agent --host` can ask the host to
-choose again from the remaining positions. Pure style changes can reuse a position
-without starting a selector. Commit still uses the fresh preview's dependency
+unavailable, fast and provider selection skip the provider, even under a
+different operation ID. The CLI reselects locally unless the request
+explicitly authorizes host selection or host fallback. Pure style changes
+can reuse a position without starting a selector. Commit still uses the fresh preview's dependency
 tokens. A stable satisfied intent returns `NOOP` when committed. A reused
 position, sole candidate or satisfied intent needs zero provider requests.
 
@@ -836,10 +835,14 @@ returns the fallback preview for review before it can send an edit.
 operation. Add `--decision-preview` only with authorization for local
 sanitized candidate preview images. The API request uses
 `gpt-6-luna` and a single choice question. The default fallback is local.
-For the existing explicit workflow, allow the current host to evaluate the authorized summary after a
-Decision failure, add `--fallback-agent --host`. The host fallback
-receives the summary even when the provider was also authorized to
-receive previews. [OpenAI Decisions request and answer formats](https://developers.openai.com/api/docs/guides/decisions#select-from-fixed-options).
+Add `--fallback-agent --host` to offer the authorized summary to the host
+after a Decision failure. If an attempt already exists for the same intent
+or a saved position is blocked, the CLI skips OpenAI and directly offers the
+remaining candidates to the explicitly authorized host. It returns
+`awaiting_host` when multiple legal candidates remain. A still-legal saved
+position or a sole legal candidate takes precedence over the host offer.
+The host receives the summary even when the provider was also authorized
+to receive previews. [OpenAI Decisions request and answer formats](https://developers.openai.com/api/docs/guides/decisions#select-from-fixed-options).
 
 ```sh
 "$work/cli" layout --socket "$work/a.sock" --input synthetic-layout.json \
@@ -884,9 +887,11 @@ The selection trace records the chosen ID, attempt mode, fallback reason,
 elapsed time, model-call count, and any usage fields returned by the
 provider. A fresh explicit local selection reports `local_requested`.
 An authorized provider without a key reports `missing_credentials`.
-Local reselection of a blocked saved position reports `saved_position_unavailable`.
-A provider retry for an already attempted intent reports `intent_attempted`.
-Each of these paths completes with zero model calls. The fixture tests cover local, authorized summary, authorized
+A blocked saved position reports `saved_position_unavailable`. A provider
+retry for an already attempted intent reports `intent_attempted`. Both
+reasons indicate zero provider calls. An explicitly authorized host offer
+retains the reason and records a host attempt when resolved.
+The fixture tests cover local, authorized summary, authorized
 preview, throttling, late and invalid answers, absent credentials,
 abstention, empty and sole candidates, and stale dependencies. Real
 provider latency, billed cost, blind preference and rework require the

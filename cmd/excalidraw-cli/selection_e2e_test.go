@@ -132,8 +132,8 @@ func TestNativeLayoutCLI(t *testing.T) {
 	}
 	sole := request("empty-arrow", "sole-layout")
 	sole["bounds"] = []int{300, 1000, 430, 1080}
-	trace = preview(p.a.command("layout", 0, sole, "--selector", "agent", "--host"))
-	if trace.ModelCalls != 0 || trace.Selector != "local" || trace.Choice != "c1" {
+	trace = preview(p.a.command("layout", 0, sole, "--decision", "openai", "--fallback-agent", "--host"))
+	if trace.ModelCalls != 0 || trace.Selector != "local" || trace.Choice != "c1" || len(trace.Attempts) != 0 {
 		t.Fatalf("sole candidate called a selector: %+v", trace)
 	}
 	before = p.a.inspect().Snapshot.WriteFrames
@@ -222,6 +222,44 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 		}
 		return decode[struct{ Selection agentroom.SelectionResult }](t, payload).Selection
 	}
+	hostFallbackFlags := selectionFlags{Decision: "openai", Host: true, FallbackAgent: true}
+	checkFallbackOffer := func(t *testing.T, result response, reason, excluded string) hostOffer {
+		t.Helper()
+		wire, err := json.Marshal(result.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		offer := decode[struct {
+			hostOffer
+			Selection agentroom.SelectionResult `json:"selection"`
+		}](t, wire)
+		t.Logf("explicit fallback for %s: code=%s state=%s candidates=%d model_calls=%d fallback=%v",
+			reason, result.Code, offer.State, len(offer.Candidates), offer.Selection.ModelCalls, offer.Selection.Fallback)
+		if result.Code != "OK" || offer.State != "awaiting_host" || offer.Challenge == "" || len(offer.Candidates) < 2 ||
+			offer.Selection.ModelCalls != 0 || !slices.Equal(offer.Selection.Fallback, []string{reason}) {
+			t.Fatalf("explicit fallback did not offer the host a choice: %+v", offer)
+		}
+		for _, c := range offer.Candidates {
+			if c.ID == excluded {
+				t.Fatalf("blocked candidate %s was offered", c.ID)
+			}
+		}
+		return offer.hostOffer
+	}
+	answerFallback := func(t *testing.T, svc *service, offer hostOffer, reason string) {
+		t.Helper()
+		choice := offer.Candidates[1].ID
+		body, err := json.Marshal(map[string]string{"challenge_id": offer.Challenge, "candidate_id": choice})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := asTrace(svc.handle(ctx, request{Command: "choose", Input: body}))
+		if result.Selector != "agent" || result.Choice != choice || result.ModelCalls != 1 ||
+			!slices.Equal(result.Fallback, []string{reason}) {
+			t.Fatalf("fallback choice was not accepted: %+v", result)
+		}
+		t.Logf("host accepted %s after %s without retrying OpenAI", choice, reason)
+	}
 	s.decision = func(context.Context, []agentroom.CandidateSummary, bool) (agentroom.DecisionReply, error) {
 		return agentroom.DecisionReply{Choice: "c2", Usage: &agentroom.DecisionUsage{InputTokens: 75}}, nil
 	}
@@ -280,7 +318,7 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 	if trace.Selector != "decision" || trace.Choice != "c2" || trace.ModelCalls != 1 || jevCalls != 1 || openAICalls != 0 {
 		t.Fatalf("fast Jev selection: %+v", trace)
 	}
-	trace = asTrace(s.handle(ctx, makeRequest("reuse-fast", "fast-arrow", selectionFlags{Mode: "fast"})))
+	trace = asTrace(s.handle(ctx, makeRequest("reuse-fast", "fast-arrow", hostFallbackFlags)))
 	if trace.Selector != "reused" || trace.ModelCalls != 0 || jevCalls != 1 {
 		t.Fatalf("fast reuse called a provider: %+v", trace)
 	}
@@ -383,6 +421,12 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 				return agentroom.DecisionReply{Choice: "c2"}, nil
 			},
 		}
+		restarted.decision = restarted.jev
+		fallback := checkFallbackOffer(t, restarted.handle(ctx, makeRequest("racing-host-fallback", "racing-arrow", hostFallbackFlags)),
+			"intent_attempted", "")
+		if retryCalls != 0 {
+			t.Fatal("explicit host fallback retried the provider")
+		}
 		host := restarted.handle(ctx, makeRequest("racing-explicit-host", "racing-arrow", selectionFlags{Mode: "agent", Host: true}))
 		body, err := json.Marshal(host.Data)
 		if err != nil {
@@ -407,6 +451,7 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 		if result.Selector != "agent" || result.Choice != offer.Candidates[1].ID || retryCalls != 0 {
 			t.Fatalf("explicit host selection changed: %+v", result)
 		}
+		answerFallback(t, restarted, fallback, "intent_attempted")
 		changed := makeRequest("racing-changed-intent", "racing-arrow", selectionFlags{})
 		var input agentroom.LayoutRequest
 		if err := json.Unmarshal(changed.Input, &input); err != nil {
@@ -457,8 +502,35 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 		if err != nil || legal || len(set.Candidates) < 2 {
 			t.Fatalf("fixture must block saved c2 and leave multiple choices: legal=%t choices=%d err=%v", legal, len(set.Candidates), err)
 		}
+		for _, tc := range []struct {
+			name  string
+			flags selectionFlags
+		}{
+			{"no-host-flag", selectionFlags{Decision: "openai", FallbackAgent: true}},
+			{"no-fallback-flag", selectionFlags{Decision: "openai", Host: true}},
+		} {
+			local := &service{session: a, journal: t.TempDir(), plans: make(map[string]agentroom.Plan)}
+			var calls int
+			local.decision = func(context.Context, []agentroom.CandidateSummary, bool) (agentroom.DecisionReply, error) {
+				calls++
+				return agentroom.DecisionReply{Choice: "c1"}, nil
+			}
+			if err := local.saveChoice(input, "c2"); err != nil {
+				t.Fatal(err)
+			}
+			result := asTrace(local.handle(ctx, makeRequest(tc.name, "fast-arrow", tc.flags)))
+			if result.Selector != "local" || result.ModelCalls != 0 || calls != 0 ||
+				!slices.Equal(result.Fallback, []string{"saved_position_unavailable"}) {
+				t.Fatalf("%s unexpectedly selected externally: %+v calls=%d", tc.name, result, calls)
+			}
+		}
 		callsBefore := jevCalls
 		openAICallsBefore := openAICalls
+		fallback := checkFallbackOffer(t, s.handle(ctx, makeRequest("blocked-host-fallback", "fast-arrow", hostFallbackFlags)),
+			"saved_position_unavailable", "c2")
+		if jevCalls != callsBefore || openAICalls != openAICallsBefore {
+			t.Fatal("blocked position caused a provider call")
+		}
 		trace := asTrace(s.handle(ctx, req))
 		t.Logf("blocked cached c2: alternatives=%d selector=%s choice=%s model_calls=%d provider_calls=%d fallback=%v",
 			len(set.Candidates), trace.Selector, trace.Choice, trace.ModelCalls, jevCalls-callsBefore, trace.Fallback)
@@ -466,6 +538,7 @@ func TestNativeDecisionFallbackFixture(t *testing.T) {
 			!slices.Contains(trace.Fallback, "saved_position_unavailable") {
 			t.Fatal("blocked cached position did not reselect locally")
 		}
+		answerFallback(t, s, fallback, "saved_position_unavailable")
 		result := s.handle(ctx, request{Command: "commit", Input: json.RawMessage(`{"operation_id":"after-cache-obstacle"}`)})
 		wire, err := json.Marshal(result.Data)
 		if err != nil {
