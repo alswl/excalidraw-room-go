@@ -108,6 +108,22 @@ class AuditTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "does not match"):
                     audit.audit_docker(tag)
 
+    def test_published_older_or_prerelease_audit_checks_only_its_image(self):
+        for tag in ("v0.2.1", "v0.4.0-rc.1"):
+            with self.subTest(tag=tag), patch.object(audit, "newest_stable", return_value="v0.3.0"), \
+                    patch.object(audit, "curl", return_value='{"token":"public-pull"}'), \
+                    patch.object(audit, "docker_digest") as digest:
+                audit.audit_docker(tag, published_event=True)
+                digest.assert_called_once_with(tag, "public-pull")
+
+    def test_published_highest_stable_audit_still_detects_latest_drift(self):
+        with patch.object(audit, "newest_stable", return_value="v0.3.0"), \
+                patch.object(audit, "curl", return_value='{"token":"public-pull"}'), \
+                patch.object(audit, "docker_digest", side_effect=["current", "older"]) as digest:
+            with self.assertRaisesRegex(ValueError, r"highest published stable release v0\.3\.0"):
+                audit.audit_docker("v0.3.0", published_event=True)
+            self.assertEqual([call.args[0] for call in digest.call_args_list], ["v0.3.0", "latest"])
+
     @staticmethod
     def backport_release_api(endpoint, *_args):
         # The older patch was published later and wrongly marked GitHub Latest.
@@ -183,7 +199,7 @@ class AuditTest(unittest.TestCase):
                 audit.main()
             assets.assert_called_once()
             installer.assert_called_once()
-            docker.assert_called_once_with("v0.2.1")
+            docker.assert_called_once_with("v0.2.1", published_event=False)
 
     def test_transient_failure_is_retried_but_persistent_failure_fails(self):
         with patch.object(audit, "sleep"), patch.object(audit, "docker_digest", side_effect=[OSError("not yet"), "ready"]):

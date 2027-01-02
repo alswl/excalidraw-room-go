@@ -39,6 +39,18 @@ def manifest_digest(tag):
     return digest
 
 
+def version_image_exists(tag, event):
+    if event == "workflow_dispatch":
+        try:
+            version_key(tag)
+        except ValueError:
+            # Explicit latest and other manual aliases remain writable.
+            return False
+    else:
+        check_tag(tag)
+    return manifest_digest(tag) is not None
+
+
 def is_highest(tag):
     highest = newest_stable()
     if highest == tag:
@@ -86,11 +98,11 @@ def main():
     parser.add_argument("operation", choices=("exists", "resolve", "promote"))
     parser.add_argument("--tag", required=True)
     parser.add_argument("--digest", default="")
+    parser.add_argument("--event", choices=("push", "workflow_dispatch"), default="push")
     args = parser.parse_args()
     try:
         if args.operation == "exists":
-            check_tag(args.tag)
-            print("true" if manifest_digest(args.tag) else "false")
+            print("true" if version_image_exists(args.tag, args.event) else "false")
         elif args.operation == "resolve":
             print(resolve_digest(args.tag) or "")
         else:

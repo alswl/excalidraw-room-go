@@ -56,6 +56,23 @@ class DockerReleaseTests(unittest.TestCase):
             self.assertEqual(docker.main(), 0)
         self.assertEqual(output.getvalue(), "false\ntrue\n")
 
+    def test_manual_stable_tag_uses_the_same_image_guard(self):
+        args = ["docker_release.py", "exists", "--tag", TAG, "--event", "workflow_dispatch"]
+        with patch("sys.argv", args), patch.object(docker, "manifest_digest", side_effect=[
+            DIGEST, None, URLError("network unavailable"),
+        ]) as manifest, redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+            self.assertEqual(docker.main(), 0)
+            self.assertEqual(docker.main(), 0)
+            self.assertEqual(docker.main(), 1)
+        self.assertEqual(output.getvalue(), "true\nfalse\n")
+        self.assertEqual([call.args for call in manifest.call_args_list], [(TAG,)] * 3)
+
+    def test_manual_latest_and_custom_aliases_remain_writable(self):
+        with patch.object(docker, "manifest_digest") as manifest:
+            self.assertFalse(docker.version_image_exists("latest", "workflow_dispatch"))
+            self.assertFalse(docker.version_image_exists("preview", "workflow_dispatch"))
+        manifest.assert_not_called()
+
     def test_inconclusive_lookup_never_allows_push(self):
         token = response(b'{"token":"public-pull"}')
         for replies in (

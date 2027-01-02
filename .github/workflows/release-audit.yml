@@ -13,15 +13,17 @@ on:
 permissions:
   contents: read
 
+# Hold the latest lock through both promotion and the read-only audit.
+concurrency:
+  group: room-go-docker-latest
+  queue: max
+  cancel-in-progress: false
+
 jobs:
   promote-latest:
     if: github.event_name == 'release' && github.event.action == 'published' && !github.event.release.draft && !github.event.release.prerelease
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    concurrency:
-      group: room-go-docker-latest
-      queue: max
-      cancel-in-progress: false
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -71,8 +73,14 @@ jobs:
           ref: refs/heads/master
           persist-credentials: false
       - name: Verify public release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           PYTHONDONTWRITEBYTECODE: '1'
-        run: python3 hack/release_audit.py --tag="$RELEASE_TAG"
+        run: |
+          args=(--tag="$RELEASE_TAG")
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            args+=(--published-event)
+          fi
+          python3 hack/release_audit.py "${args[@]}"
