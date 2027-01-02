@@ -15,19 +15,21 @@ VERSION = Path(__file__).resolve().parent.parent / "VERSION"
 NUMBER = r"(?:0|[1-9][0-9]*)"
 STABLE = rf"v({NUMBER})\.({NUMBER})\.({NUMBER})"
 IDENTIFIER = r"(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+# Keep this rule and length limit aligned with the CLI and Docker tag jobs.
+MAX_TAG_LENGTH = 128
 TAG = re.compile(rf"{STABLE}(?:-{IDENTIFIER}(?:\.{IDENTIFIER})*)?", re.ASCII)
 
 
 def version_key(tag):
     match = re.fullmatch(STABLE, tag, re.ASCII)
-    if not match:
+    if not match or len(tag) > MAX_TAG_LENGTH:
         raise ValueError(f"Expected a stable version tag such as v0.2.0, got {tag!r}")
     return tuple(map(int, match.groups()))
 
 
 def check_tag(tag):
     # Docker tags are limited to 128 ASCII characters and cannot contain '+'.
-    if len(tag) > 128 or not TAG.fullmatch(tag):
+    if len(tag) > MAX_TAG_LENGTH or not TAG.fullmatch(tag):
         raise ValueError(f"Expected a CLI and Docker compatible version tag, got {tag!r}")
 
 
@@ -44,7 +46,8 @@ def newest_stable():
         release["tag_name"]
         for page in pages
         for release in page
-        if not release["draft"] and not release["prerelease"]
+        if release["published_at"] and not release["draft"] and not release["prerelease"]
+        and len(release["tag_name"]) <= MAX_TAG_LENGTH
         and re.fullmatch(STABLE, release["tag_name"], re.ASCII)
     ]
     if not stable:

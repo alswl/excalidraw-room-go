@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Published release to audit (defaults to the latest stable)'
+        description: 'Published release to audit (defaults to the highest published stable version)'
         required: false
         type: string
 

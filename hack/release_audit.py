@@ -12,7 +12,7 @@ import sys
 from tempfile import TemporaryDirectory
 from time import sleep
 
-from release_version import REPO, api, check_tag, version_key
+from release_version import REPO, api, check_tag, newest_stable
 
 IMAGE = "alswl/excalidraw-room-go"
 RAW = f"https://raw.githubusercontent.com/{REPO}/master"
@@ -25,6 +25,7 @@ MANIFEST_MEDIA_TYPES = ", ".join((
     "application/vnd.docker.distribution.manifest.v2+json",
 ))
 SHA256 = re.compile(r"[0-9a-f]{64}")
+CHECK_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 
 
 def curl(url, *args):
@@ -38,7 +39,7 @@ def retry(label, operation, attempts):
     for attempt in range(1, attempts + 1):
         try:
             return operation()
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+        except CHECK_ERRORS as error:
             if attempt == attempts:
                 raise
             print(f"{label} attempt {attempt}/{attempts} failed: {error}; retrying in 20s",
@@ -76,12 +77,21 @@ def audit_assets(tag, work):
         print(f"{name}: SHA-256 {actual} OK", flush=True)
 
 
+def documented_install_command(readme):
+    section = re.search(r"^### Install the latest stable release[ \t]*\n(.*?)(?=^#{1,3} |\Z)",
+                        readme, re.MULTILINE | re.DOTALL)
+    example = section and re.search(r"^```([^\n]*)\n(.*?)^```[ \t]*$",
+                                    section[1], re.MULTILINE | re.DOTALL)
+    # Execute only the expected public entry point. Any change to the primary
+    # example needs review, even if the old command still appears elsewhere.
+    if not example or example[1].strip() != "sh" or example[2].strip() != INSTALL:
+        raise ValueError("The public README's latest stable install section changed its installer command")
+    return example[2].strip()
+
+
 def audit_installer(work):
-    latest = api("releases/latest")["tag_name"]
-    version_key(latest)
-    readme = curl(f"{RAW}/README.md")
-    if INSTALL not in readme.splitlines():
-        raise ValueError("The public README no longer contains the installer command")
+    stable = newest_stable()
+    install = documented_install_command(curl(f"{RAW}/README.md"))
     home = work / "home"
     home.mkdir(exist_ok=True)
     # The installer and released binary need no GitHub token or Actions credentials.
@@ -91,7 +101,7 @@ def audit_installer(work):
     proxy_keys = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
     installer_env = env | {key: os.environ[key] for proxy in proxy_keys
                            for key in (proxy, proxy.upper()) if key in os.environ}
-    command = ["bash", "-o", "pipefail", "-c", INSTALL]
+    command = ["bash", "-o", "pipefail", "-c", install]
     with subprocess.Popen(command, env=installer_env, start_new_session=True) as installer:
         try:
             result = installer.wait(timeout=180)
@@ -102,8 +112,8 @@ def audit_installer(work):
     if result:
         raise subprocess.CalledProcessError(result, command)
     actual = subprocess.check_output([binary, "--version"], env=env, text=True, timeout=30).strip()
-    if not re.fullmatch(rf"excalidraw-cli {re.escape(latest)}(?: \([0-9a-f]+\))?", actual):
-        raise ValueError(f"The public README installer should install {latest}; got {actual!r}")
+    if not re.fullmatch(rf"excalidraw-cli {re.escape(stable)}(?: \([0-9a-f]+\))?", actual):
+        raise ValueError(f"The public README installer should install {stable}; got {actual!r}")
     print(f"Public README installer: {actual}", flush=True)
 
 
@@ -125,8 +135,7 @@ def docker_digest(tag, token):
 
 
 def audit_docker(tag):
-    stable = api("releases/latest")["tag_name"]
-    version_key(stable)
+    stable = newest_stable()
     token = json.loads(curl(f"https://auth.docker.io/token?service=registry.docker.io"
                             f"&scope=repository:{IMAGE}:pull"))["token"]
     stable_digest = docker_digest(stable, token)
@@ -134,17 +143,17 @@ def audit_docker(tag):
         docker_digest(tag, token)
     latest_digest = docker_digest("latest", token)
     if stable_digest != latest_digest:
-        raise ValueError(f"Docker latest digest does not match the current stable release {stable}")
+        raise ValueError(f"Docker latest digest does not match the highest published stable release {stable}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="", help="Published release to audit (default: latest stable)")
+    parser.add_argument("--tag", default="", help="Published release to audit (default: highest published stable)")
     parser.add_argument("--attempts", type=int, default=6)
     args = parser.parse_args()
     if args.attempts < 1:
         parser.error("--attempts must be at least 1")
-    tag = args.tag or retry("Latest stable release", lambda: api("releases/latest")["tag_name"], args.attempts)
+    tag = args.tag or retry("Highest published stable release", newest_stable, args.attempts)
     check_tag(tag)
     release = retry("Release metadata", lambda: api(f"releases/tags/{tag}"), args.attempts)
     if release["draft"] or not release["published_at"]:
@@ -152,13 +161,24 @@ def main():
 
     with TemporaryDirectory(prefix="release-audit-") as temporary:
         work = Path(temporary)
-        retry("Release assets", lambda: audit_assets(tag, work), args.attempts)
-        retry("Public README installer", lambda: audit_installer(work), args.attempts)
-        retry("Docker manifests", lambda: audit_docker(tag), args.attempts)
+        failures = []
+        checks = (
+            ("Release assets", lambda: audit_assets(tag, work)),
+            ("Public README installer", lambda: audit_installer(work)),
+            ("Docker manifests", lambda: audit_docker(tag)),
+        )
+        for label, check in checks:
+            try:
+                retry(label, check, args.attempts)
+            except CHECK_ERRORS as error:
+                failures.append(label)
+                print(f"{label}: {error}", file=sys.stderr, flush=True)
+        if failures:
+            raise ValueError(f"Release audit failed: {', '.join(failures)}")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, subprocess.SubprocessError) as error:
+    except CHECK_ERRORS as error:
         sys.exit(str(error))
