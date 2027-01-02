@@ -25,10 +25,28 @@ macOS and Linux on amd64 and arm64. Its local session uses a Unix socket.
 - [Excalidraw CLI Skill](https://github.com/alswl/excalidraw-collaboration/blob/master/skills/excalidraw-cli/SKILL.md)
   provides the agent workflow and lives in the collaboration repository.
 
+### Install the latest stable release
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alswl/excalidraw-room-go/master/install.sh | sh
+```
+
+The installer checks the archive against the SHA-256 manifest from the same
+release and installs to `$XDG_BIN_HOME` or `~/.local/bin`. Add that directory
+to your `PATH` if needed, then run `excalidraw-cli --version`.
+
+Set `EXCALIDRAW_CLI_VERSION` and `EXCALIDRAW_CLI_INSTALL_DIR` on the `sh`
+side of the pipe to pin a release and choose a directory.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alswl/excalidraw-room-go/master/install.sh |
+  EXCALIDRAW_CLI_VERSION=v0.2.0 EXCALIDRAW_CLI_INSTALL_DIR="$HOME/bin" sh
+```
+
 ### Install from source
 
-Before the first CLI release is available, install from the current `master`
-with Go 1.26.5 or later. Substitute a commit SHA for `master` to pin a revision.
+Install from the current `master` with Go 1.26.5 or later. Substitute a commit
+SHA for `master` to pin a revision.
 
 ```sh
 go install github.com/alswl/excalidraw-room-go/cmd/excalidraw-cli@master
@@ -40,7 +58,7 @@ is unset. Add that directory to your `PATH`.
 
 ### Download and verify a release binary
 
-Once a CLI release is available, download both `checksums.txt` and the matching
+Download both `checksums.txt` and the matching
 `excalidraw-cli-<tag>-<os>-<arch>.tar.gz` from the same
 [GitHub Release](https://github.com/alswl/excalidraw-room-go/releases). Use
 `darwin` for macOS and `linux` for Linux. Choose `amd64` for 64-bit Intel/AMD
