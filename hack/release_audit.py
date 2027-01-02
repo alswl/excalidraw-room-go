@@ -134,10 +134,14 @@ def docker_digest(tag, token):
     raise ValueError(f"Docker Hub returned no manifest digest for {tag}")
 
 
-def audit_docker(tag):
+def audit_docker(tag, *, published_event=False):
     stable = newest_stable()
     token = json.loads(curl(f"https://auth.docker.io/token?service=registry.docker.io"
                             f"&scope=repository:{IMAGE}:pull"))["token"]
+    if published_event and tag != stable:
+        # The new highest stable release can be waiting in the promotion queue.
+        docker_digest(tag, token)
+        return
     stable_digest = docker_digest(stable, token)
     if tag != stable:
         docker_digest(tag, token)
@@ -150,6 +154,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", default="", help="Published release to audit (default: highest published stable)")
     parser.add_argument("--attempts", type=int, default=6)
+    parser.add_argument("--published-event", action="store_true",
+                        help="Check Docker latest only for the highest stable release")
     args = parser.parse_args()
     if args.attempts < 1:
         parser.error("--attempts must be at least 1")
@@ -165,7 +171,7 @@ def main():
         checks = (
             ("Release assets", lambda: audit_assets(tag, work)),
             ("Public README installer", lambda: audit_installer(work)),
-            ("Docker manifests", lambda: audit_docker(tag)),
+            ("Docker manifests", lambda: audit_docker(tag, published_event=args.published_event)),
         )
         for label, check in checks:
             try:
