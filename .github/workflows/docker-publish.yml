@@ -1,6 +1,7 @@
 name: Publish Docker
 
 on:
+  pull_request:
   # Trigger on version tags: a pushed tag (e.g. v0.1.0) is published
   # automatically, with the tag as the image version plus a :latest tag.
   push:
@@ -11,45 +12,81 @@ on:
     inputs:
       tag:
         description: 'Image tag to push to Docker Hub (default: latest)'
+        type: string
         required: false
         default: latest
 
+permissions:
+  contents: read
+
 jobs:
-  publish-docker:
+  build-docker:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4.4.1
+      - name: Build image
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          push: false
+
+  publish-docker:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')
+    runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Compute image tags
         id: meta
+        shell: bash
+        env:
+          MANUAL_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            VERSION="${{ github.ref_name }}"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            version="$GITHUB_REF_NAME"
+            # Keep this version rule in sync with release-cli.yml.
+            export LC_ALL=C
+            number='(0|[1-9][0-9]*)'
+            identifier="($number|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+            version_pattern="^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$"
+            if [[ ! "$version" =~ $version_pattern || ${#version} -gt 128 ]]; then
+              echo 'Expected a Docker-compatible release version such as v1.2.3 or v1.2.3-rc.1' >&2
+              exit 1
+            fi
           else
-            VERSION="${{ github.event.inputs.tag }}"
+            version="${MANUAL_TAG:-latest}"
+            export LC_ALL=C
+            if [[ ! "$version" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+              echo 'Expected a valid Docker image tag' >&2
+              exit 1
+            fi
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          TAGS="alswl/excalidraw-room-go:${VERSION}"
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAGS="${TAGS},alswl/excalidraw-room-go:latest"
+
+          tags="alswl/excalidraw-room-go:$version"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tags="$tags,alswl/excalidraw-room-go:latest"
           fi
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\ntags=%s\n' "$version" "$tags" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4.4.1
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7.4.0
         with:
           context: .
           push: true
