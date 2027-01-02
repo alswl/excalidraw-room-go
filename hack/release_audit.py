@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -87,7 +88,19 @@ def audit_installer(work):
     env = {"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": str(work)}
     binary = home / ".local" / "bin" / "excalidraw-cli"
     binary.unlink(missing_ok=True)
-    subprocess.run(["bash", "-o", "pipefail", "-c", INSTALL], env=env, check=True, timeout=180)
+    proxy_keys = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+    installer_env = env | {key: os.environ[key] for proxy in proxy_keys
+                           for key in (proxy, proxy.upper()) if key in os.environ}
+    command = ["bash", "-o", "pipefail", "-c", INSTALL]
+    with subprocess.Popen(command, env=installer_env, start_new_session=True) as installer:
+        try:
+            result = installer.wait(timeout=180)
+        except subprocess.TimeoutExpired:
+            # Stop the whole curl | sh pipeline before the next retry.
+            os.killpg(installer.pid, signal.SIGKILL)
+            raise
+    if result:
+        raise subprocess.CalledProcessError(result, command)
     actual = subprocess.check_output([binary, "--version"], env=env, text=True, timeout=30).strip()
     if not re.fullmatch(rf"excalidraw-cli {re.escape(latest)}(?: \([0-9a-f]+\))?", actual):
         raise ValueError(f"The public README installer should install {latest}; got {actual!r}")
