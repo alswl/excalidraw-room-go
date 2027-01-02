@@ -81,11 +81,30 @@ include hack/makefile-go/general.mk
 
 ##@ Self defined
 CLI_OUTPUT ?= $(OUTPUT_DIR)/excalidraw-cli
+CLI_VERSION ?= $(VERSION_IN_FILE)
+CLI_DIST ?= $(OUTPUT_DIR)/cli-release
 
 .PHONY: build-cli
 build-cli: ## Build the native CLI with version, commit, and UTC build time.
 	@mkdir -p "$$(dirname "$(CLI_OUTPUT)")"
-	go build -trimpath -ldflags "-X $(ROOT)/pkg/version.Version=$(VERSION_IN_FILE) -X $(ROOT)/pkg/version.Commit=$(COMMIT) -X main.buildTime=$$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o "$(CLI_OUTPUT)" ./cmd/excalidraw-cli
+	go build -trimpath -ldflags "-X $(ROOT)/pkg/version.Version=$(CLI_VERSION) -X $(ROOT)/pkg/version.Commit=$(COMMIT) -X main.buildTime=$$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o "$(CLI_OUTPUT)" ./cmd/excalidraw-cli
+
+.PHONY: package-cli
+package-cli: ## Package macOS and Linux CLI binaries and their SHA-256 checksums.
+	@set -eu; \
+	dist="$(abspath $(CLI_DIST))"; \
+	stage="$$(mktemp -d)"; \
+	trap 'rm -rf "$$stage"' EXIT; \
+	for os in darwin linux; do \
+		for arch in amd64 arm64; do \
+			$(MAKE) build-cli GOOS="$$os" GOARCH="$$arch" CGO_ENABLED=0 CLI_OUTPUT="$$stage/excalidraw-cli"; \
+			tar -czf "$$stage/excalidraw-cli-$(CLI_VERSION)-$$os-$$arch.tar.gz" -C "$$stage" excalidraw-cli; \
+		done; \
+	done; \
+	cd "$$stage"; \
+	shasum -a 256 excalidraw-cli-*.tar.gz > checksums.txt; \
+	mkdir -p "$$dist"; \
+	mv ./*.tar.gz checksums.txt "$$dist/"
 
 # Go module proxy for the Docker build (China mirror; CI passes the default).
 GOPROXY ?= https://goproxy.cn,https://mirrors.aliyun.com/goproxy,direct
