@@ -2,10 +2,11 @@ name: Publish Docker
 
 on:
   pull_request:
-  # Publish every valid version tag and promote the highest stable version.
   push:
     tags:
       - 'v*'
+  release:
+    types: [published]
   # Manual publishing requires an explicit image tag.
   workflow_dispatch:
     inputs:
@@ -35,9 +36,9 @@ jobs:
   publish-docker:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')
     runs-on: ubuntu-latest
-    # Serialize writers of latest and keep waiting version publishes queued.
+    # Version builds must be able to finish while a release waits for its image.
     concurrency:
-      group: room-go-docker-publish
+      group: ${{ github.event_name == 'workflow_dispatch' && inputs.tag == 'latest' && 'room-go-docker-latest' || format('room-go-docker-version-{0}', inputs.tag || github.ref_name) }}
       queue: max
       cancel-in-progress: false
 
@@ -85,7 +86,6 @@ jobs:
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Build and push image
-        id: image
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -95,27 +95,94 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Promote highest stable version to latest
-        if: github.event_name == 'push' && !contains(github.ref_name, '-')
+
+  promote-latest:
+    if: github.event_name == 'release' && github.event.action == 'published' && !github.event.release.draft && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: room-go-docker-latest
+      queue: max
+      cancel-in-progress: false
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Promote highest published stable release to latest
         shell: bash
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
-          DIGEST: ${{ steps.image.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          export LC_ALL=C
-          highest="$(
-            git ls-remote --tags --refs origin 'refs/tags/v*' |
-              awk '$2 ~ /^refs\/tags\/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ {
-                sub(/^refs\/tags\/v/, "", $2)
-                if (length($2) < 128) print $2
-              }' |
-              sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1
-          )"
-          highest="${highest:+v$highest}"
-          if [[ "$VERSION" != "$highest" ]]; then
-            printf 'Keeping latest unchanged. Pushed %s; highest stable tag is %s.\n' "$VERSION" "${highest:-none}"
-            exit 0
-          fi
+          release_status() {
+            local releases
+            releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp) || return
+            python3 -c '
+          import json
+          import re
+          import sys
+
+          # Match the release audit: published, stable SemVer, and a valid Docker tag.
+          number = r"(0|[1-9][0-9]*)"
+          stable = re.compile(rf"v{number}\.{number}\.{number}", re.ASCII)
+
+          def version(tag):
+              match = stable.fullmatch(tag)
+              if match and len(tag) <= 128:
+                  return tuple(map(int, match.groups()))
+              return None
+
+          tag = sys.argv[1]
+          candidate = version(tag)
+          versions = (
+              version(release["tag_name"])
+              for page in json.load(sys.stdin)
+              for release in page
+              if release["published_at"] and not release["draft"] and not release["prerelease"]
+          )
+          highest = max((key for key in versions if key is not None), default=())
+          if candidate is None or highest > candidate:
+              print("skip")
+          elif highest == candidate:
+              print("ready")
+          else:
+              print("pending")
+          ' "$RELEASE_TAG" <<< "$releases"
+          }
 
           image=alswl/excalidraw-room-go
-          docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$image@${DIGEST:?Missing image digest}"
+          for attempt in {1..12}; do
+            status=$(release_status) || status=pending
+            if [[ "$status" == skip ]]; then
+              printf 'Skipping latest promotion for %s.\n' "$RELEASE_TAG"
+              exit 0
+            fi
+            if [[ "$status" == ready ]] &&
+              digest=$(docker buildx imagetools inspect "$image:$RELEASE_TAG" --format '{{json .Manifest}}' |
+                jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))'); then
+              # A newer stable release may have been published during the image lookup.
+              case "$(release_status || printf pending)" in
+                ready)
+                  docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$image@$digest"
+                  exit 0
+                  ;;
+                skip)
+                  printf 'Skipping latest promotion for %s.\n' "$RELEASE_TAG"
+                  exit 0
+                  ;;
+              esac
+            fi
+            if (( attempt < 12 )); then
+              printf 'Waiting for published release metadata or the image for %s (%s/12).\n' "$RELEASE_TAG" "$attempt"
+              sleep 15
+            fi
+          done
+          printf 'Unable to resolve published release metadata and image for %s.\n' "$RELEASE_TAG" >&2
+          exit 1
