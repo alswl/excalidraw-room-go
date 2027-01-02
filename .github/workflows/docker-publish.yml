@@ -2,19 +2,17 @@ name: Publish Docker
 
 on:
   pull_request:
-  # Trigger on version tags: a pushed tag (e.g. v0.1.0) is published
-  # automatically, with the tag as the image version plus a :latest tag.
+  # Publish every valid version tag and promote the highest stable version.
   push:
     tags:
       - 'v*'
-  # Manual fallback: publish an arbitrary image tag (default: latest).
+  # Manual publishing requires an explicit image tag.
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Image tag to push to Docker Hub (default: latest)'
+        description: 'Image tag to push to Docker Hub (enter latest to update it)'
         type: string
-        required: false
-        default: latest
+        required: true
 
 permissions:
   contents: read
@@ -37,9 +35,14 @@ jobs:
   publish-docker:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')
     runs-on: ubuntu-latest
+    # Serialize writers of latest and keep waiting version publishes queued.
+    concurrency:
+      group: room-go-docker-publish
+      queue: max
+      cancel-in-progress: false
 
     steps:
-      - name: Compute image tags
+      - name: Validate image tag
         id: meta
         shell: bash
         env:
@@ -57,7 +60,7 @@ jobs:
               exit 1
             fi
           else
-            version="${MANUAL_TAG:-latest}"
+            version="$MANUAL_TAG"
             export LC_ALL=C
             if [[ ! "$version" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
               echo 'Expected a valid Docker image tag' >&2
@@ -65,11 +68,7 @@ jobs:
             fi
           fi
 
-          tags="alswl/excalidraw-room-go:$version"
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            tags="$tags,alswl/excalidraw-room-go:latest"
-          fi
-          printf 'version=%s\ntags=%s\n' "$version" "$tags" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
@@ -85,12 +84,38 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Build and push
+      - name: Build and push image
+        id: image
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
           push: true
           build-args: VERSION=${{ steps.meta.outputs.version }}
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: alswl/excalidraw-room-go:${{ steps.meta.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Promote highest stable version to latest
+        if: github.event_name == 'push' && !contains(github.ref_name, '-')
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          export LC_ALL=C
+          highest="$(
+            git ls-remote --tags --refs origin 'refs/tags/v*' |
+              awk '$2 ~ /^refs\/tags\/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ {
+                sub(/^refs\/tags\/v/, "", $2)
+                if (length($2) < 128) print $2
+              }' |
+              sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1
+          )"
+          highest="${highest:+v$highest}"
+          if [[ "$VERSION" != "$highest" ]]; then
+            printf 'Keeping latest unchanged. Pushed %s; highest stable tag is %s.\n' "$VERSION" "${highest:-none}"
+            exit 0
+          fi
+
+          image=alswl/excalidraw-room-go
+          docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$image@${DIGEST:?Missing image digest}"

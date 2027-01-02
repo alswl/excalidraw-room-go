@@ -69,8 +69,13 @@ jobs:
           name: excalidraw-cli-release
           path: dist
       - name: Create draft release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          flags=(--verify-tag --draft --generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --draft --generate-notes dist/*.tar.gz dist/checksums.txt
+            "${flags[@]}" dist/*.tar.gz dist/checksums.txt
