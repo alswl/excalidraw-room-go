@@ -40,14 +40,13 @@ def manifest_digest(tag):
 
 
 def version_image_exists(tag, event):
-    if event == "workflow_dispatch":
-        try:
-            version_key(tag)
-        except ValueError:
+    try:
+        check_tag(tag)
+    except ValueError:
+        if event == "workflow_dispatch":
             # Explicit latest and other manual aliases remain writable.
             return False
-    else:
-        check_tag(tag)
+        raise
     return manifest_digest(tag) is not None
 
 

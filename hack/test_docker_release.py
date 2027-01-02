@@ -56,16 +56,18 @@ class DockerReleaseTests(unittest.TestCase):
             self.assertEqual(docker.main(), 0)
         self.assertEqual(output.getvalue(), "false\ntrue\n")
 
-    def test_manual_stable_tag_uses_the_same_image_guard(self):
-        args = ["docker_release.py", "exists", "--tag", TAG, "--event", "workflow_dispatch"]
-        with patch("sys.argv", args), patch.object(docker, "manifest_digest", side_effect=[
-            DIGEST, None, URLError("network unavailable"),
-        ]) as manifest, redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
-            self.assertEqual(docker.main(), 0)
-            self.assertEqual(docker.main(), 0)
-            self.assertEqual(docker.main(), 1)
-        self.assertEqual(output.getvalue(), "true\nfalse\n")
-        self.assertEqual([call.args for call in manifest.call_args_list], [(TAG,)] * 3)
+    def test_manual_release_tags_use_the_same_image_guard(self):
+        for tag in (TAG, "v3.11.0-rc.3"):
+            args = ["docker_release.py", "exists", "--tag", tag, "--event", "workflow_dispatch"]
+            with self.subTest(tag=tag), patch("sys.argv", args), \
+                    patch.object(docker, "manifest_digest", side_effect=[
+                        DIGEST, None, URLError("network unavailable"),
+                    ]) as manifest, redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+                self.assertEqual(docker.main(), 0)
+                self.assertEqual(docker.main(), 0)
+                self.assertEqual(docker.main(), 1)
+                self.assertEqual(output.getvalue(), "true\nfalse\n")
+                self.assertEqual([call.args for call in manifest.call_args_list], [(tag,)] * 3)
 
     def test_manual_latest_and_custom_aliases_remain_writable(self):
         with patch.object(docker, "manifest_digest") as manifest:
