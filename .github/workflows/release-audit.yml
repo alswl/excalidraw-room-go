@@ -14,11 +14,59 @@ permissions:
   contents: read
 
 jobs:
+  promote-latest:
+    if: github.event_name == 'release' && github.event.action == 'published' && !github.event.release.draft && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: room-go-docker-latest
+      queue: max
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/heads/master
+          persist-credentials: false
+
+      - name: Resolve the highest published stable image
+        id: image
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          digest=$(python3 hack/docker_release.py resolve --tag "$RELEASE_TAG")
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        if: steps.image.outputs.digest != ''
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Login to Docker Hub
+        if: steps.image.outputs.digest != ''
+        uses: docker/login-action@v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Promote the version manifest to latest
+        if: steps.image.outputs.digest != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PYTHONDONTWRITEBYTECODE: '1'
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: python3 hack/docker_release.py promote --tag "$RELEASE_TAG" --digest "$IMAGE_DIGEST"
+
   audit:
+    needs: promote-latest
+    if: ${{ !cancelled() && (needs.promote-latest.result == 'success' || needs.promote-latest.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           ref: refs/heads/master
           persist-credentials: false

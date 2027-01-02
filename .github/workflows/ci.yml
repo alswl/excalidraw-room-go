@@ -36,3 +36,8 @@ jobs:
 
       - name: Test
         run: go test ./...
+
+      - name: Test release policy
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -m unittest discover -s hack -p 'test_*release*.py'
